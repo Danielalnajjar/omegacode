@@ -131,6 +131,30 @@ test("happy path: result text + usage (cache tokens fold into inputTokens)", asy
   assert.equal(calls[0]!.prompt, "do the thing")
 })
 
+for (const refusal of [
+  { type: "system", subtype: "model_refusal_no_fallback" },
+  { type: "system", subtype: "model_refusal_fallback", direction: "retry", scope: "session" },
+  resultMsg({ stop_reason: "refusal" }),
+]) {
+  test(`Claude ${(refusal as { subtype: string }).subtype} stops instead of retrying or returning an answer`, async () => {
+    const calls: QueryCall[] = []
+    const worker = new ClaudeWorker({ queryFn: scripted([refusal, resultMsg()], calls) })
+    await assert.rejects(
+      worker.runAgent(spec({ schema: SCHEMA }), ctx()),
+      (error: unknown) => error instanceof AgentError && error.code === "model_refusal" && !error.retryable,
+    )
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0]?.options.abortController?.signal.aborted, true)
+  })
+}
+
+test("a Claude subagent's local fallback does not stop the main turn", async () => {
+  const worker = new ClaudeWorker({
+    queryFn: scripted([{ type: "system", subtype: "model_refusal_fallback", direction: "retry", scope: "local" }, resultMsg()]),
+  })
+  assert.equal((await worker.runAgent(spec(), ctx())).status, "completed")
+})
+
 test("Claude silence watchdog aborts the SDK query with retryable turn_stalled", async () => {
   let queryAborted = false
   const worker = new ClaudeWorker({ stallTimeoutMs: 25, queryFn: ({ options }) => (async function* () {

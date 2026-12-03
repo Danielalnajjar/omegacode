@@ -236,6 +236,10 @@ export class ClaudeWorker implements Worker {
           break
         }
         const message = step.value
+        if (message.type === "system" && (message.subtype === "model_refusal_no_fallback"
+          || (message.subtype === "model_refusal_fallback" && message.direction === "retry" && message.scope !== "local"))) {
+          throw new AgentError({ provider: "claude-code", code: "model_refusal", message: "Claude refused the request for safety", usage: observedUsage })
+        }
         if (isolationFile && message.type === "system" && message.subtype === "init" && message.plugins.length > 0) {
           // The preflight's no-plugins check, repeated on the live launch.
           throw new AgentError({ provider: "claude-code", code: "isolation_plugins_loaded", message: `isolated Claude loaded plugins: ${message.plugins.map(plugin => plugin.name).join(", ")}` })
@@ -247,6 +251,9 @@ export class ClaudeWorker implements Worker {
             observedUsage = usageFromResult(message)
             usageIsPartial = false
             terminalResult = message.subtype !== "success" || message.is_error ? message : undefined
+            if (message.stop_reason === "refusal") {
+              throw new AgentError({ provider: "claude-code", code: "model_refusal", message: "Claude refused the request for safety", usage: observedUsage })
+            }
           }
         } else if (message.type === "rate_limit_event") {
           subscriptionRejected = message.rate_limit_info.status === "rejected"

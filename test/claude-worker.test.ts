@@ -301,6 +301,12 @@ test("spec → SDK options: cwd/model/maxTurns/effort floor/instructions preset 
   assert.equal(o2.model, "default-model")
   assert.equal(o2.effort, undefined)
   assert.equal(o2.systemPrompt, undefined)
+
+  await worker.runAgent(spec({ effort: "ultra" }), ctx())
+  assert.equal(calls[2]!.options.effort, "xhigh") // codex-only "ultra" maps to "xhigh", not uncapped "max"
+
+  await worker.runAgent(spec({ effort: "max" }), ctx())
+  assert.equal(calls[3]!.options.effort, "max") // explicit "max" still passes through
 })
 
 test("claudeAgent selects a user-level SDK agent without loading project or local settings", async () => {

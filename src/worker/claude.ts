@@ -162,6 +162,9 @@ export class ClaudeWorker implements Worker {
       cwd: spec.cwd,
       model: spec.model ?? this.opts.model,
       maxTurns: spec.maxTurns,
+      // Emit SDK `stream_event` partial messages (thinking/text/tool deltas) so long always-thinking
+      // xhigh/max turns count as live on the stall watchdog before the whole assistant message finishes.
+      includePartialMessages: true,
       ...(spec.claudeAgent !== undefined
         ? { agent: spec.claudeAgent, settingSources: ["user"] as const }
         : { settingSources: [] }),

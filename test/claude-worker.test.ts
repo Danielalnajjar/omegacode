@@ -179,6 +179,45 @@ test("Claude silence watchdog resets on each SDK message", async () => {
   assert.equal((await worker.runAgent(spec(), ctx())).text, "all done")
 })
 
+test("Claude enables partial messages so thinking stream_event deltas keep the stall watchdog alive without duplicating progress", async () => {
+  let seenOptions: Options | undefined
+  const events: unknown[] = []
+  const worker = new ClaudeWorker({
+    stallTimeoutMs: 120,
+    queryFn: ({ options }) => {
+      seenOptions = options
+      return (async function* () {
+        for (let i = 0; i < 4; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 50))
+          yield {
+            type: "stream_event",
+            event: {
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "thinking_delta", thinking: `step ${i}` },
+            },
+            parent_tool_use_id: null,
+            uuid: `00000000-0000-0000-0000-00000000000${i}`,
+            session_id: "sess-1",
+          } as unknown as SDKMessage
+        }
+        yield assistantMsg([{ type: "thinking", thinking: "step 0step 1step 2step 3" }, { type: "text", text: "final" }]) as SDKMessage
+        yield resultMsg({ result: "final" }) as SDKMessage
+      })()
+    },
+  })
+  const res = await worker.runAgent(spec(), {
+    signal: new AbortController().signal,
+    onProgress: (ev) => { events.push(ev) },
+  })
+  assert.equal(seenOptions?.includePartialMessages, true)
+  assert.equal(res.text, "final")
+  assert.deepEqual(events, [
+    { kind: "reasoning", text: "step 0step 1step 2step 3" },
+    { kind: "text", text: "final" },
+  ])
+})
+
 test("Claude silence watchdog 0 allows a silent query to finish", async () => {
   const worker = new ClaudeWorker({ stallTimeoutMs: 0, queryFn: () => (async function* () {
     await new Promise((resolve) => setTimeout(resolve, 40))

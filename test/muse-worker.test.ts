@@ -274,12 +274,89 @@ test("Muse skips extraction when first JSON matches schema", async () => {
     assert.match(prompt, /JSON Schema/)
     const schemaFlag = call.args.indexOf("--output-schema")
     assert.ok(schemaFlag >= 0)
-    assert.deepEqual(JSON.parse(readFileSync(call.args[schemaFlag + 1]!, "utf8")), { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } })
+    assert.deepEqual(JSON.parse(readFileSync(call.args[schemaFlag + 1]!, "utf8")), {
+      type: "object",
+      required: ["ok"],
+      properties: { ok: { type: "boolean" } },
+      additionalProperties: false,
+    })
     p.pushLine(terminal('```json\n{"ok":true}\n```')); p.end(0)
   }])
   const s = spec({ instructions: "corrective instructions", schema: { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } } })
   assert.deepEqual((await worker.runAgent(s, ctx())).structured, { ok: true })
   assert.equal(spawned.length, 2)
+})
+
+// Regression: Muse's --output-schema requires OpenAI/Meta strict objects; null optionals remain valid.
+test("Muse strictifies nested and optional schemas for --output-schema and accepts null optionals", async () => {
+  const authorSchema = {
+    type: "object",
+    required: ["findings"],
+    properties: {
+      findings: {
+        type: "array",
+        items: {
+          type: "object",
+          required: ["file"],
+          properties: {
+            file: { type: "string" },
+            line: { type: "number" },
+          },
+        },
+      },
+    },
+  }
+  const before = JSON.stringify(authorSchema)
+  const expectedStrict = {
+    type: "object",
+    required: ["findings"],
+    properties: {
+      findings: {
+        type: "array",
+        items: {
+          type: "object",
+          required: ["file", "line"],
+          properties: {
+            file: { type: "string" },
+            line: { type: ["number", "null"] },
+          },
+          additionalProperties: false,
+        },
+      },
+    },
+    additionalProperties: false,
+  }
+
+  const first = harness([versionOk, (p, call) => {
+    const prompt = readFileSync(call.args[call.args.indexOf("--prompt-file") + 1]!, "utf8")
+    const schemaJson = JSON.parse(readFileSync(call.args[call.args.indexOf("--output-schema") + 1]!, "utf8"))
+    assert.deepEqual(schemaJson, expectedStrict)
+    assert.equal(schemaJson.additionalProperties, false)
+    assert.equal(schemaJson.properties.findings.items.additionalProperties, false)
+    assert.deepEqual(schemaJson.properties.findings.items.required, ["file", "line"])
+    assert.deepEqual(schemaJson.properties.findings.items.properties.line.type, ["number", "null"])
+    assert.ok(prompt.includes(JSON.stringify(expectedStrict)))
+    p.pushLine(terminal('{"findings":[{"file":"a.ts","line":null}]}')); p.end(0)
+  }])
+  const okResult = await first.worker.runAgent(spec({ schema: authorSchema }), ctx())
+  assert.deepEqual(okResult.structured, { findings: [{ file: "a.ts", line: null }] })
+  assert.equal(first.spawned.length, 2)
+  assert.equal(JSON.stringify(authorSchema), before)
+
+  const second = harness([versionOk, (p) => {
+    p.pushLine(terminal('{"findings":[{"file":123,"line":null}]}')); p.end(0)
+  }, (p, call) => {
+    const extractPrompt = readFileSync(call.args[call.args.indexOf("--prompt-file") + 1]!, "utf8")
+    const schemaJson = JSON.parse(readFileSync(call.args[call.args.indexOf("--output-schema") + 1]!, "utf8"))
+    assert.deepEqual(schemaJson, expectedStrict)
+    assert.ok(extractPrompt.includes(JSON.stringify(expectedStrict)))
+    assert.match(extractPrompt, /\/findings\/0\/file: must be string/)
+    assert.doesNotMatch(extractPrompt, /line: must be number/)
+    p.pushLine(terminal('{"findings":[{"file":"a.ts","line":null}]}')); p.end(0)
+  }])
+  const repaired = await second.worker.runAgent(spec({ schema: authorSchema }), ctx())
+  assert.deepEqual(repaired.structured, { findings: [{ file: "a.ts", line: null }] })
+  assert.equal(second.spawned.length, 3)
 })
 
 // Regression: a schema miss runs a low-effort extraction exec instead of redoing the original task.

@@ -10,6 +10,7 @@ import { GrokWorker, GROK_MIN_VERSION, type GrokWorkerOpts } from "../src/worker
 import { AgentError, AgentInterrupted, type WorkerProgress } from "../src/worker/index.js"
 import type { SpawnProcess } from "../src/worker/subprocess-jsonl.js"
 import type { AgentSpec, Effort } from "../src/dsl/types.js"
+import { MODELS } from "../src/dsl/models.js"
 
 // An ambient gh token would replace the stub token and print in a failing assertion.
 delete process.env.GH_TOKEN
@@ -619,4 +620,12 @@ test("isolation rejects grokAgent before spawning", async (t) => {
     (err: unknown) => err instanceof AgentError && err.code === "invalid_config" && /grokAgent/.test(err.message),
   )
   assert.equal(h.spawned.length, 0)
+})
+
+test("forwards MODELS.grok and MODELS.grokBuildFast cleanly", async () => {
+  const h = harness([versionOk, happyRun, happyRun])
+  await h.worker.runAgent(spec({ model: MODELS.grok }), ctx())
+  await h.worker.runAgent(spec({ model: MODELS.grokBuildFast }), ctx())
+  assert.equal(flagAfter(h.spawned[1]!.args, "-m"), MODELS.grok)
+  assert.equal(flagAfter(h.spawned[2]!.args, "-m"), MODELS.grokBuildFast)
 })

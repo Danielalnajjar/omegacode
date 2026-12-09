@@ -73,11 +73,24 @@ return await pipeline(
 ```
 
 Plain JavaScript, no imports — the DSL is injected. Each `agent()` spawns a real Codex, Claude
-Code, OpenCode, pi, Grok, Muse, or Cursor agent; omit `provider`/`model` to inherit whatever the run was started with
+Code, OpenCode, pi, Grok, Muse, Cursor, or Antigravity agent; omit `provider`/`model` to inherit whatever the run was started with
 (`--provider --model`, default `codex`), or pin them per call when you want cross-provider
 diversity. Provider and model are **both-or-neither** at every site (per-call, meta defaults,
 CLI flags): a lone `provider:` or `model:` is rejected, so a model meant for one provider can
 never silently ride another provider's call.
+
+### Model catalog (`models`)
+
+Workflow files read pinned model IDs through the injected `models` global (owned by `src/dsl/models.ts`) instead of hardcoding provider strings, and CLI `--model models.<key>` resolves the same catalog:
+
+| Provider | Constants | Notes |
+| --- | --- | --- |
+| `codex` | `models.sol`, `models.astra`, `models.terra`, `models.luna` | Codex CLI (`gpt-*`) |
+| `claude-code` | `models.opus`, `models.fable`, `models.sonnet`, `models.haiku` | Combine with `claudeProfile` for Subscription Picker profiles |
+| `grok` | `models.grok`, `models.grokBuildFast` | Grok CLI (`grok`) |
+| `acp-cursor` | `models.grok` | Cursor ACP (`cursor-agent acp`) |
+| `muse` | `models.museEmber`, `models.museWonderFull`, `models.museWonderFullContributor`, `models.museSpark` | `museWonderFull` dispatches as contributor on Pro (`contributor_mode_enabled`) and Linux hub (`muse-hub`) |
+| `acp-antigravity` | `models.geminiNeon`, `models.geminiHydrogen`, `models.geminiCarbon`, `models.geminiOrchestratorNeon` | Antigravity ACP (`agy acp`) |
 
 Provider-native options stay deliberately provider-specific:
 - Claude Code: `claudeAgent` selects a user-level custom agent. OmegaCode loads only the user
@@ -178,13 +191,13 @@ when messages keep arriving.
 ```js
 return await agent("Find the primary source for this claim and cite it.", {
   provider: "acp-cursor",
-  model: "grok-4.7",
+  model: models.grok,
   effort: "medium",
   sandbox: "read-only",
 })
 ```
 
-For run defaults, pass `--provider acp-cursor --model grok-4.7 --effort medium`.
+For run defaults, pass `--provider acp-cursor --model models.grok --effort medium` (CLI `--model` resolves `models.<family>` against `src/dsl/models.ts`, or accepts an exact model id).
 The worker uses `cursor-agent acp` (protocol fixture pinned to CLI
 `2026.11.19-f005e9d`; override the executable with `CURSOR_AGENT_BIN`). It
 requires an explicit model and effort advertised by the connected Cursor
@@ -223,23 +236,23 @@ on this wire.
 ```js
 return await agent("Review this diff for correctness risks.", {
   provider: "acp-antigravity",
-  model: "gemini-4-neon",
+  model: models.geminiNeon,
   effort: "high",
   sandbox: "read-only",
 })
 ```
 
-For run defaults, pass `--provider acp-antigravity --model gemini-4-neon --effort medium`.
+For run defaults, pass `--provider acp-antigravity --model models.geminiNeon --effort medium` (or pass an exact model id).
 The worker uses `agy acp` (minimum CLI `1.5.13`, enforced at runtime with `provider_outdated`; override the executable with `AGY_BIN`)
 and sets `AGY_CLI_DISABLE_AUTO_UPDATE=1` on every invocation. Agents must never run `agy`
 from a shell with a terminal: OmegaCode always spawns `agy` without a TTY.
 
-Supported models include every Antigravity routing model (`gemini-4-neon`,
-`gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-pro-orchestrator-neon`) plus any exact
+Supported models include every Antigravity routing model (`models.geminiNeon`,
+`models.geminiHydrogen`, `models.geminiCarbon`, `models.geminiOrchestratorNeon`) plus any exact
 suffixed wire variant advertised by `agy acp`. Effort accepts `low`, `medium`, `high`,
-and `xhigh` when advertised (e.g., `gemini-4-carbon` advertises `low|medium|high` only and
+and `xhigh` when advertised (e.g., `models.geminiCarbon` advertises `low|medium|high` only and
 rejects `xhigh`). Unsuffixed models with no `thought_level` selector (such as
-`gemini-pro-orchestrator-neon`) accept omitted effort or neutral `medium`, and reject explicit
+`models.geminiOrchestratorNeon`) accept omitted effort or neutral `medium`, and reject explicit
 `low`, `high`, or `xhigh`.
 
 Sandbox enforcement fails closed on permission requests and file paths: `read-only` maps to
@@ -257,4 +270,4 @@ and falls back to another profile before side effects begin. Background commands
 
 ### Muse workers
 
-Muse uses the existing CLI login and one `muse exec --json` process per attempt. Select `provider: "muse"` together with a model (for example `muse-spark-1.3-contributor`). Effort values pass through unchanged; `maxTurns` sets the model-step limit. Read-only selects the private `omegacode-read-only` permission profile: shell reads remain enabled, direct writes are denied, and the OS sandbox enforces read-only filesystem and restricted network access; full access is explicit; workspace-write is rejected because confinement failed the spike. Per-run private settings remove MCP servers and symlink authentication without copying credentials. `museExecutionProfile: "workflow-research-v1"` instead keeps `btca`, `executor_research`, and `grok_search` from the caller's Muse settings, re-enables them, and expands `${VAR}` in their `headers` and `env` (Muse itself does not); a missing server or unset variable fails with `invalid_config` before launch. The worker starts without `EXECUTOR_API_KEY`, as Codex research workers do. Under read-only it also enables shell network (writes stay denied) and passes `gh auth token` as `GH_TOKEN`, since the sandbox hides gh's keychain login. This is the Muse librarian route: native Muse subagents stay unavailable because the workspace is untrusted. Token usage is reported from the session log; subscription cost remains unpriced (`costUsd: 0`). Muse’s sandbox denies the per-user cache, so read-only Muse workers cannot compile Swift or Clang projects; Node and Python test runs worked in live product runs. Each child gets `TBH_STREAM_IDLE_TIMEOUT_SECS` and `TBH_STREAM_FIRST_EVENT_TIMEOUT_SECS` of 3600 so max reasoning is not killed by Muse's 180s silent-stream default; OmegaCode's stdout stall watchdog uses the same one-hour bound. Set either variable to override. Schema calls always pass `exec --output-schema` (meta provider, terminal text). A remaining Ajv miss still runs one low-effort extraction exec of that answer; the runtime's full-task schema retry is last-resort. `MUSE_BIN` overrides the executable. Run `pnpm verify:muse-smoke -- --bin /path/to/muse` for the opt-in real-binary smoke; ordinary tests use fakes.
+Muse uses the existing CLI login and one `muse exec --json` process per attempt. Select `provider: "muse"` together with a catalog model such as `models.museEmber`, `models.museWonderFull` (or `models.museWonderFullContributor`), or `models.museSpark`. Effort values pass through unchanged; `maxTurns` sets the model-step limit. Read-only selects the private `omegacode-read-only` permission profile: shell reads remain enabled, direct writes are denied, and the OS sandbox enforces read-only filesystem and restricted network access; full access is explicit; workspace-write is rejected because confinement failed the spike. Per-run private settings remove MCP servers and symlink authentication without copying credentials. `museExecutionProfile: "workflow-research-v1"` instead keeps `btca`, `executor_research`, and `grok_search` from the caller's Muse settings, re-enables them, and expands `${VAR}` in their `headers` and `env` (Muse itself does not); a missing server or unset variable fails with `invalid_config` before launch. The worker starts without `EXECUTOR_API_KEY`, as Codex research workers do. Under read-only it also enables shell network (writes stay denied) and passes `gh auth token` as `GH_TOKEN`, since the sandbox hides gh's keychain login. This is the Muse librarian route: native Muse subagents stay unavailable because the workspace is untrusted. Token usage is reported from the session log; subscription cost remains unpriced (`costUsd: 0`). Muse’s sandbox denies the per-user cache, so read-only Muse workers cannot compile Swift or Clang projects; Node and Python test runs worked in live product runs. Each child gets `TBH_STREAM_IDLE_TIMEOUT_SECS` and `TBH_STREAM_FIRST_EVENT_TIMEOUT_SECS` of 3600 so max reasoning is not killed by Muse's 180s silent-stream default; OmegaCode's stdout stall watchdog uses the same one-hour bound. Set either variable to override. Schema calls always pass `exec --output-schema` (meta provider, terminal text). A remaining Ajv miss still runs one low-effort extraction exec of that answer; the runtime's full-task schema retry is last-resort. `MUSE_BIN` overrides the executable. Run `pnpm verify:muse-smoke -- --bin /path/to/muse` for the opt-in real-binary smoke; ordinary tests use fakes.

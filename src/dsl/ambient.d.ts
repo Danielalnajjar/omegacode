@@ -107,7 +107,26 @@ declare global {
   const args: unknown
 
   /** Current model id per family; pin with `{ provider: "codex", model: models.sol }`. */
-  const models: { readonly sol: string; readonly fable: string; readonly opus: string }
+  const models: {
+    readonly sol: string
+    readonly astra: string
+    readonly terra: string
+    readonly luna: string
+    readonly opus: string
+    readonly fable: string
+    readonly sonnet: string
+    readonly haiku: string
+    readonly grok: string
+    readonly grokBuildFast: string
+    readonly museEmber: string
+    readonly museWonderFull: string
+    readonly museWonderFullContributor: string
+    readonly museSpark: string
+    readonly geminiNeon: string
+    readonly geminiHydrogen: string
+    readonly geminiCarbon: string
+    readonly geminiOrchestratorNeon: string
+  }
 }
 
 export {}

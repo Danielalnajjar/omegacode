@@ -13,6 +13,7 @@ import { ClaudeWorker, type QueryFn } from "../src/worker/claude.ts"
 import { ISOLATED_TOOLS } from "../src/worker/claude-isolation.ts"
 import { AgentError, AgentInterrupted, type WorkerContext, type WorkerProgress } from "../src/worker/index.ts"
 import type { AgentSpec } from "../src/dsl/types.ts"
+import { MODELS } from "../src/dsl/models.ts"
 import { USAGE_LIMIT_ERROR_PREFIXES } from "@anthropic-ai/claude-agent-sdk"
 import type { Options, PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk"
 import { setTestEnv } from "./test-env.ts"
@@ -1156,4 +1157,31 @@ test("lanes naming one profile share one resolution that no single lane's abort 
   release()
   await Promise.all(lanes)
   assert.equal(resolutions, 2)
+})
+
+test("ClaudeWorker forwards opus, fable, sonnet, and haiku catalog models through claudeProfile", async () => {
+  const calls: QueryCall[] = []
+  const worker = new ClaudeWorker({
+    queryFn: scripted([resultMsg(), resultMsg(), resultMsg(), resultMsg()], calls),
+    baseEnv: {},
+    profileResolver: async (profileId) => ({
+      profileId,
+      label: "Test Profile",
+      configDir: `/profiles/${profileId}`,
+      claudeCodeExecutable: `/launchers/claude-${profileId}`,
+    }),
+  })
+  const context = ctx()
+  const catalogModels = [MODELS.opus, MODELS.fable, MODELS.sonnet, MODELS.haiku]
+  const prepared = await worker.prepareAgentCall(spec({ claudeProfile: "profile-1", model: MODELS.opus }), context)
+  for (const model of catalogModels) {
+    const res = await prepared(spec({ model, claudeProfile: "profile-1" }), context)
+    assert.equal(res.status, "completed")
+  }
+  assert.deepEqual(calls.map((c) => c.options.model), catalogModels)
+  for (const call of calls) {
+    assert.equal(call.options.env?.CLAUDE_CONFIG_DIR, "/profiles/profile-1")
+    assert.equal(call.options.pathToClaudeCodeExecutable, "/launchers/claude-profile-1")
+  }
+  assert.deepEqual(context.events.filter((e) => e.kind === "claude-profile"), [{ kind: "claude-profile", label: "Test Profile" }])
 })

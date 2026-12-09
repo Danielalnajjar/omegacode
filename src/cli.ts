@@ -16,6 +16,7 @@ import { startViewer } from "./server/serve.js"
 import { AgentError, AgentInterrupted } from "./worker/index.js"
 import { proveClaudeIsolation } from "./worker/claude-preflight.js"
 import { proveGrokIsolation } from "./worker/grok-preflight.js"
+import { MODELS, type ModelFamily } from "./dsl/models.js"
 import { DEFAULTS, PROVIDER_IDS, type Effort, type Sandbox } from "./dsl/types.js"
 import { postOtlpTraces, projectRunToOtlp } from "./otel/export.js"
 
@@ -414,6 +415,14 @@ function dirSize(dir: string): number {
   return total
 }
 
+/** Resolve a CLI `--model` flag: `models.<family>` maps through `MODELS`, otherwise pass verbatim. */
+export function resolveModelFlag(raw: string): string {
+  if (!raw.startsWith("models.")) return raw
+  const key = raw.slice("models.".length)
+  if (Object.hasOwn(MODELS, key)) return MODELS[key as ModelFamily]
+  throw new UsageError(`unknown model family "${raw}"; expected one of: ${Object.keys(MODELS).map((k) => `models.${k}`).join(", ")}`)
+}
+
 async function cmdRun(flags: Flags): Promise<void> {
   const file = (flags._ as string[])[1]
   if (!file) {
@@ -429,12 +438,13 @@ async function cmdRun(flags: Flags): Promise<void> {
   const overrides: RunOverrides = {}
   const provider = enumFlag(flags, "provider", PROVIDERS)
   if (provider) overrides.provider = provider
-  const model = str(flags.model)
-  if (model) overrides.model = model
-  if ((overrides.provider === undefined) !== (overrides.model === undefined)) {
-    const given = overrides.provider !== undefined ? `--provider ${overrides.provider} was given without --model` : `--model ${overrides.model} was given without --provider`
+  const rawModel = str(flags.model)
+  const hasModel = rawModel !== undefined && rawModel.length > 0
+  if ((overrides.provider === undefined) !== !hasModel) {
+    const given = overrides.provider !== undefined ? `--provider ${overrides.provider} was given without --model` : `--model ${rawModel} was given without --provider`
     throw new UsageError(`${given}; set --provider and --model together, or omit both to use the workflow defaults. Run \`omegacode run --help\` for all flags.`)
   }
+  if (hasModel) overrides.model = resolveModelFlag(rawModel)
   const effort = enumFlag(flags, "effort", EFFORTS)
   if (effort) overrides.effort = effort
   const sandbox = enumFlag(flags, "sandbox", SANDBOXES)
@@ -1017,7 +1027,7 @@ Usage:
   omegacode run <file.workflow.js | name> [options]   Run a workflow (by path or saved name)
       --args '<json>' | --args-file <f>    input exposed as the \`args\` global
       --provider ${PROVIDER_IDS.join("|")}   default provider (per-agent opts override)
-      --model <m>                          default model — set together with --provider (both or neither)
+      --model <m>                          default model (id or models.<family>) — set together with --provider (both or neither)
       --effort <e>  --sandbox read-only|workspace-write|danger-full-access
       --cwd <dir>  --concurrency <N>       working dir; max concurrent agents (default ${DEFAULTS.concurrency})
       --agent-timeout-ms <N>               per-agent wall-clock limit (default ${DEFAULTS.agentTimeoutMs}; 0 disables)

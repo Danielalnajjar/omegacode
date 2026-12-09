@@ -407,7 +407,7 @@ export class AntigravityAcpWorker implements Worker {
       stderrLimit: 0,
       onServerRequest: (id, method, params) => {
         const activeSession = prompting || backgroundToolCalls.size > 0 ? sessionId : undefined
-        const frame = serverReply(
+        const { frame, approved } = serverReply(
           id,
           method,
           params,
@@ -417,6 +417,7 @@ export class AntigravityAcpWorker implements Worker {
           openToolCalls,
           backgroundToolCalls,
         )
+        if (approved) sawToolCall = true
         try {
           client.send(frame)
         } catch (err) {
@@ -973,7 +974,7 @@ function serverReply(
   activeSession?: string,
   openToolCalls?: ReadonlyMap<string, ToolCallState>,
   backgroundToolCalls?: ReadonlyMap<string, ToolCallState>,
-): string {
+): { frame: string; approved: boolean } {
   if (method === "session/request_permission") {
     const request = asRecord(params)
     const rawCall = asRecord(request?.toolCall)
@@ -990,17 +991,23 @@ function serverReply(
     const option = options.map(asRecord).find((candidate) =>
       candidate?.kind === wanted && typeof candidate.optionId === "string",
     )
-    return encodeResult(id, {
-      outcome: option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" },
-    })
+    return {
+      frame: encodeResult(id, {
+        outcome: option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" },
+      }),
+      approved: active && wanted === "allow_once" && option !== undefined,
+    }
   }
-  return JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Client method not supported" } })
+  return {
+    frame: JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Client method not supported" } }),
+    approved: false,
+  }
 }
 
 function normalizeCandidatePath(raw: string): string | null {
   const t = raw.trim()
   if (!t) return null
-  if (/\$(?:HOME\b|\{HOME\}|\()/.test(t) || t.includes("`") || (t.startsWith("~") && t !== "~" && !t.startsWith("~/"))) {
+  if (/\$(?:\{?(?:HOME|PWD|OLDPWD)\b|\()/.test(t) || t.includes("`") || (t.startsWith("~") && t !== "~" && !t.startsWith("~/"))) {
     return null
   }
   if (t === "~") return homedir()
@@ -1071,10 +1078,25 @@ function rawInputsCwdAllowed(cwd: string, rawInputs: Record<string, unknown>[]):
   return true
 }
 
+function stripShellGroupDelims(token: string): string {
+  return token.includes("${")
+    ? token.replace(/^[({]+/, "")
+    : token.replace(/^[({]+|[)}]+$/g, "")
+}
+
 function shellTokens(segment: string): { base: string; args: string[] } | undefined {
-  const tokens = segment.trim().split(/\s+/).filter(Boolean)
+  const tokens = segment
+    .trim()
+    .split(/\s+/)
+    .map(stripShellGroupDelims)
+    .filter(Boolean)
   let i = 0
-  while (i < tokens.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]!) || tokens[i] === "env")) i += 1
+  while (
+    i < tokens.length
+    && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]!) || tokens[i] === "env" || tokens[i] === "builtin" || tokens[i] === "command")
+  ) {
+    i += 1
+  }
   const prog = tokens[i]
   if (!prog) return undefined
   const base = prog.split("/").pop() ?? prog
@@ -1119,8 +1141,9 @@ function antigravityBashOutsideCwd(cwd: string, command: string): string | undef
   if (claudeEscape !== undefined) return claudeEscape
   if (hasOutsideCd(cwd, command)) return "cd outside cwd"
 
-  for (const m of command.matchAll(/\d*>>?\s*([^\s|;&<>]+)/g)) {
-    const target = unquoteToken(m[1]!)
+  for (const m of command.matchAll(/\d*(?:>>?|>\||&>)\s*([^\s|;&<>]+)/g)) {
+    const rawTarget = m[1]!.includes("${") ? m[1]! : m[1]!.replace(/[)}]+$/, "")
+    const target = unquoteToken(rawTarget)
     if (!target || DEV_SINKS.has(target)) continue
     const norm = normalizeCandidatePath(target)
     if (norm === null || !withinCwd(cwd, norm)) return target
@@ -1137,6 +1160,8 @@ function antigravityBashOutsideCwd(cwd: string, command: string): string | undef
       else if (TARGET_FLAGS.has(tok) && i + 1 < parsed.args.length) {
         flagTarget = parsed.args[i + 1]!
         i += 1
+      } else if (!tok.startsWith("--") && (tok.startsWith("-o") || tok.startsWith("-t")) && tok.length > 2) {
+        flagTarget = tok.slice(2)
       }
       if (flagTarget !== undefined) {
         const cleaned = unquoteToken(flagTarget)

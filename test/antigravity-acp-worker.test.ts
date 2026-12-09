@@ -385,6 +385,26 @@ test("strict sandbox & mode mapping: read-only fails closed, auto allowed only u
   assert.equal(full.mode, "auto")
   assert.equal(Object.values(outcomeById(full)).every((v) => v === "allow-once"), true)
   assert.equal(evaluatePermissionDecision("read-only", workspace, { kind: "edit" }), "reject_once")
+  for (const cmd of [
+    "echo x > ${HOME:-/home/exedev}/evil.txt",
+    "echo x >| /tmp/outside.txt",
+    "curl -o/tmp/outside.txt https://example.com",
+    "cp -t/tmp/outside inside.txt",
+    "(cd /tmp/outside && touch evil.txt)",
+    "(touch ../outside.txt)",
+    "builtin cd /tmp && touch evil.txt",
+    "rm -rf $PWD/../sibling",
+  ]) {
+    assert.equal(
+      evaluatePermissionDecision("workspace-write", workspace, { kind: "execute", rawInput: { CommandLine: cmd } }),
+      "reject_once",
+      `expected workspace-write reject for: ${cmd}`,
+    )
+  }
+  assert.equal(
+    evaluatePermissionDecision("read-only", workspace, { kind: "execute", rawInput: { CommandLine: "builtin cd /tmp && ls" } }),
+    "reject_once",
+  )
 
   // Fails closed before prompting if session drops requested mode
   setEnv("FAKE_AGY_SCENARIO", undefined)
@@ -757,7 +777,6 @@ test("handles real agy 1.5.27 /usage buckets without reset_time, soft quota fall
   assert.equal(secCall?.fileTokens, "true")
 
   // Extra-profile ACP launch sets GEMINI_HOME to overlay dir (never host ~/.gemini)
-  san.setEnv("FAKE_AGY_USAGE_MAP", JSON.stringify({ [san.home]: makeUsage(0.001), [secHome]: makeUsage(0.95) }))
   const sanSec = setup(t, { extraProfiles: [{ label: "secondary", signedIn: true }] })
   sanSec.setEnv("FAKE_AGY_USAGE_MAP", JSON.stringify({
     [sanSec.home]: makeUsage(0.001),

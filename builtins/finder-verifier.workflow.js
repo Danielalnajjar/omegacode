@@ -138,14 +138,16 @@ const topClaudeProfile = cleanProfile(cfg.claudeProfile)
 
 const finderSpec = resolveOptionalSpec(cfg.finder, topClaudeProfile, "finder", null)
 const verifierSpec = resolveOptionalSpec(cfg.verifier, topClaudeProfile, "verifier", cfg.finder !== undefined ? finderSpec : null)
-const synthFallback = cfg.verifier !== undefined ? verifierSpec : cfg.finder !== undefined ? finderSpec : null
 const synthSpec = resolveOptionalSpec(
   cfg.synthesizer,
   topClaudeProfile,
   "synthesizer",
-  synthFallback,
+  verifierSpec,
   cfg.synthesizer?.effort ? undefined : "medium",
 )
+if (topClaudeProfile && ![finderSpec, verifierSpec, synthSpec].some((s) => s.provider === "claude-code")) {
+  log(`warning: top-level "claudeProfile" ("${topClaudeProfile}") ignored because finder/verifier/synthesizer do not select provider "claude-code"`)
+}
 
 const FINDING_SCHEMA = {
   type: "object",
@@ -202,7 +204,7 @@ const angleResults = await pipeline(
   (review, angle) => {
     const candidates = Array.isArray(review?.findings) ? review.findings.slice(0, maxPerAngle) : []
     if (candidates.length === 0) {
-      return { candidateCount: 0, refutedCount: 0, surviving: [] }
+      return { candidateCount: 0, refutedCount: 0, unverifiedCount: 0, surviving: [] }
     }
     const name = angleLabel(angle)
     return parallel(
@@ -230,13 +232,14 @@ const angleResults = await pipeline(
       ),
     ).then((checks) => {
       let refutedCount = 0
+      let unverifiedCount = 0
       const surviving = []
       for (const item of checks) {
-        if (!item) continue // verifier failed — omit unverified item rather than promoting
-        if (item.refuted) refutedCount += 1
+        if (!item) unverifiedCount += 1 // verifier failed — track explicitly instead of silently dropping
+        else if (item.refuted) refutedCount += 1
         else surviving.push(item.finding)
       }
-      return { candidateCount: candidates.length, refutedCount, surviving }
+      return { candidateCount: candidates.length, refutedCount, unverifiedCount, surviving }
     })
   },
 )
@@ -251,8 +254,12 @@ if (completedAngles.length < angles.length) {
 phase("Verify")
 const totalCandidates = completedAngles.reduce((sum, a) => sum + a.candidateCount, 0)
 const refutedCount = completedAngles.reduce((sum, a) => sum + a.refutedCount, 0)
+const unverifiedCount = completedAngles.reduce((sum, a) => sum + a.unverifiedCount, 0)
 const surviving = completedAngles.flatMap((a) => a.surviving)
-log(`${surviving.length} surviving / ${totalCandidates} candidate(s) (${refutedCount} refuted)`)
+if (unverifiedCount > 0) {
+  log(`warning: ${unverifiedCount} candidate(s) could not be verified due to verifier failures`)
+}
+log(`${surviving.length} surviving / ${totalCandidates} candidate(s) (${refutedCount} refuted, ${unverifiedCount} unverified)`)
 
 phase("Report")
 const ranked = surviving
@@ -271,15 +278,16 @@ if (findings.length === 0) {
     angles: angles.length,
     totalCandidates,
     refutedCount,
+    unverifiedCount,
     findings: [],
-    report: `Checked ${target} across ${completedAngles.length}/${angles.length} angles: ${totalCandidates} candidate(s), ${refutedCount} refuted, 0 surviving findings.`,
+    report: `Checked ${target} across ${completedAngles.length}/${angles.length} angles: ${totalCandidates} candidate(s), ${refutedCount} refuted, ${unverifiedCount} unverified, 0 surviving findings.`,
   }
 }
 
 const report = await agent(
   `Produce a concise, deduplicated findings report for ${target}. ${totalCandidates} candidate finding(s) ` +
-    `were checked; ${refutedCount} were refuted and ${findings.length} survived (${ranked.length} total ` +
-    `before the ${maxReport} cap).\n` +
+    `were checked; ${refutedCount} were refuted, ${unverifiedCount} could not be verified (verifier failed), ` +
+    `and ${findings.length} survived (${ranked.length} total before the ${maxReport} cap).\n` +
     `Open with a 2-3 sentence assessment, then list deduplicated findings preserving CONFIRMED before ` +
     `PLAUSIBLE and severity order (severity, verdict, file:line, issue, fix direction in one sentence).\n\n` +
     `Surviving findings (JSON):\n${JSON.stringify(findings, null, 2)}`,
@@ -296,6 +304,7 @@ return {
   angles: angles.length,
   totalCandidates,
   refutedCount,
+  unverifiedCount,
   findings,
   report,
 }

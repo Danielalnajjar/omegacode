@@ -138,6 +138,9 @@ const synthSpec = resolveOptionalSpec(
   args.worker !== undefined ? workerSpec : null,
   args.synthesizer?.effort ? undefined : "medium",
 )
+if (topClaudeProfile && workerSpec.provider !== "claude-code" && (!wantSynthesize || synthSpec.provider !== "claude-code")) {
+  log(`warning: top-level "claudeProfile" ("${topClaudeProfile}") ignored because neither worker nor synthesizer sets provider "claude-code"`)
+}
 
 const ITEM_SCHEMA = {
   type: "object",

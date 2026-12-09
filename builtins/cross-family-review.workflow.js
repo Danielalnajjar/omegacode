@@ -21,14 +21,6 @@ const DEFAULT_TARGET =
   "uncommitted changes; if already on the default branch, the most recent commit plus any " +
   "uncommitted changes"
 
-const DEFAULT_PANEL = [
-  { family: "codex", name: "Codex", provider: "codex", model: models.sol, effort: "high" },
-  { family: "gemini", name: "Gemini", provider: "acp-antigravity", model: models.geminiNeon, effort: "high" },
-  { family: "muse", name: "Muse", provider: "muse", model: models.museEmber, effort: "xhigh" },
-  { family: "claude", name: "Claude", provider: "claude-code", model: models.opus, effort: "high" },
-  { family: "grok", name: "Grok", provider: "acp-cursor", model: models.grok, effort: "high" },
-]
-
 const PROVIDER_DEFAULTS = {
   codex: { family: "codex", name: "Codex", model: models.sol, effort: "high" },
   "acp-antigravity": { family: "gemini", name: "Gemini", model: models.geminiNeon, effort: "high" },
@@ -37,6 +29,11 @@ const PROVIDER_DEFAULTS = {
   "acp-cursor": { family: "grok", name: "Grok", model: models.grok, effort: "high" },
   grok: { family: "grok", name: "Grok", model: models.grok, effort: "high" },
 }
+
+const DEFAULT_PANEL = ["codex", "acp-antigravity", "muse", "claude-code", "acp-cursor"].map((provider) => ({
+  provider,
+  ...PROVIDER_DEFAULTS[provider],
+}))
 
 const normalizeFamily = (raw) => {
   const token = String(raw || "").trim().toLowerCase()
@@ -158,17 +155,24 @@ const rawExclusions = [
 ]
 const excludedFamilies = new Set(rawExclusions.map(normalizeFamily))
 const excludedProviders = new Set(rawExclusions.map((x) => x.toLowerCase()))
+const isExcluded = (entry) => excludedFamilies.has(entry.family) || excludedProviders.has(entry.provider.toLowerCase())
 
 let selected
 if (cfg.reviewers !== undefined) {
   if (!Array.isArray(cfg.reviewers) || cfg.reviewers.length === 0) {
     throw new Error(`cross-family-review: "reviewers" must be a non-empty array when provided`)
   }
-  selected = cfg.reviewers.map((r, i) => resolveSpec(r, topClaudeProfile, undefined, `reviewers[${i}]`))
+  selected = cfg.reviewers.map((r, i) => {
+    const spec = resolveSpec(r, topClaudeProfile, undefined, `reviewers[${i}]`)
+    if (isExcluded(spec)) {
+      throw new Error(
+        `cross-family-review: reviewers[${i}] "${spec.name}" (${spec.provider}) conflicts with exclusions (${rawExclusions.join(", ")})`,
+      )
+    }
+    return spec
+  })
 } else {
-  const eligible = DEFAULT_PANEL.filter(
-    (entry) => !excludedFamilies.has(entry.family) && !excludedProviders.has(entry.provider.toLowerCase()),
-  )
+  const eligible = DEFAULT_PANEL.filter((entry) => !isExcluded(entry))
   if (eligible.length === 0) {
     throw new Error(
       `cross-family-review: exclusions (${rawExclusions.join(", ") || "none"}) left no eligible reviewers; loosen exclusions or supply "reviewers"`,
@@ -183,16 +187,26 @@ if (cfg.reviewers !== undefined) {
   }))
 }
 
-// Disambiguate duplicate reviewer names so schema enum validation stays unique.
-const seenNames = new Map()
+// Disambiguate duplicate reviewer names globally so SYNTHESIS_SCHEMA foundBy enums never collide.
+const usedNames = new Set()
 selected = selected.map((r) => {
-  const seen = (seenNames.get(r.name) ?? 0) + 1
-  seenNames.set(r.name, seen)
-  return seen === 1 ? r : { ...r, name: `${r.name} #${seen}` }
+  let candidate = r.name
+  if (usedNames.has(candidate)) {
+    let n = 2
+    while (usedNames.has(`${r.name} #${n}`)) n += 1
+    candidate = `${r.name} #${n}`
+  }
+  usedNames.add(candidate)
+  return candidate === r.name ? r : { ...r, name: candidate }
 })
 
 const explicitSynth =
   cfg.synthesizer !== undefined ? resolveSpec(cfg.synthesizer, topClaudeProfile, "medium", "synthesizer") : null
+if (explicitSynth && isExcluded(explicitSynth)) {
+  throw new Error(
+    `cross-family-review: synthesizer "${explicitSynth.name}" (${explicitSynth.provider}) conflicts with exclusions (${rawExclusions.join(", ")})`,
+  )
+}
 
 const REVIEW_SCHEMA = {
   type: "object",

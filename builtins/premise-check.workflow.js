@@ -14,25 +14,25 @@ export const meta = {
   ],
 }
 
-// Ordered per routes.json second-opinion; when count > 1, one challenger per distinct family is chosen.
-const DEFAULT_CHALLENGERS = [
-  { family: "gemini", name: "Gemini Neon", provider: "acp-antigravity", model: models.geminiNeon, effort: "high" },
-  { family: "gemini", name: "Gemini Carbon", provider: "acp-antigravity", model: models.geminiCarbon, effort: "high" },
-  { family: "grok", name: "Grok", provider: "acp-cursor", model: models.grok, effort: "high" },
-  { family: "muse", name: "Muse Ember", provider: "muse", model: models.museEmber, effort: "xhigh" },
-  { family: "muse", name: "Muse Wonder", provider: "muse", model: models.museWonderFull, effort: "xhigh" },
-  { family: "codex", name: "Codex", provider: "codex", model: models.sol, effort: "high" },
-  { family: "claude", name: "Claude", provider: "claude-code", model: models.opus, effort: "high" },
-]
-
 const PROVIDER_DEFAULTS = {
   codex: { family: "codex", name: "Codex", model: models.sol, effort: "high" },
-  "acp-antigravity": { family: "gemini", name: "Gemini", model: models.geminiNeon, effort: "high" },
-  muse: { family: "muse", name: "Muse", model: models.museEmber, effort: "xhigh" },
+  "acp-antigravity": { family: "gemini", name: "Gemini Neon", model: models.geminiNeon, effort: "high" },
+  muse: { family: "muse", name: "Muse Ember", model: models.museEmber, effort: "xhigh" },
   "claude-code": { family: "claude", name: "Claude", model: models.opus, effort: "high" },
   "acp-cursor": { family: "grok", name: "Grok", model: models.grok, effort: "high" },
   grok: { family: "grok", name: "Grok", model: models.grok, effort: "high" },
 }
+
+// Ordered per routes.json second-opinion; when count > 1, one challenger per distinct family is chosen.
+const DEFAULT_CHALLENGERS = [
+  { provider: "acp-antigravity", ...PROVIDER_DEFAULTS["acp-antigravity"] },
+  { family: "gemini", name: "Gemini Carbon", provider: "acp-antigravity", model: models.geminiCarbon, effort: "high" },
+  { provider: "acp-cursor", ...PROVIDER_DEFAULTS["acp-cursor"] },
+  { provider: "muse", ...PROVIDER_DEFAULTS.muse },
+  { family: "muse", name: "Muse Wonder", provider: "muse", model: models.museWonderFull, effort: "xhigh" },
+  { provider: "codex", ...PROVIDER_DEFAULTS.codex },
+  { provider: "claude-code", ...PROVIDER_DEFAULTS["claude-code"] },
+]
 
 const normalizeFamily = (raw) => {
   const token = String(raw || "").trim().toLowerCase()
@@ -148,17 +148,24 @@ const rawExclusions = [
 ]
 const excludedFamilies = new Set(rawExclusions.map(normalizeFamily))
 const excludedProviders = new Set(rawExclusions.map((x) => x.toLowerCase()))
+const isExcluded = (entry) => excludedFamilies.has(entry.family) || excludedProviders.has(entry.provider.toLowerCase())
 
 let selected
 if (cfg.challengers !== undefined) {
   if (!Array.isArray(cfg.challengers) || cfg.challengers.length === 0) {
     throw new Error(`premise-check: "challengers" must be a non-empty array when provided`)
   }
-  selected = cfg.challengers.map((c, i) => resolveSpec(c, topClaudeProfile, undefined, `challengers[${i}]`))
+  selected = cfg.challengers.map((c, i) => {
+    const spec = resolveSpec(c, topClaudeProfile, undefined, `challengers[${i}]`)
+    if (isExcluded(spec)) {
+      throw new Error(
+        `premise-check: challengers[${i}] "${spec.name}" (${spec.provider}) conflicts with exclusions (${rawExclusions.join(", ")})`,
+      )
+    }
+    return spec
+  })
 } else {
-  const eligible = DEFAULT_CHALLENGERS.filter(
-    (entry) => !excludedFamilies.has(entry.family) && !excludedProviders.has(entry.provider.toLowerCase()),
-  )
+  const eligible = DEFAULT_CHALLENGERS.filter((entry) => !isExcluded(entry))
   // Pick at most one challenger per family so multi-challenger panels remain cross-family.
   const picked = []
   const usedFamilies = new Set()
@@ -182,15 +189,25 @@ if (cfg.challengers !== undefined) {
   selected = picked
 }
 
-const seenNames = new Map()
+const usedNames = new Set()
 selected = selected.map((c) => {
-  const seen = (seenNames.get(c.name) ?? 0) + 1
-  seenNames.set(c.name, seen)
-  return seen === 1 ? c : { ...c, name: `${c.name} #${seen}` }
+  let candidate = c.name
+  if (usedNames.has(candidate)) {
+    let n = 2
+    while (usedNames.has(`${c.name} #${n}`)) n += 1
+    candidate = `${c.name} #${n}`
+  }
+  usedNames.add(candidate)
+  return candidate === c.name ? c : { ...c, name: candidate }
 })
 
 const explicitSynth =
   cfg.synthesizer !== undefined ? resolveSpec(cfg.synthesizer, topClaudeProfile, "medium", "synthesizer") : null
+if (explicitSynth && isExcluded(explicitSynth)) {
+  throw new Error(
+    `premise-check: synthesizer "${explicitSynth.name}" (${explicitSynth.provider}) conflicts with exclusions (${rawExclusions.join(", ")})`,
+  )
+}
 
 const CHALLENGE_SCHEMA = {
   type: "object",
@@ -218,7 +235,6 @@ const CHALLENGE_SCHEMA = {
 }
 
 const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3 }
-const VERDICT_RANK = { flawed: 0, "needs-revision": 1, sound: 2 }
 
 phase("Challenge")
 log(`checking premises with ${selected.map((c) => `${c.name} (${c.provider}/${c.model})`).join(", ")}`)
@@ -347,13 +363,8 @@ const synthesis = await agent(
   },
 )
 
-const worstVerdict = completed.reduce(
-  (worst, cur) => ((VERDICT_RANK[cur.verdict] ?? 99) < (VERDICT_RANK[worst] ?? 99) ? cur.verdict : worst),
-  synthesis.verdict || "sound",
-)
-
 return {
-  verdict: synthesis.verdict || worstVerdict,
+  verdict: synthesis.verdict,
   challengers: completed.map((c) => ({
     challenger: c.challenger,
     provider: c.provider,

@@ -816,6 +816,8 @@ async function cmdDoctor(): Promise<void> {
   const { PI_MIN_VERSION } = await import("./worker/pi.js")
   const { MUSE_MIN_VERSION } = await import("./worker/muse.js")
   const { GROK_MIN_VERSION } = await import("./worker/grok.js")
+  const { ANTIGRAVITY_MIN_VERSION } = await import("./worker/antigravity-acp.js")
+  const { isAntigravityProfileSignedIn, listAntigravityProfiles, sanitizeAntigravitySpawnEnv } = await import("./worker/antigravity-profiles.js")
 
   const check = (bin: string, args: string[], opts: { env?: NodeJS.ProcessEnv; cwd?: string } = {}): string => {
     try {
@@ -842,6 +844,7 @@ async function cmdDoctor(): Promise<void> {
   const piBin = process.env.PI_BIN ?? "pi"
   const museBin = process.env.MUSE_BIN ?? "muse"
   const grokBin = process.env.GROK_BIN ?? "grok"
+  const agyBin = process.env.AGY_BIN ?? "agy"
 
   // pi probes run isolated (scratch agent dir, neutral cwd): old binaries wrote lock files and a
   // repo-local .pi even on --version, and 0.79.1 is not confirmed clean.
@@ -853,16 +856,26 @@ async function cmdDoctor(): Promise<void> {
     rmSync(piScratch, { recursive: true, force: true })
   }
 
+  const agyOut = withMin(
+    check(agyBin, ["--version"], { env: { ...sanitizeAntigravitySpawnEnv(process.env), AGY_CLI_DISABLE_AUTO_UPDATE: "1" } }),
+    ANTIGRAVITY_MIN_VERSION,
+    "upgrade the Antigravity CLI (agy)",
+  )
+  const agyProfiles = listAntigravityProfiles().map((p) =>
+    isAntigravityProfileSignedIn(p) ? p.label : `${p.label} [unsigned]`,
+  )
+
   console.log("omegacode doctor")
-  console.log(`  fake worker  : ok`)
-  console.log(`  codex        : ${check(codexBin, ["--version"])}`)
-  console.log(`  claude-code  : ${check("claude", ["--version"])}`)
-  console.log(`  opencode     : ${withMin(check(opencodeBin, ["--version"]), OPENCODE_MIN_VERSION, "upgrade the opencode CLI")}`)
-  console.log(`  pi           : ${withMin(piOut, PI_MIN_VERSION, "bun add -g @earendil-works/pi-coding-agent")}`)
-  console.log(`  grok         : ${withMin(check(grokBin, ["--version"]), GROK_MIN_VERSION, "upgrade the grok CLI")}`)
-  console.log(`  muse         : ${withMin(check(museBin, ["--version"]), MUSE_MIN_VERSION, "upgrade the Muse CLI")}`)
-  console.log(`  acp-cursor   : ${check(process.env.CURSOR_AGENT_BIN ?? "cursor-agent", ["--version"])}`)
-  console.log(`  data dir     : ${dataRoot()}`)
+  console.log(`  fake worker     : ok`)
+  console.log(`  codex           : ${check(codexBin, ["--version"])}`)
+  console.log(`  claude-code     : ${check("claude", ["--version"])}`)
+  console.log(`  opencode        : ${withMin(check(opencodeBin, ["--version"]), OPENCODE_MIN_VERSION, "upgrade the opencode CLI")}`)
+  console.log(`  pi              : ${withMin(piOut, PI_MIN_VERSION, "bun add -g @earendil-works/pi-coding-agent")}`)
+  console.log(`  grok            : ${withMin(check(grokBin, ["--version"]), GROK_MIN_VERSION, "upgrade the grok CLI")}`)
+  console.log(`  muse            : ${withMin(check(museBin, ["--version"]), MUSE_MIN_VERSION, "upgrade the Muse CLI")}`)
+  console.log(`  acp-cursor      : ${check(process.env.CURSOR_AGENT_BIN ?? "cursor-agent", ["--version"])}`)
+  console.log(`  acp-antigravity : ${agyOut} (profiles: ${agyProfiles.join(", ")})`)
+  console.log(`  data dir        : ${dataRoot()}`)
 }
 
 /**

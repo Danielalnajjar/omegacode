@@ -50,6 +50,7 @@ export interface RunOverrides {
   museBin?: string
   grokBin?: string
   cursorAcpBin?: string
+  antigravityBin?: string
   /** Bound concurrent Codex thread initialization without reducing model-turn concurrency. */
   codexThreadStartConcurrency?: number
 }
@@ -188,6 +189,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     museBin: opts.overrides?.museBin ?? process.env.MUSE_BIN,
     grokBin: opts.overrides?.grokBin ?? process.env.GROK_BIN,
     cursorAcpBin: opts.overrides?.cursorAcpBin,
+    antigravityBin: opts.overrides?.antigravityBin ?? process.env.AGY_BIN,
     codexThreadStartConcurrency: opts.overrides?.codexThreadStartConcurrency,
     // Claude-specific factory defaults (L5). Only forwarded when the provider is claude-code; a
     // per-call opts.model still overrides via AgentSpec.model.

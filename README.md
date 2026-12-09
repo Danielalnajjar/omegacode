@@ -218,6 +218,38 @@ JSON answers. The ACP prompt has a 30-minute request deadline in addition
 to the workflow's agent timeout. Cursor does not report per-turn token usage
 on this wire.
 
+### Antigravity ACP workers
+
+```js
+return await agent("Review this diff for correctness risks.", {
+  provider: "acp-antigravity",
+  model: "gemini-4-neon",
+  effort: "high",
+  sandbox: "read-only",
+})
+```
+
+For run defaults, pass `--provider acp-antigravity --model gemini-4-neon --effort medium`.
+The worker uses `agy acp` (minimum CLI `1.5.13`; override the executable with `AGY_BIN`)
+and sets `AGY_CLI_DISABLE_AUTO_UPDATE=1` on every invocation. Agents must never run `agy`
+from a shell with a terminal: OmegaCode always spawns `agy` without a TTY.
+
+Supported models include every Antigravity routing model (`gemini-4-neon`,
+`gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-pro-orchestrator-neon`) plus any exact
+suffixed wire variant advertised by `agy acp`. Effort accepts `low`, `medium`, `high`,
+and `xhigh` when advertised (e.g., `gemini-4-carbon` advertises `low|medium|high` only and
+rejects `xhigh`; `gemini-pro-orchestrator-neon` has no `thought_level` selector).
+
+Sandbox enforcement is strict and fail-closed: `read-only` maps to ACP mode `default`
+(denying edits, mutations, unknown tool kinds, and outside-`cwd` paths),
+`workspace-write` maps to `accept-edits` (symlinks checked against `cwd`), and
+`danger-full-access` is the sole mode that maps to `auto`. When multiple signed-in
+profiles exist (`default` under `~/.gemini` and extras under `~/.gemini-profiles/<label>`),
+OmegaCode selects the profile with the most `/usage` headroom, keeps a stable per-profile
+`--gemini-dir` under `$OMEGACODE_HOME/antigravity/gemini-dirs-v1/<profile>` to preserve the
+prompt prefix cache, and falls back to the next profile on quota or auth errors. Background
+commands that outlive `end_turn` are tracked until completion before continuing the session.
+
 ### Muse workers
 
 Muse uses the existing CLI login and one `muse exec --json` process per attempt. Select `provider: "muse"` together with a model (for example `muse-spark-1.3-contributor`). Effort values pass through unchanged; `maxTurns` sets the model-step limit. Read-only selects the private `omegacode-read-only` permission profile: shell reads remain enabled, direct writes are denied, and the OS sandbox enforces read-only filesystem and restricted network access; full access is explicit; workspace-write is rejected because confinement failed the spike. Per-run private settings remove MCP servers and symlink authentication without copying credentials. `museExecutionProfile: "workflow-research-v1"` instead keeps `btca`, `executor_research`, and `grok_search` from the caller's Muse settings, re-enables them, and expands `${VAR}` in their `headers` and `env` (Muse itself does not); a missing server or unset variable fails with `invalid_config` before launch. The worker starts without `EXECUTOR_API_KEY`, as Codex research workers do. Under read-only it also enables shell network (writes stay denied) and passes `gh auth token` as `GH_TOKEN`, since the sandbox hides gh's keychain login. This is the Muse librarian route: native Muse subagents stay unavailable because the workspace is untrusted. Token usage is reported from the session log; subscription cost remains unpriced (`costUsd: 0`). Muse’s sandbox denies the per-user cache, so read-only Muse workers cannot compile Swift or Clang projects; Node and Python test runs worked in live product runs. Each child gets `TBH_STREAM_IDLE_TIMEOUT_SECS` and `TBH_STREAM_FIRST_EVENT_TIMEOUT_SECS` of 3600 so max reasoning is not killed by Muse's 180s silent-stream default; OmegaCode's stdout stall watchdog uses the same one-hour bound. Set either variable to override. Schema calls always pass `exec --output-schema` (meta provider, terminal text). A remaining Ajv miss still runs one low-effort extraction exec of that answer; the runtime's full-task schema retry is last-resort. `MUSE_BIN` overrides the executable. Run `pnpm verify:muse-smoke -- --bin /path/to/muse` for the opt-in real-binary smoke; ordinary tests use fakes.

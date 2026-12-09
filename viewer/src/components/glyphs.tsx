@@ -63,6 +63,7 @@ export function ProviderIcon({ provider, className }: { provider: ProviderId; cl
   if (provider === "muse") return <MonogramBadge label="M" className={className} />
   if (provider === "grok") return <MonogramBadge label="G" className={className} />
   if (provider === "acp-cursor") return <MonogramBadge label="C" className={className} />
+  if (provider === "acp-antigravity") return <MonogramBadge label="AG" className={className} />
   return <MonogramBadge label="·" className={className} />
 }
 

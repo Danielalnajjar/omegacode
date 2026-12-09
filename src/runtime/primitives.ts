@@ -1046,9 +1046,9 @@ function isProviderProgress(event: WorkerProgress): boolean {
     case "usage":
       return hasProviderUsage(event.usage)
     case "phase":
-      // Codex has finished its working turn; Cursor has received answer bytes
-      // it must buffer before publishing the verified result.
-      return event.phase === "extraction" || event.phase === "cursor-response"
+      // Codex has finished its working turn; ACP workers have received answer bytes
+      // they must buffer or emit before publishing the verified result.
+      return event.phase === "extraction" || event.phase === "cursor-response" || event.phase === "antigravity-response"
     default:
       // A local phase change or profile label does not mean the provider has begun work.
       return false

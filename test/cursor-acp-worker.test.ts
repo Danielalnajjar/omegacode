@@ -145,7 +145,7 @@ test("Cursor ACP retains the absolute Linux login root without importing extensi
   assertClean(run)
 })
 
-test("Cursor ACP keeps the managed Linux guest launcher on its original home", { skip: process.platform !== "linux" }, async (t) => {
+test("Cursor ACP asks the managed Linux guest launcher for a bare home instead of refusing the guest's own MCP and hooks", { skip: process.platform !== "linux" }, async (t) => {
   const { dir, home, worker: directWorker, spec, records, assertClean } = setup(t, "research")
   const exists = fs.existsSync
   t.mock.method(fs, "existsSync", (path: fs.PathLike) => path === "/etc/thread-vm/base-verified" || exists(path))
@@ -158,13 +158,36 @@ test("Cursor ACP keeps the managed Linux guest launcher on its original home", {
   await worker.runAgent(spec, ctx)
   const [run] = records(dir)
   assert.equal(run[0].home, home)
+  assert.equal(run[0].bareHome, true)
   assertClean(run)
 
+  // The guest's own delivered MCP and hooks are not what the scoped launcher gives Cursor.
   mkdirSync(join(home, ".claude"))
   writeFileSync(join(home, ".claude", "settings.json"), "{}")
-  await assert.rejects(worker.runAgent(spec, ctx), { code: "invalid_config", message: /without native MCP/ })
+  mkdirSync(join(home, ".cursor"))
+  writeFileSync(join(home, ".cursor", "mcp.json"), "{}")
+  await worker.runAgent(spec, ctx)
+  assert.equal(records(dir).length, 2)
+
+  // A workspace's own files and a direct CLI on the guest's home are still refused.
   await assert.rejects(directWorker.runAgent(spec, ctx), { code: "invalid_config", message: /without native MCP/ })
-  assert.equal(records(dir).length, 1)
+  mkdirSync(join(dir, ".cursor"))
+  writeFileSync(join(dir, ".cursor", "mcp.json"), "{}")
+  await assert.rejects(worker.runAgent(spec, ctx), { code: "invalid_config", message: /without native MCP/ })
+  assert.equal(records(dir).length, 2)
+})
+
+test("Cursor ACP on a Linux guest without the managed launcher names the missing Cursor key", { skip: process.platform !== "linux" }, async (t) => {
+  const { worker: _, spec, records } = setup(t, "research")
+  const exists = fs.existsSync
+  t.mock.method(fs, "existsSync", (path: fs.PathLike) => path === "/etc/thread-vm/base-verified" || exists(path))
+  const saved = process.env.CURSOR_AGENT_BIN
+  delete process.env.CURSOR_AGENT_BIN
+  t.after(() => { if (saved !== undefined) process.env.CURSOR_AGENT_BIN = saved })
+  const worker = new CursorAcpWorker()
+  await assert.rejects(worker.runAgent(spec, { signal: new AbortController().signal, onProgress() {} }),
+    { code: "auth_required", message: /no managed Cursor runtime on this thread VM/ })
+  assert.deepEqual(records(), [])
 })
 
 test("Cursor ACP refuses unauthenticated sessions distinctly without leaking diagnostics or authenticating", posixOnly, async (t) => {

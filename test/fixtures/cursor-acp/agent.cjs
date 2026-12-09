@@ -7,7 +7,9 @@ const { homedir } = require("node:os")
 const readline = require("node:readline")
 const path = require("node:path")
 
-assert.deepEqual(process.argv.slice(2), ["--disable-auto-update", "--disable-project-configs", "acp"])
+// The managed thread-VM launcher is the only caller given the leading bare-home request.
+const bareHome = process.argv[2] === "--thread-vm-bare-home"
+assert.deepEqual(process.argv.slice(bareHome ? 3 : 2), ["--disable-auto-update", "--disable-project-configs", "acp"])
 const cwd = process.cwd()
 const scenario = fs.readFileSync(path.join(cwd, "scenario"), "utf8")
 const sessionId = `fixture-${process.pid}`
@@ -22,7 +24,7 @@ const home = homedir()
 const keychainsDir = path.join(home, "Library", "Keychains")
 const loginKeychain = path.join(keychainsDir, "login.keychain-db")
 note({
-  pid: process.pid, config, cwd, home, homeMode: fs.statSync(home).mode & 0o777,
+  pid: process.pid, bareHome, config, cwd, home, homeMode: fs.statSync(home).mode & 0o777,
   nativeHomeFiles: [".claude/settings.json", ".cursor/hooks.json", ".cursor/mcp.json"]
     .filter(file => fs.existsSync(path.join(home, file))),
   hasConfigHooks: fs.existsSync(path.join(config, "hooks.json")),

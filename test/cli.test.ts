@@ -13,7 +13,8 @@ import { PROVIDER_IDS } from "../src/dsl/types.js"
 import { fileURLToPath } from "node:url"
 import { after, before, describe, test } from "node:test"
 
-import { parseArgs, UsageError, isUserFacingError, browserOpenCommand, openBrowser, linkSkill } from "../src/cli.ts"
+import { parseArgs, resolveModelFlag, UsageError, isUserFacingError, browserOpenCommand, openBrowser, linkSkill } from "../src/cli.ts"
+import { MODELS } from "../src/dsl/models.ts"
 import { WorkflowSyntaxError } from "../src/runtime/sandbox.ts"
 import { WorkflowError } from "../src/runtime/primitives.ts"
 import { JournalNotFoundError, ResumePreconditionError } from "../src/runtime/journal.ts"
@@ -153,6 +154,22 @@ describe("isUserFacingError — typed classification (L17)", () => {
   test("non-Error values are not user-facing (main prints String(err) for them anyway)", () => {
     assert.equal(isUserFacingError("a string"), false)
     assert.equal(isUserFacingError(undefined), false)
+  })
+})
+
+describe("resolveModelFlag", () => {
+  test("resolves every models.<family> key, passes literal ids verbatim, and rejects unknown or prototype keys", () => {
+    for (const [key, id] of Object.entries(MODELS)) {
+      assert.equal(resolveModelFlag(`models.${key}`), id)
+    }
+    assert.equal(resolveModelFlag("openrouter/anthropic/claude-sonnet-4.5"), "openrouter/anthropic/claude-sonnet-4.5")
+    for (const bad of ["models.nope", "models.toString", "models."]) {
+      assert.throws(() => resolveModelFlag(bad), (err) => {
+        assert.ok(err instanceof UsageError)
+        assert.match(err.message, new RegExp(`unknown model family "${bad.replace(".", "\\.")}"`))
+        return true
+      })
+    }
   })
 })
 
@@ -466,6 +483,31 @@ describe("CLI end-to-end (--fake)", () => {
     const m = await runCli(["run", wf, "--model", "gpt-5.5", "--fake", "--no-serve"], { OMEGACODE_HOME: home })
     assert.equal(m.code, 1)
     assert.match(m.stderr, /--model gpt-5\.5 was given without --provider; set --provider and --model together/)
+    const mFamily = await runCli(["run", wf, "--model", "models.grok", "--fake", "--no-serve"], { OMEGACODE_HOME: home })
+    assert.equal(mFamily.code, 1)
+    assert.match(mFamily.stderr, /--model models\.grok was given without --provider; set --provider and --model together/)
+  })
+
+  test("--model models.<family> resolves through MODELS and rejects unknown families cleanly", async () => {
+    for (const [provider, family, expectedModel] of [
+      ["acp-antigravity", "models.geminiNeon", MODELS.geminiNeon],
+      ["acp-cursor", "models.grok", MODELS.grok],
+    ] as const) {
+      const r = await runCli(["run", wf, "--provider", provider, "--model", family, "--fake", "--no-serve", "--json"], { OMEGACODE_HOME: home })
+      assert.equal(r.code, 0, `stderr=${r.stderr}`)
+      const out = JSON.parse(r.stdout)
+      assert.equal(out.status, "completed")
+      const events = readFileSync(join(home, "runs", out.runId, "events.jsonl"), "utf8")
+        .trim().split("\n").map((line) => JSON.parse(line))
+      const agentEvent = events.find((e) => e.type === "agent")
+      assert.ok(agentEvent, "expected an agent event in events.jsonl")
+      assert.equal(agentEvent.provider, provider)
+      assert.equal(agentEvent.model, expectedModel)
+    }
+    const bad = await runCli(["run", wf, "--provider", "codex", "--model", "models.nope", "--fake", "--no-serve"], { OMEGACODE_HOME: home })
+    assert.equal(bad.code, 1)
+    assert.match(bad.stderr, /unknown model family "models\.nope"/)
+    assert.doesNotMatch(bad.stderr, /at \w+ \(/)
   })
 
   test("run --help prints the full help, including every run flag, and does not run the workflow", async () => {

@@ -121,6 +121,7 @@ declare global {
     readonly museEmber: string
     readonly museWonderFull: string
     readonly museWonderFullContributor: string
+    readonly museSpark: string
     readonly geminiNeon: string
     readonly geminiHydrogen: string
     readonly geminiCarbon: string

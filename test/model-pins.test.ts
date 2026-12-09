@@ -1,6 +1,6 @@
-// src/dsl/models.ts owns the current model id of each family; shipped workflows and the skill read
-// it through the injected `models` global. A model move edits that file and the one literal guard
-// per family below, nothing else (see environment-configuration docs/model-pins.md).
+// src/dsl/models.ts owns the current model id of each family; shipped workflows, the skill,
+// README.md, and CLI `--model models.<family>` resolve it through MODELS. A model move edits
+// that file and the single MODELS literal guard map below (see environment-configuration docs/model-pins.md).
 
 import { strict as assert } from "node:assert"
 import { readdirSync, readFileSync } from "node:fs"
@@ -12,7 +12,19 @@ import type { WorkflowGlobals } from "../src/dsl/types.ts"
 
 const root = fileURLToPath(new URL("..", import.meta.url))
 
-test("MODELS pins every routing family id across all providers", () => {
+const PIN_LITERAL_PATTERN =
+  /\b(gpt-\d[\w.-]*|(?<!\/)claude-(?:opus|fable|sonnet|haiku)-\d[\w-]*|grok-\d[\w.-]*|muse-[a-z][a-z-]*-\d[\w.-]*|gemini-(?:\d[\w.-]*|(?:pro|ultra|flash)-[\w.-]*))/g
+const BARE_CLAUDE_ALIAS_PATTERN = /(?:model\s*:\s*['"]|--model(?:=|\s+)['"]?)(opus|fable|sonnet|haiku)(?:['"]|\b)/g
+const MODEL_READER_PATTERN = new RegExp(`model:\\s*models\\.(?:${Object.keys(MODELS).join("|")})\\b`)
+
+function findDisallowedModelLiterals(text: string): string[] {
+  return [
+    ...[...text.matchAll(PIN_LITERAL_PATTERN)].map((m) => m[1]!),
+    ...[...text.matchAll(BARE_CLAUDE_ALIAS_PATTERN)].map((m) => m[1]!),
+  ]
+}
+
+test("MODELS pins every supported OmegaCode routing family id", () => {
   assert.deepEqual(
     { ...MODELS },
     {
@@ -29,6 +41,7 @@ test("MODELS pins every routing family id across all providers", () => {
       museEmber: "muse-ember-1.1",
       museWonderFull: "muse-wonder-full-1.0",
       museWonderFullContributor: "muse-wonder-full-1.0-contributor",
+      museSpark: "muse-spark-1.3-contributor",
       geminiNeon: "gemini-4-neon",
       geminiHydrogen: "gemini-4-hydrogen",
       geminiCarbon: "gemini-4-carbon",
@@ -44,11 +57,10 @@ test("shipped workflows, the skill, and the README read model ids from `models` 
     "skill/SKILL.md",
     "README.md",
   ]
-  const pinPattern = /\b(gpt-\d[\w.-]*|(?<!\/)claude-(?:opus|fable|sonnet|haiku)-\d[\w-]*|grok-\d[\w.-]*|muse-(?:ember|wonder-full)-\d[\w.-]*|gemini-(?:4-|pro-orchestrator-)[\w.-]*)/g
   const literals = files.flatMap((file) =>
-    [...readFileSync(root + file, "utf8").matchAll(pinPattern)].map((m) => `${file}: ${m[1]}`))
+    findDisallowedModelLiterals(readFileSync(root + file, "utf8")).map((lit) => `${file}: ${lit}`))
   assert.deepEqual(literals, [])
-  const readers = files.filter((file) => /\bmodels\.(sol|astra|terra|luna|opus|fable|sonnet|haiku|grok|grokBuildFast|museEmber|museWonderFull|museWonderFullContributor|geminiNeon|geminiHydrogen|geminiCarbon|geminiOrchestratorNeon)\b/.test(readFileSync(root + file, "utf8"))).sort()
+  const readers = files.filter((file) => MODEL_READER_PATTERN.test(readFileSync(root + file, "utf8"))).sort()
   assert.deepEqual(readers, [
     "README.md",
     "builtins/bake-off.workflow.js",
@@ -59,6 +71,29 @@ test("shipped workflows, the skill, and the README read model ids from `models` 
     "examples/parity-audit.workflow.js",
     "skill/SKILL.md",
   ], "every file that pins a model must read it from `models`")
+})
+
+test("literal pin guards catch future generations, muse-spark, and bare Claude aliases while allowing exemptions", () => {
+  assert.deepEqual(
+    findDisallowedModelLiterals([
+      `model: "gemini-5-neon"`,
+      `model: "muse-spark-1.4"`,
+      `model: "opus"`,
+      `model: 'sonnet'`,
+      `--model haiku`,
+      `--model=fable`,
+    ].join("\n")),
+    ["gemini-5-neon", "muse-spark-1.4", "opus", "sonnet", "haiku", "fable"],
+  )
+  assert.deepEqual(
+    findDisallowedModelLiterals([
+      `model: "openrouter/anthropic/claude-sonnet-4.5"`,
+      `~/.gemini-profiles/secondary --gemini-dir /tmp/gemini-dirs-v1/default`,
+      `muse-hub pnpm verify:muse-smoke`,
+      `--model models.opus`,
+    ].join("\n")),
+    [],
+  )
 })
 
 test("the ambient `models` declaration names exactly the families in src/dsl/models.ts", () => {

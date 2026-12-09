@@ -16,6 +16,7 @@ export type ModelFamily =
   | "museEmber"
   | "museWonderFull"
   | "museWonderFullContributor"
+  | "museSpark"
   | "geminiNeon"
   | "geminiHydrogen"
   | "geminiCarbon"
@@ -42,9 +43,9 @@ export const MODELS: Models = Object.freeze(Object.assign(Object.create(null), {
   sonnet: "claude-sonnet-5-5",
   /** Claude Code Haiku. */
   haiku: "claude-haiku-5-5",
-  /** Grok / Cursor Grok 4.7. */
+  /** Grok CLI / Cursor ACP Grok 4.7. */
   grok: "grok-4.7",
-  /** Grok 4.7 Build Fast. */
+  /** Grok CLI Grok 4.7 Build Fast. */
   grokBuildFast: "grok-4.7-build-fast",
   /** Muse Ember 1.1. */
   museEmber: "muse-ember-1.1",
@@ -52,6 +53,8 @@ export const MODELS: Models = Object.freeze(Object.assign(Object.create(null), {
   museWonderFull: "muse-wonder-full-1.0",
   /** Muse Wonder Full explicit contributor id. */
   museWonderFullContributor: "muse-wonder-full-1.0-contributor",
+  /** Muse Spark contributor (standalone Muse review / simplify routes). */
+  museSpark: "muse-spark-1.3-contributor",
   /** Antigravity Gemini 4 Neon. */
   geminiNeon: "gemini-4-neon",
   /** Antigravity Gemini 4 Hydrogen. */

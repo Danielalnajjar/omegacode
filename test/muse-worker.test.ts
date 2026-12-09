@@ -748,11 +748,12 @@ test("Muse preserves contributor settings across read-only and danger-full-acces
       p.pushLine(terminal("ok"))
       p.end(0)
     }
-    const { worker } = harness([versionOk, capture, capture, capture])
+    const { worker } = harness([versionOk, capture, capture, capture, capture])
     await worker.runAgent(spec({ model: MODELS.museEmber, sandbox: "read-only" }), ctx())
     await worker.runAgent(spec({ model: MODELS.museWonderFull, sandbox: "danger-full-access" }), ctx())
     await worker.runAgent(spec({ model: MODELS.museWonderFullContributor, sandbox: "read-only" }), ctx())
-    assert.deepEqual(seenModels, [MODELS.museEmber, MODELS.museWonderFull, MODELS.museWonderFullContributor])
+    await worker.runAgent(spec({ model: MODELS.museSpark, sandbox: "read-only" }), ctx())
+    assert.deepEqual(seenModels, [MODELS.museEmber, MODELS.museWonderFull, MODELS.museWonderFullContributor, MODELS.museSpark])
     for (const s of seenSettings) {
       assert.equal(s.contributor_mode_enabled, true)
       assert.equal(s.contributor_mode_disclosure_acknowledged, true)

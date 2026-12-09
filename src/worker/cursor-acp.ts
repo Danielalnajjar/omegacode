@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 import fs from "node:fs"
 import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
-import { dirname, isAbsolute, join } from "node:path"
+import { basename, dirname, isAbsolute, join } from "node:path"
 import { emptyUsage, type AgentResult, type AgentSpec } from "../dsl/types.js"
 import { encodeNotification, encodeResult, type JsonRpcId } from "./codex-protocol.js"
 import { AgentError, AgentInterrupted, type Worker, type WorkerContext } from "./index.js"
@@ -14,6 +14,11 @@ const PROVIDER = "acp-cursor"
 const ASK = "ask"
 const SETUP_TIMEOUT_MS = 60_000
 const AUTH_REQUIRED = "Cursor ACP requires preconfigured host login or an inherited CURSOR_API_KEY"
+const GUEST_MARKER = "/etc/thread-vm/base-verified"
+/** The thread-VM guest's scoped Cursor entry point, delivered with the guest's Cursor key. */
+const MANAGED_LAUNCHER = join(".local", "bin", "thread-vm-cursor")
+/** Asks the managed launcher for a home with no MCP servers, hooks or rules, as a scratch home is elsewhere. */
+const BARE_HOME_FLAG = "--thread-vm-bare-home"
 
 export interface CursorAcpWorkerOptions {
   bin?: string
@@ -69,12 +74,22 @@ export class CursorAcpWorker implements Worker {
 
     // The managed guest launcher needs the original home to locate its generation;
     // it isolates HOME itself before executing Cursor. Match Skills' guest marker.
-    const isolateHome = process.platform === "darwin"
-      || (process.platform === "linux" && !fs.existsSync("/etc/thread-vm/base-verified"))
+    const guest = process.platform === "linux" && fs.existsSync(GUEST_MARKER)
+    const isolateHome = process.platform === "darwin" || (process.platform === "linux" && !guest)
     // Cursor persists ACP sessions and model selection. It also reads user
     // hooks and MCP from its process home, independently of these state dirs.
-    const state = await mkdtemp(join(tmpdir(), "omega-cursor-acp-"))
     const hostHome = homedir()
+    // A guest's Cursor login is the managed launcher's key; the official CLI beside it is keyless.
+    const configured = this.opts.bin ?? process.env.CURSOR_AGENT_BIN
+    const managedPath = join(hostHome, MANAGED_LAUNCHER)
+    if (guest && !configured && !fs.existsSync(managedPath)) {
+      throw failure("auth_required", "Cursor ACP has no managed Cursor runtime on this thread VM, so no Cursor key was delivered")
+    }
+    const bin = configured ?? (guest ? managedPath : "cursor-agent")
+    // The launcher runs Cursor in a home of its own and, asked, one without the guest's MCP or hooks.
+    // That scoped home, not the guest's, is what Cursor reads, so the guest's own files are not refused.
+    const bareManagedHome = guest && basename(bin) === basename(MANAGED_LAUNCHER)
+    const state = await mkdtemp(join(tmpdir(), "omega-cursor-acp-"))
     const launchHome = isolateHome ? state : hostHome
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -92,8 +107,8 @@ export class CursorAcpWorker implements Worker {
     let sawAnswerBytes = false
     const marker = `OMEGA_CURSOR_COMPLETE_${randomUUID()}`
     const client = new JsonRpcStdioClient({
-      bin: this.opts.bin ?? process.env.CURSOR_AGENT_BIN ?? "cursor-agent",
-      args: ["--disable-auto-update", "--disable-project-configs", "acp"],
+      bin,
+      args: [...(bareManagedHome ? [BARE_HOME_FLAG] : []), "--disable-auto-update", "--disable-project-configs", "acp"],
       cwd,
       env,
       requestTimeoutMs: this.opts.requestTimeoutMs ?? SETUP_TIMEOUT_MS,
@@ -142,7 +157,7 @@ export class CursorAcpWorker implements Worker {
     }
 
     try {
-      await assertNoNativeExtensions(cwd, launchHome, env)
+      await assertNoNativeExtensions(cwd, bareManagedHome ? undefined : launchHome, env)
       if (isolateHome) await prepareNativeLogin(env, hostHome, launchHome)
       if (ctx.signal.aborted) throw new AgentInterrupted()
       ctx.signal.addEventListener("abort", cancel, { once: true })
@@ -273,7 +288,7 @@ async function prepareNativeLogin(env: NodeJS.ProcessEnv, hostHome: string, laun
 
 /** Native MCP startup and hooks run outside ACP tool approvals. Inspect
  * paths only, never config contents. */
-async function assertNoNativeExtensions(cwd: string, launchHome: string, env: NodeJS.ProcessEnv): Promise<void> {
+async function assertNoNativeExtensions(cwd: string, launchHome: string | undefined, env: NodeJS.ProcessEnv): Promise<void> {
   if (env.CURSOR_PRIVATE_INFERENCE_CONFIG?.trim()) {
     throw failure("invalid_config", "Cursor ACP requires a launch without private-inference configuration")
   }
@@ -291,7 +306,7 @@ async function assertNoNativeExtensions(cwd: string, launchHome: string, env: No
     configs.add(join(dir, ".claude", "settings.json"))
     if (project) configs.add(join(dir, ".claude", "settings.local.json"))
   }
-  addNativeConfigs(launchHome, false)
+  if (launchHome) addNativeConfigs(launchHome, false)
   addNativeConfigs(cwd, true)
   // Only the nearest git root is a project config source in the CLI.
   for (let dir = cwd; ; dir = dirname(dir)) {

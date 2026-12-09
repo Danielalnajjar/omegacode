@@ -339,7 +339,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
         const enumValues = (opts?.schema as { properties: { findings: { items: { properties: { foundBy: { items: { enum: string[] } } } } } } })
           .properties.findings.items.properties.foundBy.items.enum
         assert.equal(new Set(enumValues).size, enumValues.length)
-        assert.deepEqual(enumValues, ["A", "A #2", "A #2 #2"])
+        assert.deepEqual(Array.from(enumValues), ["A", "A #2", "A #2 #2"])
         return { verdict: "comment", findings: [], report: "merged" }
       },
     )
@@ -353,11 +353,71 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       ],
     )
 
-    // Partial failure (1 reviewer throws, 1 survives) skips synthesis cleanly; string shorthand works
-    const partial = await runBuiltinStubbed("cross-family-review", "HEAD~2..HEAD", (_p, opts) => {
-      if (opts?.provider === "codex") throw new Error("quota_exceeded")
+    // Default-panel fallback: when Codex (usage limit) and Muse (429) fail, backfill in panel order to reach count=2
+    const fallback = await runBuiltinStubbed("cross-family-review", "HEAD~2..HEAD", (_p, opts) => {
+      if (opts?.phase === "Synthesize") {
+        return { verdict: "approve", findings: [], report: "merged after fallback" }
+      }
+      if (opts?.provider === "codex") throw new Error("You've hit your usage limit")
+      if (opts?.provider === "muse") throw new Error("API error 429: Subscription quota exhausted")
       return { verdict: "approve", assessment: "clean", findings: [] }
     })
+    assert.deepEqual(
+      fallback.calls.filter((c) => c.opts?.phase === "Review").map((c) => [c.opts?.provider, c.opts?.model]),
+      [
+        ["codex", MODELS.sol],
+        ["acp-antigravity", MODELS.geminiNeon],
+        ["muse", MODELS.museEmber],
+        ["claude-code", MODELS.opus],
+      ],
+    )
+    assert.equal(fallback.calls.filter((c) => c.opts?.phase === "Synthesize").length, 1)
+    assert.deepEqual(
+      (fallback.result as { reviewers: Array<{ provider: string }> }).reviewers.map((r) => r.provider),
+      ["acp-antigravity", "claude-code"],
+    )
+
+    // Explicit reviewers with count=1 walks the ordered list until one succeeds (stopping before later fallbacks)
+    const orderedOne = await runBuiltinStubbed(
+      "cross-family-review",
+      {
+        target: "HEAD~1..HEAD",
+        count: 1,
+        reviewers: [
+          { provider: "muse", model: "museEmber" },
+          { provider: "grok", model: "grok" },
+          { provider: "claude-code", model: "opus" },
+          { provider: "muse", model: "museWonderFull" },
+        ],
+      },
+      (_p, opts) => {
+        if (opts?.provider === "muse" && opts.model === MODELS.museEmber) throw new Error("API error 429: quota exhausted")
+        if (opts?.provider === "grok") throw new Error("API error (status 402 Payment Required): balance exhausted")
+        return { verdict: "approve", assessment: "clean", findings: [] }
+      },
+    )
+    assert.deepEqual(
+      orderedOne.calls.map((c) => [c.opts?.provider, c.opts?.model]),
+      [
+        ["muse", MODELS.museEmber],
+        ["grok", MODELS.grok],
+        ["claude-code", MODELS.opus],
+      ],
+    )
+    assert.equal((orderedOne.result as { reviewers: Array<{ provider: string }> }).reviewers.length, 1)
+
+    // Partial failure with no fallback left (explicit 2-reviewer list, 1 throws, 1 survives) skips synthesis cleanly
+    const partial = await runBuiltinStubbed(
+      "cross-family-review",
+      {
+        target: "HEAD~2..HEAD",
+        reviewers: [{ provider: "codex" }, { provider: "acp-antigravity" }],
+      },
+      (_p, opts) => {
+        if (opts?.provider === "codex") throw new Error("quota_exceeded")
+        return { verdict: "approve", assessment: "clean", findings: [] }
+      },
+    )
     assert.equal(partial.calls.filter((c) => c.opts?.phase === "Synthesize").length, 0)
     assert.equal((partial.result as { reviewers: unknown[] }).reviewers.length, 1)
 

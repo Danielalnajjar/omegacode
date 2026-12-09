@@ -158,14 +158,11 @@ omegacode doctor                          # check all provider binaries + minimu
 omegacode guide                           # print the full authoring guide
 ```
 
-`run` also accepts saved workflow names. Six built-ins ship with the package:
-`deep-research`, `code-review`, and four multi-provider workflows that put the two
-models' decorrelated errors to work — `multi-provider-review` (both review the same
-branch independently, then a synthesis merges both), `bake-off` (both implement the
-same task in isolated worktrees, blind cross-provider judges pick a winner),
-`provider-debate` (propose → attack → rebut for N rounds, then a judge rules), and
-`second-opinion` (both answer cheap; agreement returns merged, disagreement escalates
-to deep effort and adjudicates). Try `omegacode run deep-research --args '"your
+`run` also accepts saved workflow names. Ten built-ins ship with the package:
+`deep-research`, `code-review`, four paired Codex/Claude workflows (`multi-provider-review`,
+`bake-off`, `provider-debate`, `second-opinion`), and four parameterized multi-provider
+workflows accepting JSON `--args` (`cross-family-review`, `finder-verifier`,
+`fanout-audit`, `premise-check`). Try `omegacode run deep-research --args '"your
 question"'`, or `omegacode workflows` to list them. See `omegacode guide` for the
 complete authoring reference.
 

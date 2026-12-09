@@ -25,6 +25,7 @@ const USAGE_TTL_MS = 60_000
 const USAGE_OUTPUT_LIMIT = 2 * 1024 * 1024
 const USAGE_TIMEOUT_MS = 35_000
 const EXHAUSTED_USED_PERCENT = 99
+export const COMFORTABLE_HEADROOM_PERCENT = 20
 
 export interface AgyProfile {
   label: string
@@ -326,15 +327,29 @@ function hasQuotaRoom(room: number | null | undefined): boolean {
   return typeof room === "number" && room > 100 - EXHAUSTED_USED_PERCENT
 }
 
-/** Order profiles for an attempt: profiles with room (most room first), then unknown, then exhausted. */
+function isComfortableRoom(room: number | null | undefined): boolean {
+  return typeof room === "number" && room >= COMFORTABLE_HEADROOM_PERCENT
+}
+
+/**
+ * Order profiles for an attempt:
+ * - Comfortable headroom (>= 20%): declaration order (keeps default warm and avoids cache-thrashing flips).
+ * - Low-quota spillover (> 1% and < 20%): most room first, tie-broken by declaration order.
+ * - Unknown headroom: declaration order.
+ * - Exhausted (0%..1%): most room first, tie-broken by declaration order.
+ */
 export function orderAntigravityProfiles(
   profiles: readonly AgyProfile[],
   rooms: ReadonlyMap<string, number | null>,
 ): AgyProfile[] {
   if (profiles.length <= 1) return [...profiles]
   const index = new Map(profiles.map((p, i) => [p.label, i]))
-  const withRoom = profiles
-    .filter((p) => hasQuotaRoom(rooms.get(p.label)))
+  const comfortable = profiles.filter((p) => isComfortableRoom(rooms.get(p.label)))
+  const lowQuota = profiles
+    .filter((p) => {
+      const r = rooms.get(p.label)
+      return hasQuotaRoom(r) && !isComfortableRoom(r)
+    })
     .sort((a, b) => rooms.get(b.label)! - rooms.get(a.label)! || index.get(a.label)! - index.get(b.label)!)
   const unknown = profiles.filter((p) => rooms.get(p.label) === null || rooms.get(p.label) === undefined)
   const exhausted = profiles
@@ -343,7 +358,7 @@ export function orderAntigravityProfiles(
       return typeof r === "number" && r >= 0 && !hasQuotaRoom(r)
     })
     .sort((a, b) => rooms.get(b.label)! - rooms.get(a.label)! || index.get(a.label)! - index.get(b.label)!)
-  const ordered = [...withRoom, ...unknown, ...exhausted]
+  const ordered = [...comfortable, ...lowQuota, ...unknown, ...exhausted]
   return ordered.length > 0 ? ordered : [profiles[0]!]
 }
 

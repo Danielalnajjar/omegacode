@@ -24,6 +24,7 @@ import { AntigravityAcpWorker, evaluatePermissionDecision, sandboxToMode } from 
 import {
   antigravityHeadroom,
   antigravityProfileEnv,
+  COMFORTABLE_HEADROOM_PERCENT,
   listAntigravityProfiles,
   orderAntigravityProfiles,
   parseAntigravityUsage,
@@ -511,12 +512,12 @@ test("multi-profile /usage selection, probe deduplication, and runtime quota/aut
   assert.deepEqual(usageCalls.map((c) => c.home).sort(), [listed[1]!.home, home].sort())
   assert.equal(usageCalls.some((c) => c.home.includes("unsigned")), false)
 
-  // Runtime quota fallback: secondary fails with 429 RESOURCE_EXHAUSTED -> falls back to default
+  // Runtime quota fallback: secondary (selected in spillover) fails with 429 RESOURCE_EXHAUSTED -> falls back to default
   const fb = setup(t, {
     extraProfiles: [{ label: "secondary", signedIn: true }],
     env: {
       FAKE_AGY_USAGE_MAP: JSON.stringify({
-        [home]: makeUsage(0.5),
+        [home]: makeUsage(0.1),
         [join(home, ".gemini-profiles", "secondary")]: makeUsage(0.9),
       }),
       FAKE_AGY_QUOTA_FAIL_PROFILE: "secondary",
@@ -554,6 +555,94 @@ test("multi-profile /usage selection, probe deduplication, and runtime quota/aut
     orderAntigravityProfiles(listed.slice(0, 2), new Map([["default", 0.2], ["secondary", 80]])).map((p) => p.label),
     ["secondary", "default"],
   )
+})
+
+test("orderAntigravityProfiles keeps declaration order above comfortable headroom and sorts by room only during spillover", posixOnly, async (t) => {
+  const mk = (label: string) => ({
+    label,
+    home: `/tmp/${label}`,
+    geminiDir: `/tmp/${label}/.gemini`,
+    fileTokens: label !== "default",
+  })
+  const two = [mk("default"), mk("secondary")]
+  const three = [mk("default"), mk("secondary"), mk("tertiary")]
+
+  // No-flip: while default stays >= COMFORTABLE_HEADROOM_PERCENT, declaration order holds even when secondary has more room or crosses by 1%.
+  for (const [defRoom, secRoom] of [
+    [70, 71],
+    [71, 70],
+    [69, 70],
+    [50, 90],
+    [COMFORTABLE_HEADROOM_PERCENT, 99],
+  ] as const) {
+    assert.deepEqual(
+      orderAntigravityProfiles(two, new Map([["default", defRoom], ["secondary", secRoom]])).map((p) => p.label),
+      ["default", "secondary"],
+      `expected stable declaration order at default=${defRoom}, secondary=${secRoom}`,
+    )
+  }
+
+  // Spillover: default drops below comfortable threshold -> comfortable secondary takes over.
+  assert.deepEqual(
+    orderAntigravityProfiles(two, new Map([["default", COMFORTABLE_HEADROOM_PERCENT - 0.1], ["secondary", 80]])).map((p) => p.label),
+    ["secondary", "default"],
+  )
+  // Comfortable profiles keep declaration order ahead of low-quota profiles.
+  assert.deepEqual(
+    orderAntigravityProfiles(three, new Map([["default", 10], ["secondary", 50], ["tertiary", 90]])).map((p) => p.label),
+    ["secondary", "tertiary", "default"],
+  )
+  // Both profiles in low-quota spillover -> sorted by remaining room descending (declaration order breaks ties).
+  assert.deepEqual(
+    orderAntigravityProfiles(two, new Map([["default", 8], ["secondary", 15]])).map((p) => p.label),
+    ["secondary", "default"],
+  )
+  assert.deepEqual(
+    orderAntigravityProfiles(two, new Map([["default", 15], ["secondary", 8]])).map((p) => p.label),
+    ["default", "secondary"],
+  )
+  assert.deepEqual(
+    orderAntigravityProfiles(two, new Map([["default", 10], ["secondary", 10]])).map((p) => p.label),
+    ["default", "secondary"],
+  )
+  // Tiers: comfortable -> low-quota -> unknown -> exhausted.
+  assert.deepEqual(
+    orderAntigravityProfiles(
+      [mk("default"), mk("secondary"), mk("tertiary"), mk("quaternary")],
+      new Map<string, number | null>([["default", 0.5], ["secondary", null], ["tertiary", 12], ["quaternary", 45]]),
+    ).map((p) => p.label),
+    ["quaternary", "tertiary", "secondary", "default"],
+  )
+  // Edge cases: unknown default yields to comfortable secondary; NaN and -1 (unusable) are excluded;
+  // all-unusable falls back to [profiles[0]]; exhausted profiles (<= 1%) sort by room descending after unknown.
+  assert.deepEqual(
+    orderAntigravityProfiles(two, new Map<string, number | null>([["default", null], ["secondary", 80]])).map((p) => p.label),
+    ["secondary", "default"],
+  )
+  assert.deepEqual(
+    orderAntigravityProfiles(three, new Map<string, number | null>([["default", Number.NaN], ["secondary", -1], ["tertiary", 60]])).map((p) => p.label),
+    ["tertiary"],
+  )
+  assert.deepEqual(
+    orderAntigravityProfiles(two, new Map<string, number | null>([["default", -1], ["secondary", -1]])).map((p) => p.label),
+    ["default"],
+  )
+  assert.deepEqual(
+    orderAntigravityProfiles(three, new Map<string, number | null>([["default", 0.5], ["secondary", 1], ["tertiary", null]])).map((p) => p.label),
+    ["tertiary", "secondary", "default"],
+  )
+
+  // End-to-end stability: repeated worker calls do not flip between default and secondary when both have comfortable room.
+  const ctx = { signal: new AbortController().signal, onProgress() {} }
+  const stable = setup(t, { extraProfiles: [{ label: "secondary", signedIn: true }] })
+  stable.setEnv("FAKE_AGY_USAGE_MAP", JSON.stringify({
+    [stable.home]: makeUsage(0.65),
+    [join(stable.home, ".gemini-profiles", "secondary")]: makeUsage(0.95),
+  }))
+  const first = await stable.worker.runAgent(stable.spec, ctx)
+  const second = await stable.worker.runAgent(stable.spec, ctx)
+  assert.equal(first.text, "ok:gemini-4-neon:medium:default:default")
+  assert.equal(second.text, "ok:gemini-4-neon:medium:default:default")
 })
 
 test("background commands past end_turn are tracked until completion and continued cleanly (BB PR #9116)", posixOnly, async (t) => {
@@ -724,7 +813,7 @@ test("handles real agy 1.5.27 /usage buckets without reset_time, soft quota fall
     extraProfiles: [{ label: "secondary", signedIn: true }],
   })
   softFb.setEnv("FAKE_AGY_USAGE_MAP", JSON.stringify({
-    [softFb.home]: makeUsage(0.5),
+    [softFb.home]: makeUsage(0.1),
     [join(softFb.home, ".gemini-profiles", "secondary")]: makeUsage(0.9),
   }))
   softFb.setEnv("FAKE_AGY_SOFT_QUOTA_PROFILE", "secondary")
@@ -789,7 +878,7 @@ test("handles real agy 1.5.27 /usage buckets without reset_time, soft quota fall
   // Quota error AFTER a tool call must NOT re-run side effects on another profile
   const afterTool = setup(t, { extraProfiles: [{ label: "secondary", signedIn: true }] })
   afterTool.setEnv("FAKE_AGY_USAGE_MAP", JSON.stringify({
-    [afterTool.home]: makeUsage(0.5),
+    [afterTool.home]: makeUsage(0.1),
     [join(afterTool.home, ".gemini-profiles", "secondary")]: makeUsage(0.9),
   }))
   afterTool.setEnv("FAKE_AGY_QUOTA_AFTER_TOOL_PROFILE", "secondary")
@@ -799,7 +888,7 @@ test("handles real agy 1.5.27 /usage buckets without reset_time, soft quota fall
   // Transient rate_limited falls back pre-tool without poisoning secondary headroom for 60s
   const rateFb = setup(t, { extraProfiles: [{ label: "secondary", signedIn: true }] })
   rateFb.setEnv("FAKE_AGY_USAGE_MAP", JSON.stringify({
-    [rateFb.home]: makeUsage(0.5),
+    [rateFb.home]: makeUsage(0.1),
     [join(rateFb.home, ".gemini-profiles", "secondary")]: makeUsage(0.9),
   }))
   rateFb.setEnv("FAKE_AGY_RATE_LIMIT_PROFILE", "secondary")

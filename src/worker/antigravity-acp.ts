@@ -20,15 +20,16 @@ import { encodeNotification, encodeResult, type JsonRpcId } from "./codex-protoc
 import { AgentError, AgentInterrupted, type Worker, type WorkerContext } from "./index.js"
 import { JsonRpcResponseError, JsonRpcStdioClient, StdioTransportError } from "./jsonrpc-stdio.js"
 import { assertValidSchema, parseJsonLoose } from "./schema.js"
-import { DEFAULT_KILL_GRACE_MS, DEFAULT_STALL_TIMEOUT_MS } from "./subprocess-jsonl.js"
+import { captureStdout, DEFAULT_KILL_GRACE_MS, DEFAULT_STALL_TIMEOUT_MS, versionAtLeast } from "./subprocess-jsonl.js"
 
 const PROVIDER = "acp-antigravity" as const
 export const ANTIGRAVITY_MIN_VERSION = "1.5.13"
 
 const SETUP_TIMEOUT_MS = 60_000
-const DEFAULT_USAGE_TIMEOUT_MS = 15_000
+const DEFAULT_USAGE_TIMEOUT_MS = 35_000
 const MAX_BACKGROUND_CONTINUATIONS = 5
 const AUTH_REQUIRED = "Antigravity ACP requires a signed-in agy profile on this host"
+const DEV_SINKS = new Set(["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"])
 
 const ANTIGRAVITY_EFFORTS = ["low", "medium", "high", "xhigh"] as const
 type AntigravityEffort = (typeof ANTIGRAVITY_EFFORTS)[number]
@@ -75,6 +76,21 @@ const WRITE_PATH_KEYS = [
   "source",
 ]
 
+const PATH_ARRAY_KEYS = [
+  "Paths",
+  "paths",
+  "Files",
+  "files",
+  "Includes",
+  "includes",
+  "Directories",
+  "directories",
+]
+
+class NonFallbackError {
+  constructor(readonly cause: unknown) {}
+}
+
 export interface AntigravityAcpWorkerOptions {
   bin?: string
   requestTimeoutMs?: number
@@ -115,6 +131,7 @@ export class AntigravityAcpWorker implements Worker {
   readonly id = PROVIDER
   private readonly active = new Map<AbortController, Promise<AgentResult>>()
   private readonly usageCache: AntigravityUsageCache
+  private readonly versionChecks = new Map<string, Promise<void>>()
 
   constructor(private readonly opts: AntigravityAcpWorkerOptions = {}) {
     this.usageCache = new AntigravityUsageCache(opts.now)
@@ -172,6 +189,32 @@ export class AntigravityAcpWorker implements Worker {
     await Promise.allSettled(this.active.values())
   }
 
+  private ensureVersion(bin: string, signal: AbortSignal): Promise<void> {
+    let pending = this.versionChecks.get(bin)
+    if (!pending) {
+      pending = captureStdout({
+        provider: PROVIDER,
+        bin,
+        args: ["--version"],
+        env: { ...sanitizeAntigravitySpawnEnv(process.env), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+      }).then((out) => {
+        if (!versionAtLeast(out, ANTIGRAVITY_MIN_VERSION)) {
+          throw new AgentError({
+            provider: PROVIDER,
+            code: "provider_outdated",
+            message: `agy ${out || "(unknown version)"} is below minimum ${ANTIGRAVITY_MIN_VERSION}; upgrade the Antigravity CLI`,
+            retryable: false,
+          })
+        }
+      }).catch((err: unknown) => {
+        if (this.versionChecks.get(bin) === pending) this.versionChecks.delete(bin)
+        throw err
+      })
+      this.versionChecks.set(bin, pending)
+    }
+    return awaitWithAbort(pending, signal)
+  }
+
   private async runWithProfiles(
     spec: AgentSpec,
     requestedModel: string,
@@ -179,6 +222,7 @@ export class AntigravityAcpWorker implements Worker {
     ctx: WorkerContext,
   ): Promise<AgentResult> {
     const bin = this.opts.bin ?? process.env.AGY_BIN ?? "agy"
+    await this.ensureVersion(bin, ctx.signal)
     const home = this.opts.homeDir ?? homedir()
     const candidates = await this.selectCandidateProfiles(bin, home, requestedModel, cwd, ctx.signal)
     const tried = new Set<string>()
@@ -208,16 +252,20 @@ export class AntigravityAcpWorker implements Worker {
       try {
         return await this.runAttempt(spec, requestedModel, cwd, home, bin, profile, geminiDir, ctx)
       } catch (err) {
+        if (err instanceof NonFallbackError) throw err.cause
         if (ctx.signal.aborted || err instanceof AgentInterrupted) throw new AgentInterrupted()
         const isProfileFallbackError = err instanceof AgentError
           && (err.code === "quota_exceeded" || err.code === "rate_limited" || err.code === "auth_required")
         if (!isProfileFallbackError) throw err
 
-        this.usageCache.markUnavailable(
-          profile.label,
-          err.code === "auth_required" ? "auth" : "quota",
-          requestedModel,
-        )
+        // Transient rate-limit/overload tries another profile now without poisoning headroom for 60s.
+        if (err.code !== "rate_limited") {
+          this.usageCache.markUnavailable(
+            profile.label,
+            err.code === "auth_required" ? "auth" : "quota",
+            requestedModel,
+          )
+        }
         lastError = err
       }
     }
@@ -252,13 +300,16 @@ export class AntigravityAcpWorker implements Worker {
       ?? ((targetBin, profile, targetCwd, probeSignal) =>
         probeAntigravityUsage(targetBin, profile, targetCwd, probeSignal, this.opts.usageTimeoutMs))
     const probeTimeoutMs = this.opts.usageTimeoutMs ?? DEFAULT_USAGE_TIMEOUT_MS
-    const probeSignal = AbortSignal.any([signal, AbortSignal.timeout(probeTimeoutMs)])
     const rooms = new Map<string, number | null>()
 
     await Promise.all(signedIn.map(async (profile) => {
-      const usage = await this.usageCache
-        .get(profile, () => probeFn(bin, profile, cwd, probeSignal))
-        .catch((): AntigravityUsageResult => ({ status: "error", message: "probe failed" }))
+      // Decouple shared probe lifetime from any single caller's signal so aborting one call does not starve siblings.
+      const usage = await awaitWithAbort(
+        this.usageCache
+          .get(profile, () => probeFn(bin, profile, cwd, AbortSignal.timeout(probeTimeoutMs)))
+          .catch((): AntigravityUsageResult => ({ status: "error", message: "probe failed" })),
+        signal,
+      )
       rooms.set(profile.label, this.usageCache.headroom(usage, profile.label, requestedModel))
     }))
 
@@ -275,22 +326,26 @@ export class AntigravityAcpWorker implements Worker {
     geminiDir: string | undefined,
     ctx: WorkerContext,
   ): Promise<AgentResult> {
+    const targetMode = sandboxToMode(spec.sandbox)
     const args = geminiDir ? ["acp", "--gemini-dir", geminiDir] : ["acp"]
     const env: NodeJS.ProcessEnv = {
       ...sanitizeAntigravitySpawnEnv(process.env),
-      GEMINI_HOME: join(home, ".gemini"),
+      GEMINI_HOME: profile.fileTokens && geminiDir ? geminiDir : join(home, ".gemini"),
       ...antigravityProfileEnv(profile, "session"),
     }
 
     const openToolCalls = new Map<string, ToolCallState>()
     const backgroundToolCalls = new Map<string, ToolCallState>()
+    const completedToolCalls = new Set<string>()
     let sessionId: string | undefined
     let prompting = false
+    let continuations = 0
     let text = ""
     let sawAnswerBytes = false
     let sawToolCall = false
     let sawReasoning = false
     let lastUsedTokens: number | undefined
+    let modeViolationErr: AgentError | undefined
     let resolveBgWait: (() => void) | undefined
     let rejectBgWait: ((err: Error) => void) | undefined
 
@@ -305,6 +360,7 @@ export class AntigravityAcpWorker implements Worker {
 
     const closeRemainingBackgroundCalls = (reason: string) => {
       for (const [id, call] of backgroundToolCalls) {
+        completedToolCalls.add(id)
         ctx.onProgress({
           kind: "tool-result",
           id,
@@ -316,6 +372,31 @@ export class AntigravityAcpWorker implements Worker {
       backgroundToolCalls.clear()
     }
 
+    let closePromise: Promise<void> | undefined
+    const close = () => closePromise ??= client.close(this.opts.killGraceMs ?? DEFAULT_KILL_GRACE_MS)
+
+    const tripModeViolation = (observedMode: string) => {
+      if (modeViolationErr) return
+      modeViolationErr = failure(
+        "invalid_config",
+        `Antigravity session mode shifted mid-turn to ${JSON.stringify(observedMode)}; expected ${JSON.stringify(targetMode)}`,
+      )
+      if (sessionId && client.alive) {
+        try {
+          client.send(encodeNotification("session/cancel", { sessionId }))
+        } catch {
+          // Close immediately below regardless of notification delivery.
+        }
+      }
+      if (rejectBgWait) {
+        const reject = rejectBgWait
+        resolveBgWait = undefined
+        rejectBgWait = undefined
+        reject(modeViolationErr)
+      }
+      void close()
+    }
+
     const client = new JsonRpcStdioClient({
       bin,
       args,
@@ -325,14 +406,16 @@ export class AntigravityAcpWorker implements Worker {
       // Never retain credential-bearing diagnostics from native stderr in thrown errors.
       stderrLimit: 0,
       onServerRequest: (id, method, params) => {
+        const activeSession = prompting || backgroundToolCalls.size > 0 ? sessionId : undefined
         const frame = serverReply(
           id,
           method,
           params,
           spec.sandbox,
           cwd,
-          prompting ? sessionId : undefined,
+          activeSession,
           openToolCalls,
+          backgroundToolCalls,
         )
         try {
           client.send(frame)
@@ -349,10 +432,27 @@ export class AntigravityAcpWorker implements Worker {
         if (!update || typeof update.sessionUpdate !== "string") return
 
         switch (update.sessionUpdate) {
+          case "current_mode_update": {
+            if (!prompting && backgroundToolCalls.size === 0) return
+            const mode = readString(update.currentModeId) ?? readString(update.modeId)
+            if (mode && mode !== targetMode) tripModeViolation(mode)
+            return
+          }
+          case "config_option_update": {
+            if (!prompting && backgroundToolCalls.size === 0) return
+            const modeOpt = findConfigOption(optionalConfigOptions(update), "mode", "mode")
+            const updatedMode = typeof modeOpt?.currentValue === "string"
+              ? modeOpt.currentValue
+              : update.configId === "mode" && typeof update.value === "string"
+                ? update.value
+                : undefined
+            if (updatedMode && updatedMode !== targetMode) tripModeViolation(updatedMode)
+            return
+          }
           case "tool_call": {
             sawToolCall = true
             const callId = typeof update.toolCallId === "string" ? update.toolCallId : undefined
-            if (!callId) return
+            if (!callId || completedToolCalls.has(callId)) return
             const state: ToolCallState = {
               toolCallId: callId,
               kind: readString(update.kind),
@@ -365,6 +465,7 @@ export class AntigravityAcpWorker implements Worker {
             }
             ctx.onProgress({ kind: "tool", id: callId, name: callName(state), input: state.rawInput })
             if (isTerminalToolStatus(state.status)) {
+              completedToolCalls.add(callId)
               ctx.onProgress({
                 kind: "tool-result",
                 id: callId,
@@ -372,6 +473,8 @@ export class AntigravityAcpWorker implements Worker {
                 output: extractToolOutput(state),
                 isError: state.status !== "completed",
               })
+            } else if (!prompting && backgroundToolCalls.size > 0) {
+              backgroundToolCalls.set(callId, state)
             } else {
               openToolCalls.set(callId, state)
             }
@@ -380,7 +483,7 @@ export class AntigravityAcpWorker implements Worker {
           case "tool_call_update": {
             sawToolCall = true
             const callId = typeof update.toolCallId === "string" ? update.toolCallId : undefined
-            if (!callId) return
+            if (!callId || completedToolCalls.has(callId)) return
             const open = openToolCalls.get(callId)
             const bg = open === undefined ? backgroundToolCalls.get(callId) : undefined
             if (bg !== undefined) {
@@ -390,6 +493,7 @@ export class AntigravityAcpWorker implements Worker {
                 return
               }
               backgroundToolCalls.delete(callId)
+              completedToolCalls.add(callId)
               ctx.onProgress({
                 kind: "tool-result",
                 id: callId,
@@ -400,9 +504,11 @@ export class AntigravityAcpWorker implements Worker {
               notifyBackgroundIdle()
               return
             }
+            if (open === undefined && !prompting) return
             const merged = mergeToolCall(open ?? { toolCallId: callId }, update)
             if (isTerminalToolStatus(merged.status)) {
               openToolCalls.delete(callId)
+              completedToolCalls.add(callId)
               ctx.onProgress({
                 kind: "tool-result",
                 id: callId,
@@ -454,8 +560,6 @@ export class AntigravityAcpWorker implements Worker {
       },
     })
 
-    let closePromise: Promise<void> | undefined
-    const close = () => closePromise ??= client.close(this.opts.killGraceMs ?? DEFAULT_KILL_GRACE_MS)
     const cancel = () => {
       if (sessionId && prompting && client.alive) {
         try {
@@ -529,7 +633,6 @@ export class AntigravityAcpWorker implements Worker {
 
       const promptTimeoutMs = this.opts.promptTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS
       const bgTimeoutMs = this.opts.backgroundTimeoutMs ?? promptTimeoutMs
-      let continuations = 0
       let priorText = ""
       let nextPrompt = buildPrompt(spec, !supportsSystemPromptAppend)
 
@@ -540,10 +643,12 @@ export class AntigravityAcpWorker implements Worker {
           prompt: [{ type: "text", text: nextPrompt }],
         }, promptTimeoutMs))
         prompting = false
+        if (modeViolationErr) throw modeViolationErr
 
         const stopReason = typeof result?.stopReason === "string" ? result.stopReason : undefined
         if (stopReason !== "end_turn") {
           for (const [id, call] of openToolCalls) {
+            completedToolCalls.add(id)
             ctx.onProgress({
               kind: "tool-result",
               id,
@@ -561,11 +666,12 @@ export class AntigravityAcpWorker implements Worker {
 
         for (const [id, call] of openToolCalls) backgroundToolCalls.set(id, call)
         openToolCalls.clear()
-        await waitForBackgroundCalls(bgTimeoutMs)
-
         if (continuations >= MAX_BACKGROUND_CONTINUATIONS) {
           throw failure("turn_incomplete", "Antigravity exceeded background command continuation limit")
         }
+        await waitForBackgroundCalls(bgTimeoutMs)
+        if (modeViolationErr) throw modeViolationErr
+
         continuations += 1
         if (text.trim()) priorText = text
         text = ""
@@ -599,20 +705,23 @@ export class AntigravityAcpWorker implements Worker {
     } catch (err) {
       closeRemainingBackgroundCalls("Background command interrupted")
       if (ctx.signal.aborted || err instanceof AgentInterrupted) throw new AgentInterrupted()
-      if (err instanceof JsonRpcResponseError) {
-        throw classifyRpcError(err)
-      }
-      if (err instanceof StdioTransportError) {
-        if (err.code === "request_timeout") {
-          cancel()
-          throw failure("request_timeout", err.message)
+      const sideEffectsStarted = sawToolCall || continuations > 0
+      const mapped = (() => {
+        if (modeViolationErr) return modeViolationErr
+        if (err instanceof JsonRpcResponseError) return classifyRpcError(err)
+        if (err instanceof StdioTransportError) {
+          if (err.code === "request_timeout") {
+            cancel()
+            return failure("request_timeout", err.message)
+          }
+          if (err.code === "spawn_failed" && /ENOENT|not found|EACCES/i.test(err.message)) {
+            return failure("binary_not_found", `cannot execute "${bin}" — is agy installed and on PATH?`)
+          }
+          return failure("transport_error", "Antigravity ACP stdio failed; check the agy executable and login")
         }
-        if (err.code === "spawn_failed" && /ENOENT|not found|EACCES/i.test(err.message)) {
-          throw failure("binary_not_found", `cannot execute "${bin}" — is agy installed and on PATH?`)
-        }
-        throw failure("transport_error", "Antigravity ACP stdio failed; check the agy executable and login")
-      }
-      throw err
+        return err
+      })()
+      throw sideEffectsStarted ? new NonFallbackError(mapped) : mapped
     } finally {
       ctx.signal.removeEventListener("abort", cancel)
       closeRemainingBackgroundCalls("Background command interrupted")
@@ -666,6 +775,12 @@ function resolveModelSelection(
       if (requestedEffort !== undefined && effortOpt && !offers(effortOpt, requestedEffort)) {
         throw failure("invalid_config", `Antigravity has no advertised ${requestedEffort} variant for ${requestedModel}`)
       }
+      if (!effortOpt && requestedEffort !== undefined && requestedEffort !== "medium") {
+        throw failure(
+          "invalid_config",
+          `Antigravity model ${requestedModel} does not accept explicit effort ${requestedEffort}`,
+        )
+      }
       return { family: requestedModel, effort: effortOpt ? requestedEffort : undefined, wireId: requestedModel }
     }
     throw failure("invalid_config", `Antigravity did not advertise model ${requestedModel}`)
@@ -684,6 +799,12 @@ function resolveModelSelection(
     }
     const familyVariants = variantsByFamily.get(requestedModel) ?? []
     if (familyVariants.length === 0) {
+      if (requestedEffort !== undefined && requestedEffort !== "medium") {
+        throw failure(
+          "invalid_config",
+          `Antigravity model ${requestedModel} has no effort variants and only accepts default/medium effort (got ${requestedEffort})`,
+        )
+      }
       // Unsuffixed wire model (such as gemini-pro-orchestrator-neon) has no thought_level variants.
       return { family: requestedModel, effort: undefined, wireId: requestedModel }
     }
@@ -747,7 +868,11 @@ async function applySessionSelection(
   } else {
     const models = asRecord(session.models)
     if (models?.currentModelId !== selection.wireId) {
-      await client.request("session/set_model", { sessionId, modelId: selection.wireId })
+      const modelReply = asRecord(await client.request("session/set_model", { sessionId, modelId: selection.wireId }))
+      const retainedModel = readString(modelReply?.currentModelId) ?? readString(modelReply?.modelId)
+      if (retainedModel && retainedModel !== selection.wireId) {
+        throw failure("invalid_config", `Antigravity did not retain model ${selection.wireId}`)
+      }
     }
   }
 
@@ -775,7 +900,11 @@ async function applySessionSelection(
     throw failure("invalid_config", `Antigravity did not advertise ACP mode ${JSON.stringify(targetMode)}`)
   }
   if (legacyModes?.currentModeId !== targetMode) {
-    await client.request("session/set_mode", { sessionId, modeId: targetMode })
+    const modeReply = asRecord(await client.request("session/set_mode", { sessionId, modeId: targetMode }))
+    const retainedMode = readString(modeReply?.currentModeId) ?? readString(modeReply?.modeId)
+    if (retainedMode && retainedMode !== targetMode) {
+      throw failure("invalid_config", `Antigravity did not retain mode ${targetMode}`)
+    }
   }
 }
 
@@ -783,42 +912,54 @@ export function evaluatePermissionDecision(
   sandbox: Sandbox,
   cwd: string,
   toolCall: Record<string, unknown> | undefined,
+  priorToolCall?: Record<string, unknown>,
 ): "allow_once" | "reject_once" {
   if (sandbox === "danger-full-access") return "allow_once"
 
-  const kind = readString(toolCall?.kind)
-  const rawInput = asRecord(toolCall?.rawInput)
-  const locations = Array.isArray(toolCall?.locations) ? toolCall.locations : []
+  const calls = [toolCall, priorToolCall].filter((c): c is Record<string, unknown> => c !== undefined)
+  if (calls.length === 0) return "reject_once"
+
+  const kinds = [...new Set(calls.map((c) => readString(c.kind)).filter((k): k is string => k !== undefined))]
+  if (kinds.length !== 1) return "reject_once"
+  const kind = kinds[0]!
 
   if (kind === "think") return "allow_once"
 
+  const locations = calls.flatMap((c) => (Array.isArray(c.locations) ? c.locations : []))
+  const rawInputs = calls.map((c) => asRecord(c.rawInput)).filter((r): r is Record<string, unknown> => r !== undefined)
+
   if (sandbox === "read-only") {
     if (kind === "read" || kind === "search") {
-      const paths = extractPaths(locations, rawInput, READ_PATH_KEYS)
-      return paths.length > 0 && paths.every((p) => withinCwd(cwd, p)) ? "allow_once" : "reject_once"
+      const paths = extractPaths(locations, rawInputs, READ_PATH_KEYS)
+      return paths !== null && paths.length > 0 && paths.every((p) => withinCwd(cwd, p)) && rawInputsCwdAllowed(cwd, rawInputs)
+        ? "allow_once"
+        : "reject_once"
     }
     if (kind === "execute") {
-      const cmd = readCommand(rawInput)
-      if (!cmd || !isReadOnlyBash(cmd)) return "reject_once"
-      return rawInputCwdAllowed(cwd, rawInput) ? "allow_once" : "reject_once"
+      const cmds = readCommands(rawInputs)
+      if (!cmds || cmds.some((cmd) => !isReadOnlyBash(cmd) || hasOutsideCd(cwd, cmd))) return "reject_once"
+      return rawInputsCwdAllowed(cwd, rawInputs) ? "allow_once" : "reject_once"
     }
     return "reject_once"
   }
 
   // workspace-write
   if (kind === "read" || kind === "search") {
-    const paths = extractPaths(locations, rawInput, READ_PATH_KEYS)
-    return paths.length > 0 && paths.every((p) => withinCwd(cwd, p)) ? "allow_once" : "reject_once"
+    const paths = extractPaths(locations, rawInputs, READ_PATH_KEYS)
+    return paths !== null && paths.length > 0 && paths.every((p) => withinCwd(cwd, p)) && rawInputsCwdAllowed(cwd, rawInputs)
+      ? "allow_once"
+      : "reject_once"
   }
   if (kind === "edit" || kind === "delete" || kind === "move") {
-    const paths = extractPaths(locations, rawInput, WRITE_PATH_KEYS)
-    return paths.length > 0 && paths.every((p) => withinCwd(cwd, p)) ? "allow_once" : "reject_once"
+    const paths = extractPaths(locations, rawInputs, WRITE_PATH_KEYS)
+    return paths !== null && paths.length > 0 && paths.every((p) => withinCwd(cwd, p)) && rawInputsCwdAllowed(cwd, rawInputs)
+      ? "allow_once"
+      : "reject_once"
   }
   if (kind === "execute") {
-    const cmd = readCommand(rawInput)
-    if (!cmd) return "reject_once"
-    if (bashWriteOutsideCwd(cwd, cmd) !== undefined) return "reject_once"
-    return rawInputCwdAllowed(cwd, rawInput) ? "allow_once" : "reject_once"
+    const cmds = readCommands(rawInputs)
+    if (!cmds || cmds.some((cmd) => antigravityBashOutsideCwd(cwd, cmd) !== undefined)) return "reject_once"
+    return rawInputsCwdAllowed(cwd, rawInputs) ? "allow_once" : "reject_once"
   }
   return "reject_once"
 }
@@ -831,26 +972,21 @@ function serverReply(
   cwd: string,
   activeSession?: string,
   openToolCalls?: ReadonlyMap<string, ToolCallState>,
+  backgroundToolCalls?: ReadonlyMap<string, ToolCallState>,
 ): string {
   if (method === "session/request_permission") {
     const request = asRecord(params)
     const rawCall = asRecord(request?.toolCall)
     const callId = readString(rawCall?.toolCallId)
-    const prior = callId ? openToolCalls?.get(callId) : undefined
-    const call: Record<string, unknown> | undefined = rawCall || prior
-      ? {
-          ...(prior ? {
-            kind: prior.kind,
-            title: prior.title,
-            rawInput: prior.rawInput,
-            locations: prior.locations,
-          } : {}),
-          ...rawCall,
-        }
+    const prior = callId ? (openToolCalls?.get(callId) ?? backgroundToolCalls?.get(callId)) : undefined
+    const priorCall: Record<string, unknown> | undefined = prior
+      ? { kind: prior.kind, title: prior.title, rawInput: prior.rawInput, locations: prior.locations }
       : undefined
+    const primaryCall = rawCall ?? priorCall
+    const secondaryCall = rawCall ? priorCall : undefined
     const options: unknown[] = Array.isArray(request?.options) ? request.options : []
     const active = activeSession !== undefined && request?.sessionId === activeSession
-    const wanted = active ? evaluatePermissionDecision(sandbox, cwd, call) : "reject_once"
+    const wanted = active ? evaluatePermissionDecision(sandbox, cwd, primaryCall, secondaryCall) : "reject_once"
     const option = options.map(asRecord).find((candidate) =>
       candidate?.kind === wanted && typeof candidate.optionId === "string",
     )
@@ -861,36 +997,184 @@ function serverReply(
   return JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Client method not supported" } })
 }
 
-function extractPaths(locations: unknown[], rawInput: Record<string, unknown> | undefined, keys: string[]): string[] {
+function normalizeCandidatePath(raw: string): string | null {
+  const t = raw.trim()
+  if (!t) return null
+  if (/\$(?:HOME\b|\{HOME\}|\()/.test(t) || t.includes("`") || (t.startsWith("~") && t !== "~" && !t.startsWith("~/"))) {
+    return null
+  }
+  if (t === "~") return homedir()
+  if (t.startsWith("~/")) return join(homedir(), t.slice(2))
+  return t
+}
+
+function pushNormalizedValue(out: string[], value: unknown): boolean {
+  if (typeof value === "string") {
+    if (!value.trim()) return true
+    const norm = normalizeCandidatePath(value)
+    if (norm === null) return false
+    out.push(norm)
+    return true
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (!pushNormalizedValue(out, item)) return false
+    }
+  }
+  return true
+}
+
+function extractPaths(
+  locations: unknown[],
+  rawInputs: Record<string, unknown>[],
+  keys: string[],
+): string[] | null {
   const out: string[] = []
   for (const loc of locations) {
-    const path = readString(asRecord(loc)?.path)
-    if (path) out.push(path)
+    const rawPath = asRecord(loc)?.path
+    if (typeof rawPath === "string" && rawPath.trim()) {
+      const norm = normalizeCandidatePath(rawPath)
+      if (norm === null) return null
+      out.push(norm)
+    }
   }
-  if (rawInput) {
-    for (const key of keys) {
-      const val = rawInput[key]
-      if (typeof val === "string" && val.trim()) out.push(val.trim())
+  const allKeys = [...keys, ...PATH_ARRAY_KEYS]
+  for (const rawInput of rawInputs) {
+    for (const key of allKeys) {
+      if (!pushNormalizedValue(out, rawInput[key])) return null
     }
   }
   return out
 }
 
-function readCommand(rawInput: Record<string, unknown> | undefined): string | undefined {
-  if (!rawInput) return undefined
-  const cmd = rawInput.CommandLine ?? rawInput.command
-  return typeof cmd === "string" && cmd.trim() ? cmd : undefined
+function readCommands(rawInputs: Record<string, unknown>[]): string[] | undefined {
+  const cmds: string[] = []
+  for (const rawInput of rawInputs) {
+    const cmd = rawInput.CommandLine ?? rawInput.command
+    if (typeof cmd === "string" && cmd.trim()) cmds.push(cmd)
+    else if (cmd !== undefined) return undefined
+  }
+  return cmds.length > 0 ? cmds : undefined
 }
 
-function rawInputCwdAllowed(cwd: string, rawInput: Record<string, unknown> | undefined): boolean {
-  if (!rawInput) return true
-  for (const key of ["Cwd", "cwd"]) {
-    if (key in rawInput && rawInput[key] !== undefined) {
-      const val = rawInput[key]
-      if (typeof val !== "string" || !val.trim() || !withinCwd(cwd, val.trim())) return false
+function rawInputsCwdAllowed(cwd: string, rawInputs: Record<string, unknown>[]): boolean {
+  for (const rawInput of rawInputs) {
+    for (const key of ["Cwd", "cwd"]) {
+      if (key in rawInput && rawInput[key] !== undefined) {
+        const val = rawInput[key]
+        if (typeof val !== "string" || !val.trim()) return false
+        const norm = normalizeCandidatePath(val)
+        if (norm === null || !withinCwd(cwd, norm)) return false
+      }
     }
   }
   return true
+}
+
+function shellTokens(segment: string): { base: string; args: string[] } | undefined {
+  const tokens = segment.trim().split(/\s+/).filter(Boolean)
+  let i = 0
+  while (i < tokens.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]!) || tokens[i] === "env")) i += 1
+  const prog = tokens[i]
+  if (!prog) return undefined
+  const base = prog.split("/").pop() ?? prog
+  return { base, args: tokens.slice(i + 1) }
+}
+
+function unquoteToken(s: string): string {
+  return s.replace(/^['"]|['"]$/g, "")
+}
+
+function hasOutsideCd(cwd: string, command: string): boolean {
+  for (const seg of command.split(/&&|\|\||\||;|&|\r?\n/)) {
+    const parsed = shellTokens(seg)
+    if (!parsed || (parsed.base !== "cd" && parsed.base !== "pushd")) continue
+    const arg = parsed.args.find((t) => t === "-" || (!t.startsWith("-") && !/[<>]/.test(t)))
+    if (arg === "-") return true
+    const rawTarget = arg ? unquoteToken(arg) : "~"
+    const norm = normalizeCandidatePath(rawTarget)
+    if (norm === null || !withinCwd(cwd, norm)) return true
+  }
+  return false
+}
+
+const ANTIGRAVITY_WRITE_PROGS = new Set([
+  "rm",
+  "rmdir",
+  "mkdir",
+  "touch",
+  "truncate",
+  "tee",
+  "chmod",
+  "chown",
+  "mv",
+  "cp",
+  "ln",
+  "install",
+])
+const TARGET_FLAGS = new Set(["-o", "--output", "-t", "--target-directory"])
+
+function antigravityBashOutsideCwd(cwd: string, command: string): string | undefined {
+  const claudeEscape = bashWriteOutsideCwd(cwd, command)
+  if (claudeEscape !== undefined) return claudeEscape
+  if (hasOutsideCd(cwd, command)) return "cd outside cwd"
+
+  for (const m of command.matchAll(/\d*>>?\s*([^\s|;&<>]+)/g)) {
+    const target = unquoteToken(m[1]!)
+    if (!target || DEV_SINKS.has(target)) continue
+    const norm = normalizeCandidatePath(target)
+    if (norm === null || !withinCwd(cwd, norm)) return target
+  }
+
+  for (const seg of command.split(/&&|\|\||\||;|&|\r?\n/)) {
+    const parsed = shellTokens(seg)
+    if (!parsed) continue
+    for (let i = 0; i < parsed.args.length; i += 1) {
+      const tok = parsed.args[i]!
+      let flagTarget: string | undefined
+      if (tok.startsWith("--output=")) flagTarget = tok.slice("--output=".length)
+      else if (tok.startsWith("--target-directory=")) flagTarget = tok.slice("--target-directory=".length)
+      else if (TARGET_FLAGS.has(tok) && i + 1 < parsed.args.length) {
+        flagTarget = parsed.args[i + 1]!
+        i += 1
+      }
+      if (flagTarget !== undefined) {
+        const cleaned = unquoteToken(flagTarget)
+        if (cleaned && !DEV_SINKS.has(cleaned)) {
+          const norm = normalizeCandidatePath(cleaned)
+          if (norm === null || !withinCwd(cwd, norm)) return cleaned
+        }
+      }
+    }
+    if (ANTIGRAVITY_WRITE_PROGS.has(parsed.base)) {
+      for (const arg of parsed.args) {
+        if (arg.startsWith("-") || /[<>]/.test(arg)) continue
+        const cleaned = unquoteToken(arg)
+        if (!cleaned) continue
+        const norm = normalizeCandidatePath(cleaned)
+        if (norm === null || !withinCwd(cwd, norm)) return cleaned
+      }
+    }
+  }
+  return undefined
+}
+
+async function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) throw new AgentInterrupted()
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new AgentInterrupted())
+    signal.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort)
+        reject(err)
+      },
+    )
+  })
 }
 
 function buildPrompt(spec: AgentSpec, includeInstructions: boolean): string {

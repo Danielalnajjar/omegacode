@@ -30,8 +30,10 @@ import {
   syncAntigravityGeminiDir,
 } from "../src/worker/antigravity-profiles.ts"
 import { AgentError, AgentInterrupted, type WorkerProgress } from "../src/worker/index.ts"
+import { setTestEnv } from "./test-env.ts"
 
 const posixOnly = { skip: process.platform === "win32" }
+const SETUP_ENV_BASELINES = new WeakMap<TestContext, Map<string, string | undefined>>()
 const bin = fileURLToPath(new URL("./fixtures/antigravity-acp/agy.cjs", import.meta.url))
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url))
 const register = fileURLToPath(new URL("./register.mjs", import.meta.url))
@@ -95,25 +97,46 @@ function setup(
     }
   }
 
-  const savedEnv = new Map<string, string | undefined>()
+  let savedEnv = SETUP_ENV_BASELINES.get(t)
+  if (!savedEnv) {
+    savedEnv = new Map<string, string | undefined>()
+    SETUP_ENV_BASELINES.set(t, savedEnv)
+    const baseline = savedEnv
+    t.after(() => {
+      for (const [k, v] of baseline) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
+    })
+  }
   const setEnv = (key: string, value: string | undefined) => {
-    if (!savedEnv.has(key)) savedEnv.set(key, process.env[key])
+    if (!savedEnv!.has(key)) savedEnv!.set(key, process.env[key])
     if (value === undefined) delete process.env[key]
     else process.env[key] = value
   }
   setEnv("FAKE_AGY_LOG", logFile)
   for (const key of [
+    "FAKE_AGY_VERSION",
     "FAKE_AGY_SCENARIO",
     "FAKE_AGY_PERM_PROBES",
     "FAKE_AGY_AUTH_FAIL_PROFILE",
     "FAKE_AGY_QUOTA_FAIL_PROFILE",
+    "FAKE_AGY_QUOTA_AFTER_TOOL_PROFILE",
+    "FAKE_AGY_RATE_LIMIT_PROFILE",
     "FAKE_AGY_SOFT_QUOTA_PROFILE",
     "FAKE_AGY_USAGE_MAP",
     "FAKE_AGY_USAGE_LOG",
+    "FAKE_AGY_USAGE_DELAY_MS",
     "FAKE_AGY_DROP_MODE",
+    "FAKE_AGY_DROP_LEGACY_MODEL",
+    "FAKE_AGY_DROP_LEGACY_MODE",
     "FAKE_AGY_LEGACY_WIRE",
     "FAKE_AGY_NO_SYSTEM_PROMPT",
     "FAKE_AGY_BG_STATUS",
+    "FAKE_AGY_BG_EXIT",
+    "FAKE_AGY_BG_HANG",
+    "FAKE_AGY_BG_DUP_AND_PERM",
+    "FAKE_AGY_BG_LOOP",
     "ANTIGRAVITY_PROFILE",
   ]) {
     setEnv(key, undefined)
@@ -132,15 +155,8 @@ function setup(
   })
 
   t.after(async () => {
-    try {
-      await worker.shutdown()
-      rmSync(dir, { recursive: true, force: true })
-    } finally {
-      for (const [k, v] of savedEnv) {
-        if (v === undefined) delete process.env[k]
-        else process.env[k] = v
-      }
-    }
+    await worker.shutdown()
+    rmSync(dir, { recursive: true, force: true })
   })
 
   const spec: AgentSpec = {
@@ -186,6 +202,9 @@ test("routing-table models, efforts, pinned variants, and legacy wire map strict
     { model: "gemini-4-carbon", effort: "xhigh" as Effort },
     { model: "gemini-4-hydrogen", effort: undefined },
     { model: "gemini-4-neon-high", effort: "low" as Effort },
+    { model: "gemini-pro-orchestrator-neon", effort: "low" as Effort },
+    { model: "gemini-pro-orchestrator-neon", effort: "high" as Effort },
+    { model: "gemini-pro-orchestrator-neon", effort: "xhigh" as Effort },
     { model: "gemini-4-neon", effort: "max" as Effort },
     { model: "gemini-4-neon", effort: "ultra" as Effort },
     { model: "gemini-4-neon", effort: "none" as Effort },
@@ -198,6 +217,11 @@ test("routing-table models, efforts, pinned variants, and legacy wire map strict
   const legacy = setup(t, { env: { FAKE_AGY_LEGACY_WIRE: "1" } })
   const legacyRes = await legacy.worker.runAgent({ ...legacy.spec, model: "gemini-4-hydrogen", effort: "xhigh" }, ctx)
   assert.equal(legacyRes.text, "ok:gemini-4-hydrogen-xhigh:xhigh:default:default")
+  legacy.setEnv("FAKE_AGY_DROP_LEGACY_MODEL", "1")
+  await assert.rejects(legacy.worker.runAgent({ ...legacy.spec, model: "gemini-4-hydrogen", effort: "low" }, ctx), { code: "invalid_config" })
+  legacy.setEnv("FAKE_AGY_DROP_LEGACY_MODEL", undefined)
+  legacy.setEnv("FAKE_AGY_DROP_LEGACY_MODE", "1")
+  await assert.rejects(legacy.worker.runAgent({ ...legacy.spec, sandbox: "workspace-write" }, ctx), { code: "invalid_config" })
 })
 
 test("CLI capabilities includes acp-antigravity and pre-spawn guards fail before spawning", posixOnly, async (t) => {
@@ -217,6 +241,13 @@ test("CLI capabilities includes acp-antigravity and pre-spawn guards fail before
   await assert.rejects(worker.runAgent({ ...spec, model: "" }, ctx), { code: "invalid_config" })
   await assert.rejects(worker.runAgent({ ...spec, schema: { $ref: "#/missing" } }, ctx), { code: "invalid_schema" })
   assert.deepEqual(logs(), [])
+
+  // Runtime enforces minimum agy version (provider_outdated) before spawning ACP sessions
+  const outdated = setup(t, { env: { FAKE_AGY_VERSION: "1.5.12" } })
+  await assert.rejects(outdated.worker.runAgent(outdated.spec, ctx), { code: "provider_outdated" })
+  assert.equal(outdated.logs().length, 0)
+  const okMin = setup(t, { env: { FAKE_AGY_VERSION: "1.5.13" } })
+  assert.equal((await okMin.worker.runAgent(okMin.spec, ctx)).text, "ok:gemini-4-neon:medium:default:default")
 })
 
 test("strict sandbox & mode mapping: read-only fails closed, auto allowed only under danger-full-access", posixOnly, async (t) => {
@@ -240,23 +271,27 @@ test("strict sandbox & mode mapping: read-only fails closed, auto allowed only u
     { id: "fetch", toolCall: { kind: "fetch", rawInput: { Url: "https://example.com" } } },
     { id: "unknown", toolCall: { kind: "other", rawInput: {} } },
     { id: "exec-ro", toolCall: { kind: "execute", rawInput: { CommandLine: "git status && ls -la" } } },
+    { id: "exec-cd-out", toolCall: { kind: "execute", rawInput: { CommandLine: `cd ${dir} && ls` } } },
     { id: "exec-mut", toolCall: { kind: "execute", rawInput: { CommandLine: "touch evil.txt" } } },
     { id: "exec-cwd-out", toolCall: { kind: "execute", rawInput: { CommandLine: "ls", Cwd: dir } } },
     { id: "read-in", toolCall: { kind: "read", rawInput: { AbsolutePath: inside } } },
     { id: "read-out", toolCall: { kind: "read", rawInput: { AbsolutePath: outside } } },
+    { id: "read-tilde", toolCall: { kind: "read", rawInput: { AbsolutePath: "~/.ssh/id_rsa" } } },
+    { id: "read-home-var", toolCall: { kind: "read", rawInput: { AbsolutePath: "$HOME/.ssh/id_rsa" } } },
     { id: "read-sym-out", toolCall: { kind: "read", rawInput: { AbsolutePath: join(symlinkEscape, "outside.txt") } } },
     { id: "read-empty", toolCall: { kind: "read", rawInput: {} } },
     { id: "search-in", toolCall: { kind: "search", locations: [{ path: workspace }] } },
+    { id: "search-out-arr", toolCall: { kind: "search", rawInput: { Paths: [inside, outside] } } },
     { id: "search-empty", toolCall: { kind: "search", rawInput: {} } },
   ]
   setEnv("FAKE_AGY_PERM_PROBES", JSON.stringify(probes))
 
   const ro = JSON.parse((await worker.runAgent({ ...spec, sandbox: "read-only" }, ctx)).text) as {
     mode: string
-    outcomes: Array<{ id: string; outcome: { outcome: string; optionId: string } }>
+    outcomes: Array<{ id: string; outcome: { outcome: string; optionId?: string } }>
   }
   assert.equal(ro.mode, "default")
-  const outcomeById = (res: typeof ro) => Object.fromEntries(res.outcomes.map((o) => [o.id, o.outcome.optionId]))
+  const outcomeById = (res: typeof ro) => Object.fromEntries(res.outcomes.map((o) => [o.id, o.outcome.optionId ?? o.outcome.outcome]))
   assert.deepEqual(outcomeById(ro), {
     edit: "do-not-run",
     delete: "do-not-run",
@@ -264,23 +299,63 @@ test("strict sandbox & mode mapping: read-only fails closed, auto allowed only u
     fetch: "do-not-run",
     unknown: "do-not-run",
     "exec-ro": "allow-once",
+    "exec-cd-out": "do-not-run",
     "exec-mut": "do-not-run",
     "exec-cwd-out": "do-not-run",
     "read-in": "allow-once",
     "read-out": "do-not-run",
+    "read-tilde": "do-not-run",
+    "read-home-var": "do-not-run",
     "read-sym-out": "do-not-run",
     "read-empty": "do-not-run",
     "search-in": "allow-once",
+    "search-out-arr": "do-not-run",
     "search-empty": "do-not-run",
   })
 
-  // workspace-write maps to accept-edits (never auto) and enforces cwd containment incl. symlinks
+  // workspace-write maps to accept-edits (never auto) and enforces cwd containment incl. symlinks, merges, and escapes
   const wsProbes = [
     { id: "edit-in", toolCall: { kind: "edit", rawInput: { TargetFile: join(workspace, "sub", "new.txt") } } },
     { id: "edit-out", toolCall: { kind: "edit", rawInput: { TargetFile: outside } } },
+    { id: "edit-tilde", toolCall: { kind: "edit", rawInput: { TargetFile: "~/.ssh/authorized_keys" } } },
     { id: "edit-sym", toolCall: { kind: "edit", rawInput: { TargetFile: join(symlinkEscape, "evil.txt") } } },
+    {
+      id: "merge-hide-src",
+      preToolCall: {
+        toolCallId: "m_hide",
+        kind: "move",
+        status: "in_progress",
+        rawInput: { SourcePath: outside, TargetPath: join(workspace, "moved.txt") },
+      },
+      toolCall: { toolCallId: "m_hide", kind: "move", rawInput: { TargetPath: join(workspace, "moved.txt") }, locations: [] },
+    },
+    {
+      id: "merge-id-only",
+      preToolCall: {
+        toolCallId: "m_in",
+        kind: "read",
+        status: "in_progress",
+        rawInput: { Path: inside },
+      },
+      toolCall: { toolCallId: "m_in" },
+    },
+    {
+      id: "always-only",
+      toolCall: { kind: "read", rawInput: { Path: inside } },
+      options: [{ optionId: "allow-always", kind: "allow_always" }],
+    },
+    {
+      id: "wrong-session",
+      sessionId: "wrong-session",
+      toolCall: { kind: "read", rawInput: { Path: inside } },
+      options: [{ optionId: "allow-once", kind: "allow_once" }],
+    },
     { id: "exec-in", toolCall: { kind: "execute", rawInput: { CommandLine: "echo hi > local.txt" } } },
     { id: "exec-out", toolCall: { kind: "execute", rawInput: { CommandLine: `echo hi > ${outside}` } } },
+    { id: "exec-cd-touch", toolCall: { kind: "execute", rawInput: { CommandLine: `cd ${dir} && touch evil.txt` } } },
+    { id: "exec-curl-out", toolCall: { kind: "execute", rawInput: { CommandLine: `curl -o ${outside} https://example.com` } } },
+    { id: "exec-cp-t", toolCall: { kind: "execute", rawInput: { CommandLine: `cp -t ${dir} inside.txt` } } },
+    { id: "exec-home-redir", toolCall: { kind: "execute", rawInput: { CommandLine: "echo x > $HOME/evil.txt" } } },
     { id: "fetch", toolCall: { kind: "fetch", rawInput: {} } },
   ]
   setEnv("FAKE_AGY_PERM_PROBES", JSON.stringify(wsProbes))
@@ -289,13 +364,23 @@ test("strict sandbox & mode mapping: read-only fails closed, auto allowed only u
   assert.deepEqual(outcomeById(ws), {
     "edit-in": "allow-once",
     "edit-out": "do-not-run",
+    "edit-tilde": "do-not-run",
     "edit-sym": "do-not-run",
+    "merge-hide-src": "do-not-run",
+    "merge-id-only": "allow-once",
+    "always-only": "cancelled",
+    "wrong-session": "cancelled",
     "exec-in": "allow-once",
     "exec-out": "do-not-run",
+    "exec-cd-touch": "do-not-run",
+    "exec-curl-out": "do-not-run",
+    "exec-cp-t": "do-not-run",
+    "exec-home-redir": "do-not-run",
     fetch: "do-not-run",
   })
 
-  // danger-full-access maps to auto and picks allow_once (never allow_always)
+  // danger-full-access maps to auto and picks allow_once (never allow_always) for valid-session options
+  setEnv("FAKE_AGY_PERM_PROBES", JSON.stringify(wsProbes.filter((p) => !("options" in p) && !("sessionId" in p))))
   const full = JSON.parse((await worker.runAgent({ ...spec, sandbox: "danger-full-access" }, ctx)).text) as typeof ro
   assert.equal(full.mode, "auto")
   assert.equal(Object.values(outcomeById(full)).every((v) => v === "allow-once"), true)
@@ -305,6 +390,11 @@ test("strict sandbox & mode mapping: read-only fails closed, auto allowed only u
   setEnv("FAKE_AGY_SCENARIO", undefined)
   setEnv("FAKE_AGY_DROP_MODE", "1")
   await assert.rejects(worker.runAgent({ ...spec, sandbox: "workspace-write" }, ctx), { code: "invalid_config" })
+
+  // Mid-turn current_mode_update escalation cancels session and rejects fail-closed
+  setEnv("FAKE_AGY_DROP_MODE", undefined)
+  setEnv("FAKE_AGY_SCENARIO", "mode-drift")
+  await assert.rejects(worker.runAgent({ ...spec, sandbox: "read-only" }, ctx), { code: "invalid_config" })
 })
 
 test("stable per-profile --gemini-dir holds across runs, preserves non-credential dirs, and isolates antigravity-cli", posixOnly, async (t) => {
@@ -665,4 +755,96 @@ test("handles real agy 1.5.27 /usage buckets without reset_time, soft quota fall
   const secCall = usageCalls.find((c) => c.home === secHome)
   assert.equal(defCall?.fileTokens, null)
   assert.equal(secCall?.fileTokens, "true")
+
+  // Extra-profile ACP launch sets GEMINI_HOME to overlay dir (never host ~/.gemini)
+  san.setEnv("FAKE_AGY_USAGE_MAP", JSON.stringify({ [san.home]: makeUsage(0.001), [secHome]: makeUsage(0.95) }))
+  const sanSec = setup(t, { extraProfiles: [{ label: "secondary", signedIn: true }] })
+  sanSec.setEnv("FAKE_AGY_USAGE_MAP", JSON.stringify({
+    [sanSec.home]: makeUsage(0.001),
+    [join(sanSec.home, ".gemini-profiles", "secondary")]: makeUsage(0.95),
+  }))
+  const secRes = await sanSec.worker.runAgent(sanSec.spec, ctx)
+  assert.equal(secRes.text, "ok:gemini-4-neon:medium:default:secondary")
+  assert.equal(sanSec.logs().find((e) => e.type === "launch")?.geminiHome, join(sanSec.dataDir, "gemini-dirs-v1", "secondary"))
+
+  // Quota error AFTER a tool call must NOT re-run side effects on another profile
+  const afterTool = setup(t, { extraProfiles: [{ label: "secondary", signedIn: true }] })
+  afterTool.setEnv("FAKE_AGY_USAGE_MAP", JSON.stringify({
+    [afterTool.home]: makeUsage(0.5),
+    [join(afterTool.home, ".gemini-profiles", "secondary")]: makeUsage(0.9),
+  }))
+  afterTool.setEnv("FAKE_AGY_QUOTA_AFTER_TOOL_PROFILE", "secondary")
+  await assert.rejects(afterTool.worker.runAgent({ ...afterTool.spec, sandbox: "workspace-write" }, ctx), { code: "quota_exceeded" })
+  assert.equal(afterTool.logs().filter((e) => e.type === "launch").length, 1)
+
+  // Transient rate_limited falls back pre-tool without poisoning secondary headroom for 60s
+  const rateFb = setup(t, { extraProfiles: [{ label: "secondary", signedIn: true }] })
+  rateFb.setEnv("FAKE_AGY_USAGE_MAP", JSON.stringify({
+    [rateFb.home]: makeUsage(0.5),
+    [join(rateFb.home, ".gemini-profiles", "secondary")]: makeUsage(0.9),
+  }))
+  rateFb.setEnv("FAKE_AGY_RATE_LIMIT_PROFILE", "secondary")
+  assert.equal((await rateFb.worker.runAgent(rateFb.spec, ctx)).text, "ok:gemini-4-neon:medium:default:default")
+  rateFb.setEnv("FAKE_AGY_RATE_LIMIT_PROFILE", undefined)
+  assert.equal((await rateFb.worker.runAgent(rateFb.spec, ctx)).text, "ok:gemini-4-neon:medium:default:secondary")
+
+  // Aborting one caller does not cancel shared /usage probe for concurrent siblings
+  const sharedAbort = setup(t, { extraProfiles: [{ label: "secondary", signedIn: true }] })
+  sharedAbort.setEnv("FAKE_AGY_USAGE_MAP", JSON.stringify({
+    [sharedAbort.home]: makeUsage(0.002),
+    [join(sharedAbort.home, ".gemini-profiles", "secondary")]: makeUsage(0.95),
+  }))
+  sharedAbort.setEnv("FAKE_AGY_USAGE_DELAY_MS", "100")
+  const c1 = new AbortController()
+  setTimeout(() => c1.abort(), 25)
+  const [p1, p2] = await Promise.allSettled([
+    sharedAbort.worker.runAgent(sharedAbort.spec, { signal: c1.signal, onProgress() {} }),
+    sharedAbort.worker.runAgent(sharedAbort.spec, ctx),
+  ])
+  assert.equal(p1.status, "rejected")
+  assert.ok(p1.reason instanceof AgentInterrupted)
+  assert.equal(p2.status, "fulfilled")
+  if (p2.status === "fulfilled") assert.equal(p2.value.text, "ok:gemini-4-neon:medium:default:secondary")
+
+  // Explicit invalid or unsigned ANTIGRAVITY_PROFILE rejects cleanly
+  const badLabel = setup(t, { env: { ANTIGRAVITY_PROFILE: "../escape" } })
+  await assert.rejects(badLabel.worker.runAgent(badLabel.spec, ctx), { code: "invalid_config" })
+  const unsignedExplicit = setup(t, {
+    extraProfiles: [{ label: "unsigned", signedIn: false }],
+    env: { ANTIGRAVITY_PROFILE: "unsigned" },
+  })
+  await assert.rejects(unsignedExplicit.worker.runAgent(unsignedExplicit.spec, ctx), { code: "invalid_config" })
+})
+
+test("background edge cases (perm during wait, duplicate terminal dedup, exit/timeout/loop) and setTestEnv idempotence", posixOnly, async (t) => {
+  const ctx = { signal: new AbortController().signal, onProgress() {} }
+
+  // Background permission request evaluated; duplicate terminal & unknown updates deduplicated/ignored
+  const bgDup = setup(t, { env: { FAKE_AGY_SCENARIO: "background", FAKE_AGY_BG_DUP_AND_PERM: "1" } })
+  const dupEvents: WorkerProgress[] = []
+  await bgDup.worker.runAgent(bgDup.spec, { signal: ctx.signal, onProgress: (e) => dupEvents.push(e) })
+  assert.equal(dupEvents.filter((e) => e.kind === "tool-result").length, 1)
+  assert.equal(bgDup.logs().find((e) => e.type === "bgPermOutcome")?.outcome?.optionId, "do-not-run")
+
+  // Process exit during background wait -> transport_error
+  const bgExit = setup(t, { env: { FAKE_AGY_SCENARIO: "background", FAKE_AGY_BG_EXIT: "1" } })
+  await assert.rejects(bgExit.worker.runAgent(bgExit.spec, ctx), { code: "transport_error" })
+
+  // Background wait timeout -> request_timeout
+  const bgHang = setup(t, { env: { FAKE_AGY_SCENARIO: "background", FAKE_AGY_BG_HANG: "1" }, backgroundTimeoutMs: 120 })
+  await assert.rejects(bgHang.worker.runAgent(bgHang.spec, ctx), { code: "request_timeout" })
+
+  // Exceeding continuation cap fails immediately before waiting on 6th background command
+  const bgLoop = setup(t, { env: { FAKE_AGY_SCENARIO: "background", FAKE_AGY_BG_LOOP: "1" } })
+  await assert.rejects(bgLoop.worker.runAgent(bgLoop.spec, ctx), { code: "turn_incomplete" })
+
+  // setTestEnv called twice in the same test restores original pre-test env cleanly
+  const beforePath = process.env.PATH
+  await t.test("nested setTestEnv baseline restore", (sub) => {
+    setTestEnv(sub, { ...process.env, OMEGA_SET_ENV_PROBE: "first" })
+    setTestEnv(sub, { ...process.env, OMEGA_SET_ENV_PROBE: "second" })
+    assert.equal(process.env.OMEGA_SET_ENV_PROBE, "second")
+  })
+  assert.equal(process.env.OMEGA_SET_ENV_PROBE, undefined)
+  assert.equal(process.env.PATH, beforePath)
 })

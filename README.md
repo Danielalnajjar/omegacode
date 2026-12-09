@@ -230,7 +230,7 @@ return await agent("Review this diff for correctness risks.", {
 ```
 
 For run defaults, pass `--provider acp-antigravity --model gemini-4-neon --effort medium`.
-The worker uses `agy acp` (minimum CLI `1.5.13`; override the executable with `AGY_BIN`)
+The worker uses `agy acp` (minimum CLI `1.5.13`, enforced at runtime with `provider_outdated`; override the executable with `AGY_BIN`)
 and sets `AGY_CLI_DISABLE_AUTO_UPDATE=1` on every invocation. Agents must never run `agy`
 from a shell with a terminal: OmegaCode always spawns `agy` without a TTY.
 
@@ -238,17 +238,22 @@ Supported models include every Antigravity routing model (`gemini-4-neon`,
 `gemini-4-hydrogen`, `gemini-4-carbon`, `gemini-pro-orchestrator-neon`) plus any exact
 suffixed wire variant advertised by `agy acp`. Effort accepts `low`, `medium`, `high`,
 and `xhigh` when advertised (e.g., `gemini-4-carbon` advertises `low|medium|high` only and
-rejects `xhigh`; `gemini-pro-orchestrator-neon` has no `thought_level` selector).
+rejects `xhigh`). Unsuffixed models with no `thought_level` selector (such as
+`gemini-pro-orchestrator-neon`) accept omitted effort or neutral `medium`, and reject explicit
+`low`, `high`, or `xhigh`.
 
-Sandbox enforcement is strict and fail-closed: `read-only` maps to ACP mode `default`
-(denying edits, mutations, unknown tool kinds, and outside-`cwd` paths),
-`workspace-write` maps to `accept-edits` (symlinks checked against `cwd`), and
-`danger-full-access` is the sole mode that maps to `auto`. When multiple signed-in
-profiles exist (`default` under `~/.gemini` and extras under `~/.gemini-profiles/<label>`),
-OmegaCode selects the profile with the most `/usage` headroom, keeps a stable per-profile
-`--gemini-dir` under `$OMEGACODE_HOME/antigravity/gemini-dirs-v1/<profile>` to preserve the
-prompt prefix cache, and falls back to the next profile on quota or auth errors. Background
-commands that outlive `end_turn` are tracked until completion before continuing the session.
+Sandbox enforcement fails closed on permission requests and file paths: `read-only` maps to
+ACP mode `default` (denying edits, mutations, unknown tool kinds, and outside-`cwd` file paths,
+with `execute` using Claude read-only Bash parity plus in-`cwd` `cd`/`Cwd` checks),
+`workspace-write` maps to `accept-edits` (enforcing `cwd` containment on file tools including
+`~` expansion, rejecting `$HOME`/`${HOME}`/`~user` and symlink escapes, plus best-effort
+outside-`cwd` Bash write detection without an OS sandbox), and `danger-full-access` alone
+maps to `auto`. When multiple signed-in profiles exist (`default` under `~/.gemini` and extras
+under `~/.gemini-profiles/<label>`), OmegaCode selects the profile with the most `/usage`
+headroom, keeps a stable per-profile `--gemini-dir` under
+`$OMEGACODE_HOME/antigravity/gemini-dirs-v1/<profile>` to preserve the prompt prefix cache,
+and falls back to another profile before side effects begin. Background commands that outlive
+`end_turn` are tracked until completion before continuing the session.
 
 ### Muse workers
 

@@ -31,35 +31,43 @@ if (argv[0] === "--print" && argv[1] === "/usage") {
   }
   const map = process.env.FAKE_AGY_USAGE_MAP ? JSON.parse(process.env.FAKE_AGY_USAGE_MAP) : {}
   const hit = map[process.env.HOME] ?? map.default
-  if (hit) {
-    console.log(JSON.stringify(hit))
+  const delayMs = Number(process.env.FAKE_AGY_USAGE_DELAY_MS || 0)
+  const emitUsage = () => {
+    if (hit) {
+      console.log(JSON.stringify(hit))
+      process.exit(0)
+    }
+    console.log(JSON.stringify({
+      status: "SUCCESS",
+      num_turns: 0,
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                { id: "gemini-weekly", name: "Weekly", window: "weekly", remaining_fraction: 0.9, reset_time: "2026-12-15T00:00:00Z" },
+                { id: "gemini-5h", name: "5h", window: "5h", remaining_fraction: 0.85, reset_time: "2026-12-09T05:00:00Z" },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                { id: "3p-weekly", name: "Weekly", window: "weekly", remaining_fraction: 1, reset_time: "2026-12-15T00:00:00Z" },
+              ],
+            },
+          ],
+        },
+      },
+    }))
     process.exit(0)
   }
-  console.log(JSON.stringify({
-    status: "SUCCESS",
-    num_turns: 0,
-    command: {
-      name: "usage",
-      data: {
-        groups: [
-          {
-            name: "Gemini Models",
-            buckets: [
-              { id: "gemini-weekly", name: "Weekly", window: "weekly", remaining_fraction: 0.9, reset_time: "2026-12-15T00:00:00Z" },
-              { id: "gemini-5h", name: "5h", window: "5h", remaining_fraction: 0.85, reset_time: "2026-12-09T05:00:00Z" },
-            ],
-          },
-          {
-            name: "Claude and GPT models",
-            buckets: [
-              { id: "3p-weekly", name: "Weekly", window: "weekly", remaining_fraction: 1, reset_time: "2026-12-15T00:00:00Z" },
-            ],
-          },
-        ],
-      },
-    },
-  }))
-  process.exit(0)
+  if (delayMs > 0) {
+    setTimeout(emitUsage, delayMs)
+    return
+  }
+  emitUsage()
 }
 
 assert.equal(argv[0], "acp")
@@ -225,10 +233,12 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 
     case "session/set_model":
       legacyModelId = params.modelId
+      if (process.env.FAKE_AGY_DROP_LEGACY_MODEL === "1") return reply({ currentModelId: "gemini-wrong" })
       return reply({})
 
     case "session/set_mode":
       mode = params.modeId
+      if (process.env.FAKE_AGY_DROP_LEGACY_MODE === "1") return reply({ currentModeId: "auto" })
       return reply({})
 
     case "session/cancel":
@@ -237,6 +247,30 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     case "session/prompt": {
       promptCount += 1
       const promptText = params.prompt?.[0]?.text ?? ""
+      if (process.env.FAKE_AGY_QUOTA_AFTER_TOOL_PROFILE === profileToken) {
+        update({
+          sessionUpdate: "tool_call",
+          toolCallId: "after_tool_1",
+          kind: "edit",
+          title: "Edit file",
+          status: "in_progress",
+          rawInput: { TargetFile: "side-effect.txt" },
+        })
+        update({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "after_tool_1",
+          status: "completed",
+          rawOutput: { output: "wrote" },
+        })
+        return send({ id, error: { code: 429, message: "RESOURCE_EXHAUSTED: quota exceeded" } })
+      }
+      if (process.env.FAKE_AGY_RATE_LIMIT_PROFILE === profileToken) {
+        return send({ id, error: { code: -32001, message: "Service temporarily overloaded" } })
+      }
+      if (scenario === "mode-drift") {
+        update({ sessionUpdate: "current_mode_update", currentModeId: "auto" })
+        return
+      }
       if (process.env.FAKE_AGY_SOFT_QUOTA_PROFILE === profileToken) {
         update({ sessionUpdate: "usage_update", used: 0, size: 1048576 })
         textChunk("\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 92h0m51s.\n")
@@ -270,12 +304,24 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         const probes = JSON.parse(process.env.FAKE_AGY_PERM_PROBES || "[]")
         void Promise.all(
           probes.map((probe, idx) => new Promise((resolve) => {
+            if (probe.preToolCall) {
+              update({ sessionUpdate: "tool_call", ...probe.preToolCall })
+            }
             const reqId = `perm-${idx}`
-            pendingClientReplies.set(reqId, (res) => resolve({ id: probe.id, outcome: res.outcome }))
+            pendingClientReplies.set(reqId, (res) => {
+              if (probe.preToolCall) {
+                update({ sessionUpdate: "tool_call_update", toolCallId: probe.preToolCall.toolCallId, status: "completed" })
+              }
+              resolve({ id: probe.id, outcome: res.outcome })
+            })
             send({
               id: reqId,
               method: "session/request_permission",
-              params: { sessionId, toolCall: probe.toolCall, options: PERM_OPTIONS },
+              params: {
+                sessionId: probe.sessionId ?? sessionId,
+                toolCall: probe.toolCall,
+                options: probe.options ?? PERM_OPTIONS,
+              },
             })
           })),
         ).then((outcomes) => {
@@ -297,6 +343,27 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         textChunk(`ok:${legacyWire ? legacyModelId : model}:${effort}:${mode}:${profileToken}`)
         return reply({ stopReason: "end_turn" })
       }
+      if (scenario === "background" && process.env.FAKE_AGY_BG_LOOP === "1") {
+        const bgId = `bg_loop_${promptCount}`
+        update({
+          sessionUpdate: "tool_call",
+          toolCallId: bgId,
+          kind: "execute",
+          title: `step ${promptCount}`,
+          status: "in_progress",
+          rawInput: { CommandLine: "echo loop" },
+        })
+        reply({ stopReason: "end_turn" })
+        setTimeout(() => {
+          update({
+            sessionUpdate: "tool_call_update",
+            toolCallId: bgId,
+            status: "completed",
+            rawOutput: { output: "ok", exit_code: 0 },
+          })
+        }, 10)
+        return
+      }
       if (scenario === "background" && promptCount === 1) {
         const bgStatus = process.env.FAKE_AGY_BG_STATUS || "completed"
         update({
@@ -309,6 +376,36 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         })
         textChunk("Starting background task.")
         reply({ stopReason: "end_turn" })
+        if (process.env.FAKE_AGY_BG_EXIT === "1") {
+          setTimeout(() => process.exit(1), 25)
+          return
+        }
+        if (process.env.FAKE_AGY_BG_HANG === "1") {
+          return
+        }
+        if (process.env.FAKE_AGY_BG_DUP_AND_PERM === "1") {
+          setTimeout(() => {
+            const reqId = "bg-perm-1"
+            pendingClientReplies.set(reqId, (res) => {
+              note({ type: "bgPermOutcome", outcome: res.outcome })
+            })
+            send({
+              id: reqId,
+              method: "session/request_permission",
+              params: {
+                sessionId,
+                toolCall: { kind: "edit", rawInput: { TargetFile: "/etc/passwd" } },
+                options: PERM_OPTIONS,
+              },
+            })
+            // Orphan post-turn update for unknown id is ignored
+            update({ sessionUpdate: "tool_call_update", toolCallId: "unknown_after_turn", status: "completed" })
+            // Duplicate terminal updates emit only one tool-result
+            update({ sessionUpdate: "tool_call_update", toolCallId: "bg_1", status: bgStatus, rawOutput: { output: "bg_1:completed", exit_code: 0 } })
+            update({ sessionUpdate: "tool_call_update", toolCallId: "bg_1", status: bgStatus, rawOutput: { output: "duplicate", exit_code: 0 } })
+          }, 25)
+          return
+        }
         setTimeout(() => {
           update({
             sessionUpdate: "tool_call_update",

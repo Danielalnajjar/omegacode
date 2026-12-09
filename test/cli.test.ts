@@ -309,6 +309,42 @@ describe("CLI end-to-end (--fake)", () => {
     assert.equal(status.stderr, rerun)
   })
 
+  test("a completed run in which every agent failed exits 1 from run and wait, with and without --json", async () => {
+    const allFailed = join(home, "all-failed.workflow.js")
+    writeFileSync(allFailed,
+      `export const meta = { name: "all-failed", description: "every agent fails inside parallel" }\n` +
+      `const impossible = { type: "object", required: ["n"], properties: { n: { type: "integer", minimum: 5, maximum: 2 } } }\n` +
+      `return await parallel([1, 2].map((n) => () => agent("bad " + n, { schema: impossible })))\n`,
+    )
+    const message = /all 2 agent\(s\) failed and none finished/
+    const json = await runCli(["run", allFailed, "--fake", "--no-serve", "--json"], { OMEGACODE_HOME: home })
+    assert.equal(json.code, 1, json.stderr)
+    const outcome = JSON.parse(json.stdout)
+    assert.equal(outcome.status, "completed")
+    assert.deepEqual(outcome.agentCounts, { done: 0, failed: 2, unfinished: 0, skipped: 0 })
+    assert.match(json.stderr, message)
+
+    const text = await runCli(["run", allFailed, "--fake", "--no-serve"], { OMEGACODE_HOME: home })
+    assert.equal(text.code, 1, text.stderr)
+    assert.match(text.stderr, message)
+
+    const launch = await runCli(["run", allFailed, "--fake", "--no-serve", "--detach", "--json"], { OMEGACODE_HOME: home })
+    assert.equal(launch.code, 0, launch.stderr)
+    const { runId } = JSON.parse(launch.stdout)
+    const waited = await runCli(["wait", runId, "--json", "--poll-ms", "50", "--timeout-ms", "10000"], { OMEGACODE_HOME: home })
+    assert.equal(waited.code, 1, waited.stderr)
+    assert.equal(JSON.parse(waited.stdout).status, "completed")
+    assert.match(waited.stderr, message)
+  })
+
+  test("run --json exits 1 when the workflow fails", async () => {
+    const bad = join(home, "json-throws.workflow.js")
+    writeFileSync(bad, `export const meta = { name: "json-throws", description: "throws in body" }\nthrow new Error("boom in foreground json")\n`)
+    const r = await runCli(["run", bad, "--fake", "--no-serve", "--json"], { OMEGACODE_HOME: home })
+    assert.equal(r.code, 1, r.stderr)
+    assert.equal(JSON.parse(r.stdout).status, "failed")
+  })
+
   test("--fake --no-serve --json --start-json emits start event on stderr and final JSON on stdout", async () => {
     const r = await runCli(["run", wf, "--fake", "--no-serve", "--json", "--start-json"], {
       OMEGACODE_HOME: home,

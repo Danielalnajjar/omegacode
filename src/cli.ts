@@ -535,11 +535,14 @@ async function cmdRun(flags: Flags): Promise<void> {
       result: outcome.result, error: outcome.error, errorCode: outcome.errorCode,
     }, null, 2) + "\n")
     if (outcome.status === "completed") warnFailedAgents(outcome.agentCounts, outcome.runId)
+    if (outcome.status !== "completed") process.exitCode = 1
+    else failWhenNoAgentSucceeded(outcome.agentCounts)
   } else if (outcome.status === "completed") {
     const r = outcome.result
     process.stdout.write((typeof r === "string" ? r : JSON.stringify(r, null, 2)) + "\n")
     process.stderr.write(`agents: ${outcome.agentCounts.done} done, ${outcome.agentCounts.failed} failed, ${outcome.agentCounts.unfinished} unfinished\n`)
     process.stderr.write(`\nrunId: ${outcome.runId} — resume with: omegacode run ${file} --resume ${outcome.runId}\n`)
+    failWhenNoAgentSucceeded(outcome.agentCounts)
   } else {
     process.stderr.write(`\n${outcome.status}: ${outcome.error ?? ""}\nresume with: omegacode run ${file} --resume ${outcome.runId}\n`)
     process.exitCode = 1
@@ -679,6 +682,7 @@ async function cmdWait(flags: Flags): Promise<void> {
       if (isTerminalStatus(snapshot.status)) {
         writeStatus(snapshot, flags)
         if (snapshot.status !== "completed") process.exitCode = 1
+        else failWhenNoAgentSucceeded(snapshot.agentCounts)
         return
       }
     }
@@ -717,6 +721,17 @@ function isTerminalStatus(status: RunStatusSnapshot["status"]): boolean {
 function warnFailedAgents(counts: AgentCounts, runId: string): void {
   if (counts.failed === 0) return
   process.stderr.write(`warning: ${counts.failed} agent(s) failed; unless the workflow handled the failure, their results are null. Rerun only them: repeat the original omegacode run command, including its --args or --args-file and provider flags, with --resume ${runId}\n`)
+}
+
+/**
+ * A run whose every agent failed delivered no work, yet its workflow can still complete because
+ * parallel and pipeline turn agent failures into null. A gate that reads the exit code must not
+ * pass it, so run and wait exit 1; a run with at least one finished agent keeps exit 0 and the warning.
+ */
+function failWhenNoAgentSucceeded(counts: AgentCounts): void {
+  if (counts.done > 0 || counts.failed === 0) return
+  process.stderr.write(`error: all ${counts.failed} agent(s) failed and none finished; treating the run as failed despite its completed status\n`)
+  process.exitCode = 1
 }
 
 function writeStatus(snapshot: RunStatusSnapshot, flags: Flags): void {

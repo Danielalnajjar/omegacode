@@ -464,6 +464,7 @@ const defaultRemoteFactory: RemoteFactory = (req) => new DefaultWorkerFactory({
   piBin: process.env.PI_BIN,
   museBin: process.env.MUSE_BIN,
   grokBin: process.env.GROK_BIN,
+  antigravityBin: process.env.AGY_BIN,
 })
 
 function checkRunRequest(req: RunRequest): string {

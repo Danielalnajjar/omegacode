@@ -439,7 +439,7 @@ export function checkTool(sandbox: Sandbox, cwd: string, toolName: string, input
  * workspace. Both sides are therefore realpath'd (of the deepest existing ancestor — a Write
  * target usually doesn't exist yet) before comparing.
  */
-function withinCwd(cwd: string, candidate: string): boolean {
+export function withinCwd(cwd: string, candidate: string): boolean {
   const base = realpathUpward(resolve(cwd))
   const target = realpathUpward(isAbsolute(candidate) ? resolve(candidate) : resolve(resolve(cwd), candidate))
   if (target === base) return true

@@ -258,10 +258,10 @@ test("an agent naming an undeclared machine aborts the run", async () => {
 
 test("a provider the machine table does not list for that machine fails the agent", async () => {
   await withFixture(async (f) => {
-    const file = workflow(f, `return await parallel([() => agent("hi", { machine: "Far", provider: "claude-code", model: "x" })])`)
+    const file = workflow(f, `return await parallel([() => agent("hi", { machine: "Far", provider: "claude-code", model: "x" }), () => agent("hi", { machine: "Far", provider: "acp-antigravity", model: "gemini-4-neon" })])`)
     const out = await runWorkflow({ file, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: f.transport })
     assert.equal(out.status, "completed")
-    assert.deepEqual(out.result, [null])
+    assert.deepEqual(out.result, [null, null])
     assert.deepEqual(calls(f), [])
   })
 })

@@ -199,9 +199,9 @@ export async function resolveMachines(names: string[], sources: MachineSources =
   return new MachinePlan(byName)
 }
 
-/** Codex and Claude Code are BB providers too; when the table lists a machine's providers, honor it. */
+/** Codex, Claude Code, and Antigravity are BB providers too; when the table lists a machine's providers, honor it. */
 export function providerUnavailable(machine: RemoteMachine, provider: ProviderId): string | undefined {
-  if (provider !== "codex" && provider !== "claude-code") return undefined
+  if (provider !== "codex" && provider !== "claude-code" && provider !== "acp-antigravity") return undefined
   if (!machine.providers || machine.providers.includes(provider)) return undefined
   return `machine ${machine.label} is not set up for ${provider} (the machine table lists ${machine.providers.join(", ")})`
 }

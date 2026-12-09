@@ -195,7 +195,7 @@ if (cfg.reviewers !== undefined) {
 
 // Disambiguate duplicate reviewer names globally so SYNTHESIS_SCHEMA foundBy enums never collide.
 const usedNames = new Set()
-pool = pool.map((r, poolIndex) => {
+pool = pool.map((r) => {
   let candidate = r.name
   if (usedNames.has(candidate)) {
     let n = 2
@@ -203,7 +203,7 @@ pool = pool.map((r, poolIndex) => {
     candidate = `${r.name} #${n}`
   }
   usedNames.add(candidate)
-  return { ...r, poolIndex, name: candidate }
+  return candidate === r.name ? r : { ...r, name: candidate }
 })
 
 const explicitSynth =
@@ -253,13 +253,11 @@ const reviewPrompt =
   `overall assessment (2-4 sentences) and verdict (approve|needs-changes|comment).`
 
 const reviews = []
-const attempted = []
 let cursor = 0
 while (reviews.length < targetCount && cursor < pool.length) {
+  const prefix = cursor === 0 ? "reviewing" : "falling back on"
   const batch = pool.slice(cursor, cursor + (targetCount - reviews.length))
   cursor += batch.length
-  const prefix = attempted.length === 0 ? "reviewing" : "falling back on"
-  attempted.push(...batch)
   log(`${prefix} ${target} with ${batch.map((r) => `${r.name} (${r.provider}/${r.model})`).join(", ")}`)
   const wave = await parallel(
     batch.map((r) => () =>
@@ -268,7 +266,7 @@ while (reviews.length < targetCount && cursor < pool.length) {
         model: r.model,
         effort: r.effort,
         ...(r.claudeProfile ? { claudeProfile: r.claudeProfile } : {}),
-        key: `review:${r.poolIndex}:${r.name}:${r.provider}:${r.model}:${r.effort}:${r.claudeProfile ?? ""}`,
+        key: `review:${JSON.stringify([r.name, r.provider, r.model, r.effort, r.claudeProfile ?? ""])}`,
         label: `review: ${r.name}`,
         phase: "Review",
         schema: REVIEW_SCHEMA,
@@ -290,7 +288,7 @@ while (reviews.length < targetCount && cursor < pool.length) {
 
 if (reviews.length === 0) throw new Error("all reviewers failed — nothing to report")
 
-const missing = attempted.filter((s) => !reviews.some((r) => r.reviewer === s.name)).map((s) => s.name)
+const missing = pool.slice(0, cursor).filter((s) => !reviews.some((r) => r.reviewer === s.name)).map((s) => s.name)
 if (missing.length > 0) log(`warning: reviewer(s) failed: ${missing.join(", ")}`)
 for (const r of reviews) log(`${r.reviewer}: ${r.verdict}, ${r.findings.length} finding(s)`)
 

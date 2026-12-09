@@ -157,12 +157,13 @@ const excludedFamilies = new Set(rawExclusions.map(normalizeFamily))
 const excludedProviders = new Set(rawExclusions.map((x) => x.toLowerCase()))
 const isExcluded = (entry) => excludedFamilies.has(entry.family) || excludedProviders.has(entry.provider.toLowerCase())
 
-let selected
+let pool
+let targetCount
 if (cfg.reviewers !== undefined) {
   if (!Array.isArray(cfg.reviewers) || cfg.reviewers.length === 0) {
     throw new Error(`cross-family-review: "reviewers" must be a non-empty array when provided`)
   }
-  selected = cfg.reviewers.map((r, i) => {
+  pool = cfg.reviewers.map((r, i) => {
     const spec = resolveSpec(r, topClaudeProfile, undefined, `reviewers[${i}]`)
     if (isExcluded(spec)) {
       throw new Error(
@@ -171,6 +172,10 @@ if (cfg.reviewers !== undefined) {
     }
     return spec
   })
+  if (cfg.count !== undefined && pool.length < count) {
+    log(`warning: requested ${count} reviewers, only ${pool.length} supplied`)
+  }
+  targetCount = cfg.count === undefined ? pool.length : Math.min(count, pool.length)
 } else {
   const eligible = DEFAULT_PANEL.filter((entry) => !isExcluded(entry))
   if (eligible.length === 0) {
@@ -181,15 +186,16 @@ if (cfg.reviewers !== undefined) {
   if (eligible.length < count) {
     log(`warning: requested ${count} reviewers, only ${eligible.length} eligible remain after exclusions`)
   }
-  selected = eligible.slice(0, count).map((entry) => ({
+  pool = eligible.map((entry) => ({
     ...entry,
     ...(entry.provider === "claude-code" && topClaudeProfile ? { claudeProfile: topClaudeProfile } : {}),
   }))
+  targetCount = Math.min(count, pool.length)
 }
 
 // Disambiguate duplicate reviewer names globally so SYNTHESIS_SCHEMA foundBy enums never collide.
 const usedNames = new Set()
-selected = selected.map((r) => {
+pool = pool.map((r) => {
   let candidate = r.name
   if (usedNames.has(candidate)) {
     let n = 2
@@ -234,7 +240,6 @@ const REVIEW_SCHEMA = {
 const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3 }
 
 phase("Review")
-log(`reviewing ${target} with ${selected.map((r) => `${r.name} (${r.provider}/${r.model})`).join(", ")}`)
 
 const focusBlock = focus ? `\nReview focus / context:\n${focus}\n` : ""
 const reviewPrompt =
@@ -247,32 +252,43 @@ const reviewPrompt =
   `report issues you can point to in the code — no speculation, no style nits. Also give an ` +
   `overall assessment (2-4 sentences) and verdict (approve|needs-changes|comment).`
 
-const rawReviews = await parallel(
-  selected.map((r) => () =>
-    agent(reviewPrompt, {
-      provider: r.provider,
-      model: r.model,
-      effort: r.effort,
-      ...(r.claudeProfile ? { claudeProfile: r.claudeProfile } : {}),
-      label: `review: ${r.name}`,
-      phase: "Review",
-      schema: REVIEW_SCHEMA,
-    }).then((res) => ({
-      reviewer: r.name,
-      provider: r.provider,
-      model: r.model,
-      claudeProfile: r.claudeProfile,
-      verdict: res.verdict,
-      assessment: res.assessment,
-      findings: (res.findings || []).slice(0, maxFindings),
-    })),
-  ),
-)
+const reviews = []
+let cursor = 0
+while (reviews.length < targetCount && cursor < pool.length) {
+  const prefix = cursor === 0 ? "reviewing" : "falling back on"
+  const batch = pool.slice(cursor, cursor + (targetCount - reviews.length))
+  cursor += batch.length
+  log(`${prefix} ${target} with ${batch.map((r) => `${r.name} (${r.provider}/${r.model})`).join(", ")}`)
+  const wave = await parallel(
+    batch.map((r) => () =>
+      agent(reviewPrompt, {
+        provider: r.provider,
+        model: r.model,
+        effort: r.effort,
+        ...(r.claudeProfile ? { claudeProfile: r.claudeProfile } : {}),
+        key: `review:${JSON.stringify([r.name, r.provider, r.model, r.effort, r.claudeProfile ?? ""])}`,
+        label: `review: ${r.name}`,
+        phase: "Review",
+        schema: REVIEW_SCHEMA,
+      }).then((res) => ({
+        reviewer: r.name,
+        provider: r.provider,
+        model: r.model,
+        claudeProfile: r.claudeProfile,
+        verdict: res.verdict,
+        assessment: res.assessment,
+        findings: (res.findings || []).slice(0, maxFindings),
+      })),
+    ),
+  )
+  for (const r of wave) {
+    if (r) reviews.push(r)
+  }
+}
 
-const reviews = rawReviews.filter(Boolean)
 if (reviews.length === 0) throw new Error("all reviewers failed — nothing to report")
 
-const missing = selected.filter((s) => !reviews.some((r) => r.reviewer === s.name)).map((s) => s.name)
+const missing = pool.slice(0, cursor).filter((s) => !reviews.some((r) => r.reviewer === s.name)).map((s) => s.name)
 if (missing.length > 0) log(`warning: reviewer(s) failed: ${missing.join(", ")}`)
 for (const r of reviews) log(`${r.reviewer}: ${r.verdict}, ${r.findings.length} finding(s)`)
 

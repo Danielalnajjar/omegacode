@@ -25,6 +25,7 @@ import { resolveCodexExecutionProfile, type CodexExecutionProfileName } from "..
 import { JsonRpcStdioClient, StdioTransportError, JsonRpcResponseError } from "../src/worker/jsonrpc-stdio.js"
 import { AgentError, AgentInterrupted, type WorkerProgress } from "../src/worker/index.js"
 import type { AgentSpec } from "../src/dsl/types.js"
+import { MODELS } from "../src/dsl/models.js"
 
 // Several tests await rejections driven by UNREF'D timers (the request timeout, the stall
 // watchdog) while the only "process" alive is a FakeChild with no real handles — so nothing
@@ -2652,5 +2653,23 @@ test("CodexWorker uses named permissions exclusively on thread, working, and ext
       assert.equal(Object.hasOwn(request.params, "sandbox"), false)
       assert.equal(Object.hasOwn(request.params, "sandboxPolicy"), false)
     }
+  } finally { await worker.shutdown() }
+})
+
+test("CodexWorker forwards every catalog Codex model family to thread/start", async () => {
+  const seenModels: unknown[] = []
+  const { worker } = makeServedWorker(
+    (_req, reply) => {
+      reply({ jsonrpc: "2.0", method: "item/completed", params: { threadId: "thread-1", item: { type: "agentMessage", text: "ok" } } })
+      reply({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "thread-1", turn: { status: "completed" } } })
+    },
+    { onServerReq: (_child, req) => { if (req.method === "thread/start") seenModels.push(req.params.model) } },
+  )
+  try {
+    for (const model of [MODELS.sol, MODELS.astra, MODELS.terra, MODELS.luna]) {
+      const res = await worker.runAgent(spec({ model }), ctx())
+      assert.equal(res.status, "completed")
+    }
+    assert.deepEqual(seenModels, [MODELS.sol, MODELS.astra, MODELS.terra, MODELS.luna])
   } finally { await worker.shutdown() }
 })

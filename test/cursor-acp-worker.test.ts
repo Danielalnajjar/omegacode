@@ -7,6 +7,7 @@ import { dirname, join } from "node:path"
 import { promisify } from "node:util"
 import { fileURLToPath } from "node:url"
 import type { AgentSpec } from "../src/dsl/types.js"
+import { MODELS } from "../src/dsl/models.ts"
 import { CursorAcpWorker } from "../src/worker/cursor-acp.ts"
 import { AgentError, AgentInterrupted } from "../src/worker/index.ts"
 
@@ -40,7 +41,7 @@ function setup(t: TestContext, scenario: string) {
     }
   })
   const spec: AgentSpec = {
-    cwd: dir, provider: "acp-cursor", model: "grok-4.7", effort: "medium",
+    cwd: dir, provider: "acp-cursor", model: MODELS.grok, effort: "medium",
     sandbox: "read-only", approval: "never", prompt: "Inspect the fixture",
   }
   const records = (cwd = dir) => readdirSync(cwd).filter(name => name.endsWith(".jsonl")).map(name =>

@@ -11,6 +11,7 @@ import { MuseWorker, MUSE_DEFAULT_STALL_TIMEOUT_MS, MUSE_MIN_VERSION, type MuseW
 import { AgentError, AgentInterrupted, type WorkerProgress } from "../src/worker/index.js"
 import type { SpawnProcess } from "../src/worker/subprocess-jsonl.js"
 import type { AgentSpec, Effort } from "../src/dsl/types.js"
+import { MODELS } from "../src/dsl/models.js"
 
 // Tests never read the operator's Muse settings or authentication.
 const configRoot = mkdtempSync(join(tmpdir(), "muse-worker-config-"))
@@ -725,4 +726,40 @@ test("Muse preserves failed attempt usage on AgentError", async () => {
     assert.deepEqual(error.usage, { inputTokens: 12, outputTokens: 2, costUsd: 0 })
     return true
   })
+})
+
+test("Muse preserves contributor settings across read-only and danger-full-access and forwards catalog models", { skip: process.platform === "win32" }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "muse-contributor-test-"))
+  const previous = process.env.XDG_CONFIG_HOME
+  try {
+    process.env.XDG_CONFIG_HOME = root
+    const source = join(root, "muse")
+    mkdirSync(source)
+    writeFileSync(join(source, "settings.json"), JSON.stringify({
+      contributor_mode_enabled: true,
+      contributor_mode_disclosure_acknowledged: true,
+    }))
+    const seenSettings: Array<Record<string, unknown>> = []
+    const seenModels: string[] = []
+    const capture: Script = (p, call) => {
+      seenModels.push(call.args[call.args.indexOf("--model") + 1]!)
+      const target = join(call.env!.XDG_CONFIG_HOME!, "muse", "settings.json")
+      seenSettings.push(JSON.parse(readFileSync(target, "utf8")))
+      p.pushLine(terminal("ok"))
+      p.end(0)
+    }
+    const { worker } = harness([versionOk, capture, capture, capture])
+    await worker.runAgent(spec({ model: MODELS.museEmber, sandbox: "read-only" }), ctx())
+    await worker.runAgent(spec({ model: MODELS.museWonderFull, sandbox: "danger-full-access" }), ctx())
+    await worker.runAgent(spec({ model: MODELS.museWonderFullContributor, sandbox: "read-only" }), ctx())
+    assert.deepEqual(seenModels, [MODELS.museEmber, MODELS.museWonderFull, MODELS.museWonderFullContributor])
+    for (const s of seenSettings) {
+      assert.equal(s.contributor_mode_enabled, true)
+      assert.equal(s.contributor_mode_disclosure_acknowledged, true)
+    }
+  } finally {
+    if (previous === undefined) delete process.env.XDG_CONFIG_HOME
+    else process.env.XDG_CONFIG_HOME = previous
+    rmSync(root, { recursive: true, force: true })
+  }
 })

@@ -12,16 +12,29 @@ import type { WorkflowGlobals } from "../src/dsl/types.ts"
 
 const root = fileURLToPath(new URL("..", import.meta.url))
 
-test("the Sol family is GPT-6.2 Sol", () => {
-  assert.equal(MODELS.sol, "gpt-6.2-sol")
-})
-
-test("the Fable family is Fable 5.2", () => {
-  assert.equal(MODELS.fable, "claude-fable-5-2")
-})
-
-test("the Opus family is Opus 5.5", () => {
-  assert.equal(MODELS.opus, "claude-opus-5-5")
+test("MODELS pins every routing family id across all providers", () => {
+  assert.deepEqual(
+    { ...MODELS },
+    {
+      sol: "gpt-6.2-sol",
+      astra: "gpt-6.2-astra",
+      terra: "gpt-6.1-terra",
+      luna: "gpt-6-luna",
+      opus: "claude-opus-5-5",
+      fable: "claude-fable-5-2",
+      sonnet: "claude-sonnet-5-5",
+      haiku: "claude-haiku-5-5",
+      grok: "grok-4.7",
+      grokBuildFast: "grok-4.7-build-fast",
+      museEmber: "muse-ember-1.1",
+      museWonderFull: "muse-wonder-full-1.0",
+      museWonderFullContributor: "muse-wonder-full-1.0-contributor",
+      geminiNeon: "gemini-4-neon",
+      geminiHydrogen: "gemini-4-hydrogen",
+      geminiCarbon: "gemini-4-carbon",
+      geminiOrchestratorNeon: "gemini-pro-orchestrator-neon",
+    },
+  )
 })
 
 test("shipped workflows, the skill, and the README read model ids from `models` instead of retyping them", () => {
@@ -31,10 +44,11 @@ test("shipped workflows, the skill, and the README read model ids from `models` 
     "skill/SKILL.md",
     "README.md",
   ]
+  const pinPattern = /\b(gpt-\d[\w.-]*|(?<!\/)claude-(?:opus|fable|sonnet|haiku)-\d[\w-]*|grok-\d[\w.-]*|muse-(?:ember|wonder-full)-\d[\w.-]*|gemini-(?:4-|pro-orchestrator-)[\w.-]*)/g
   const literals = files.flatMap((file) =>
-    [...readFileSync(root + file, "utf8").matchAll(/\b(gpt-\d[\w.-]*|claude-(?:fable|opus)-\d[\w-]*)/g)].map((m) => `${file}: ${m[1]}`))
+    [...readFileSync(root + file, "utf8").matchAll(pinPattern)].map((m) => `${file}: ${m[1]}`))
   assert.deepEqual(literals, [])
-  const readers = files.filter((file) => /model: models\.(sol|fable)\b/.test(readFileSync(root + file, "utf8"))).sort()
+  const readers = files.filter((file) => /\bmodels\.(sol|astra|terra|luna|opus|fable|sonnet|haiku|grok|grokBuildFast|museEmber|museWonderFull|museWonderFullContributor|geminiNeon|geminiHydrogen|geminiCarbon|geminiOrchestratorNeon)\b/.test(readFileSync(root + file, "utf8"))).sort()
   assert.deepEqual(readers, [
     "README.md",
     "builtins/bake-off.workflow.js",
@@ -57,10 +71,14 @@ test("the ambient `models` declaration names exactly the families in src/dsl/mod
 
 test("runInSandbox supplies the canonical models when an embedder's globals omit them", async () => {
   const body = parseWorkflow(
-    `export const meta = { name: "n", description: "d" }\nreturn models.opus\n`,
+    `export const meta = { name: "n", description: "d" }\nreturn JSON.stringify({ opus: models.opus, ember: models.museEmber, neon: models.geminiNeon })\n`,
   ).body
   const globals = {} as WorkflowGlobals // a pre-`models` embedder's globals object
-  assert.equal(await runInSandbox({ body, filename: "wf.js", globals }), MODELS.opus)
+  assert.deepEqual(JSON.parse((await runInSandbox({ body, filename: "wf.js", globals })) as string), {
+    opus: MODELS.opus,
+    ember: MODELS.museEmber,
+    neon: MODELS.geminiNeon,
+  })
   assert.equal(Object.getPrototypeOf(MODELS), null, "the shared map must not carry a mutable host prototype")
 })
 

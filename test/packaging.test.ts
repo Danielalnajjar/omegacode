@@ -556,6 +556,10 @@ describe("real pnpm pack tarball (M31, post-build)", () => {
       "builtins/bake-off.workflow.js",
       "builtins/provider-debate.workflow.js",
       "builtins/second-opinion.workflow.js",
+      "builtins/cross-family-review.workflow.js",
+      "builtins/finder-verifier.workflow.js",
+      "builtins/fanout-audit.workflow.js",
+      "builtins/premise-check.workflow.js",
     ]) {
       assert.ok(paths.includes(required), `tarball missing ${required}`)
     }

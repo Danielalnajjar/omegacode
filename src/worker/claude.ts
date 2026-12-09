@@ -97,6 +97,22 @@ function claudeFailure(code: string, message: string, usage?: AgentUsage, comple
   return new AgentError({ provider: "claude-code", code, message, retryable: !completed && !terminal && transient, usage })
 }
 
+export const DEFAULT_CLAUDE_WORKER_ENV = {
+  CLAUDE_CODE_PROMPT_CACHE_TTL: "5m",
+  CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+  ENABLE_TOOL_SEARCH: "true",
+  CLAUDE_CODE_DISABLE_ADVISOR_TOOL: "1",
+  CLAUDE_CODE_TODO_REMINDER_MODE: "off",
+} as const
+
+function buildClaudeWorkerEnv(callerEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const merged: NodeJS.ProcessEnv = { ...callerEnv }
+  for (const [key, value] of Object.entries(DEFAULT_CLAUDE_WORKER_ENV)) {
+    if (merged[key] === undefined) merged[key] = value
+  }
+  return merged
+}
+
 export class ClaudeWorker implements Worker {
   readonly id = "claude-code" as const
   // One resolution per profile for this worker's run, shared by every lane that names it. It is
@@ -168,9 +184,10 @@ export class ClaudeWorker implements Worker {
       ...(spec.claudeAgent !== undefined
         ? { agent: spec.claudeAgent, settingSources: ["user"] as const }
         : { settingSources: [] }),
+      settings: { autoMemoryEnabled: false },
       permissionMode: "default",
       abortController: abort,
-      env: { ...(env ?? process.env) },
+      env: buildClaudeWorkerEnv(env ?? process.env),
       canUseTool: (toolName: string, input: Record<string, unknown>): Promise<PermissionResult> => {
         const verdict = checkTool(spec.sandbox, spec.cwd, toolName, input)
         if (verdict) return Promise.resolve({ behavior: "deny", message: verdict })

@@ -9,7 +9,7 @@ import assert from "node:assert/strict"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { ClaudeWorker, type QueryFn } from "../src/worker/claude.ts"
+import { ClaudeWorker, DEFAULT_CLAUDE_WORKER_ENV, type QueryFn } from "../src/worker/claude.ts"
 import { ISOLATED_TOOLS } from "../src/worker/claude-isolation.ts"
 import { AgentError, AgentInterrupted, type WorkerContext, type WorkerProgress } from "../src/worker/index.ts"
 import type { AgentSpec } from "../src/dsl/types.ts"
@@ -349,16 +349,73 @@ test("spec → SDK options: cwd/model/maxTurns/effort floor/instructions preset 
   assert.equal(calls[3]!.options.effort, "max") // explicit "max" still passes through
 })
 
-test("claudeAgent selects a user-level SDK agent without loading project or local settings", async () => {
+test("claudeAgent selects a user-level SDK agent without loading project or local settings", async t => {
+  setTestEnv(t, { ORDINARY: "kept" })
   const calls: QueryCall[] = []
   const worker = new ClaudeWorker({ queryFn: scripted([resultMsg(), resultMsg()], calls) })
   await worker.runAgent(spec({ claudeAgent: "librarian" }), ctx())
   assert.equal(calls[0]!.options.agent, "librarian")
   assert.deepEqual(calls[0]!.options.settingSources, ["user"])
+  assert.deepEqual(calls[0]!.options.settings, { autoMemoryEnabled: false })
+  assert.deepEqual(calls[0]!.options.env, { ...DEFAULT_CLAUDE_WORKER_ENV, ORDINARY: "kept" })
 
   await worker.runAgent(spec(), ctx())
   assert.equal(calls[1]!.options.agent, undefined)
   assert.deepEqual(calls[1]!.options.settingSources, [])
+})
+
+test("bare worker env receives explicit caching/feature defaults and autoMemoryEnabled=false, while caller overrides win", async t => {
+  setTestEnv(t, { ORDINARY: "kept" })
+  const calls: QueryCall[] = []
+  const worker = new ClaudeWorker({ queryFn: scripted([resultMsg(), resultMsg(), resultMsg()], calls) })
+
+  await worker.runAgent(spec(), ctx())
+  assert.deepEqual(calls[0]!.options.settingSources, [])
+  assert.deepEqual(calls[0]!.options.settings, { autoMemoryEnabled: false })
+  assert.deepEqual(calls[0]!.options.env, {
+    ...DEFAULT_CLAUDE_WORKER_ENV,
+    ORDINARY: "kept",
+  })
+
+  // Explicit caller overrides in process.env win over every default.
+  setTestEnv(t, {
+    ORDINARY: "kept",
+    CLAUDE_CODE_PROMPT_CACHE_TTL: "1h",
+    CLAUDE_CODE_DISABLE_AUTO_MEMORY: "0",
+    ENABLE_TOOL_SEARCH: "false",
+    CLAUDE_CODE_DISABLE_ADVISOR_TOOL: "0",
+    CLAUDE_CODE_TODO_REMINDER_MODE: "on",
+  })
+  await worker.runAgent(spec(), ctx())
+  assert.equal(calls[1]!.options.env?.CLAUDE_CODE_PROMPT_CACHE_TTL, "1h")
+  assert.equal(calls[1]!.options.env?.CLAUDE_CODE_DISABLE_AUTO_MEMORY, "0")
+  assert.equal(calls[1]!.options.env?.ENABLE_TOOL_SEARCH, "false")
+  assert.equal(calls[1]!.options.env?.CLAUDE_CODE_DISABLE_ADVISOR_TOOL, "0")
+  assert.equal(calls[1]!.options.env?.CLAUDE_CODE_TODO_REMINDER_MODE, "on")
+
+  // Profiled calls also apply defaults and honor baseEnv overrides (ignoring undefined keys).
+  const profiledCalls: QueryCall[] = []
+  const profiledWorker = new ClaudeWorker({
+    queryFn: scripted([resultMsg()], profiledCalls),
+    baseEnv: {
+      CLAUDE_CODE_PROMPT_CACHE_TTL: "1h",
+      ENABLE_TOOL_SEARCH: undefined,
+    },
+    profileResolver: async (profileId) => ({
+      profileId,
+      label: "A",
+      configDir: "/profiles/a",
+      claudeCodeExecutable: "/launchers/claude-a",
+    }),
+  })
+  const prepared = await profiledWorker.prepareAgentCall(spec({ claudeProfile: "a" }), ctx())
+  await prepared(spec({ claudeProfile: "a" }), ctx())
+  assert.deepEqual(profiledCalls[0]!.options.settings, { autoMemoryEnabled: false })
+  assert.equal(profiledCalls[0]!.options.env?.CLAUDE_CODE_PROMPT_CACHE_TTL, "1h")
+  assert.equal(profiledCalls[0]!.options.env?.ENABLE_TOOL_SEARCH, "true")
+  assert.equal(profiledCalls[0]!.options.env?.CLAUDE_CODE_DISABLE_AUTO_MEMORY, "1")
+  assert.equal(profiledCalls[0]!.options.env?.CLAUDE_CODE_DISABLE_ADVISOR_TOOL, "1")
+  assert.equal(profiledCalls[0]!.options.env?.CLAUDE_CODE_TODO_REMINDER_MODE, "off")
 })
 
 test("profile and ordinary SDK calls each receive their own environment", async t => {
@@ -394,15 +451,17 @@ test("profile and ordinary SDK calls each receive their own environment", async 
 
   assert.equal(resolutions, 2)
   assert.deepEqual(calls[0]!.options.env, {
+    ...DEFAULT_CLAUDE_WORKER_ENV,
     ORDINARY: "kept", CLAUDE_CONFIG_DIR: "/profiles/a", CLAUDE_CODE_EXECUTABLE: "/launchers/claude-a",
   })
   assert.deepEqual(calls[1]!.options.env, {
+    ...DEFAULT_CLAUDE_WORKER_ENV,
     ORDINARY: "kept", CLAUDE_CONFIG_DIR: "/profiles/b", CLAUDE_CODE_EXECUTABLE: "/launchers/claude-b",
   })
   assert.equal(calls[0]!.options.pathToClaudeCodeExecutable, "/launchers/claude-a")
   assert.equal(calls[1]!.options.pathToClaudeCodeExecutable, "/launchers/claude-b")
   assert.notEqual(calls[0]!.options.env, calls[1]!.options.env)
-  assert.deepEqual(calls[2]!.options.env, { ORDINARY: "kept" })
+  assert.deepEqual(calls[2]!.options.env, { ...DEFAULT_CLAUDE_WORKER_ENV, ORDINARY: "kept" })
   assert.equal(calls[2]!.options.pathToClaudeCodeExecutable, undefined)
 })
 

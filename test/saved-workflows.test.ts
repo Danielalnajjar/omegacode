@@ -5,11 +5,14 @@ import { join } from "node:path"
 import { describe, test, type TestContext } from "node:test"
 import { fileURLToPath } from "node:url"
 import { MODELS } from "../src/dsl/models.ts"
-import type { AgentOpts, WorkflowGlobals } from "../src/dsl/types.ts"
-import type { WorkflowEvent } from "../src/runtime/events.ts"
+import { DEFAULTS, emptyUsage, type AgentOpts, type AgentResult, type AgentSpec, type ProviderId, type WorkflowGlobals } from "../src/dsl/types.ts"
+import type { EventSink, WorkflowEvent } from "../src/runtime/events.ts"
+import { Journal, type LoadedJournal } from "../src/runtime/journal.ts"
+import { Runtime } from "../src/runtime/primitives.ts"
 import { listWorkflows, resolveWorkflowName } from "../src/runtime/registry.ts"
 import { runWorkflow } from "../src/runtime/run.ts"
 import { parseWorkflow, runInSandbox } from "../src/runtime/sandbox.ts"
+import { AgentError, type Worker, type WorkerContext, type WorkerFactory } from "../src/worker/index.ts"
 import { setTestEnv } from "./test-env.ts"
 
 const root = fileURLToPath(new URL("..", import.meta.url))
@@ -426,6 +429,116 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
         throw new Error("boom")
       }),
       /all reviewers failed/,
+    )
+  })
+
+  test("cross-family-review fallback and resume preserve journal slots through real Runtime.parallel", async (t) => {
+    setupEnv(t)
+    const file = resolveWorkflowName("cross-family-review", root)
+    const { body } = parseWorkflow(readFileSync(file, "utf8"))
+    const runId = "wf_cross_family_resume_test"
+    const args = {
+      target: "HEAD~1..HEAD",
+      count: 2,
+      reviewers: [
+        { provider: "muse", model: "museEmber", name: "R1" },
+        { provider: "claude-code", model: "opus", name: "R2" },
+        { provider: "claude-code", model: "opus", name: "R3" },
+        { provider: "grok", model: "grok", name: "R4" },
+      ],
+    }
+
+    const executeRun = async (
+      resume: boolean,
+      onRun: (spec: AgentSpec, label: string) => AgentResult,
+    ) => {
+      const executed: Array<{ provider: ProviderId; model: string | undefined; phase: string }> = []
+      const events: WorkflowEvent[] = []
+      const sink: EventSink = {
+        emit: (e) => {
+          events.push({ ...e, t: Date.now() } as WorkflowEvent)
+        },
+        close: async () => {},
+      }
+      const factory: WorkerFactory = {
+        get(id: ProviderId): Worker {
+          return {
+            id,
+            async runAgent(spec: AgentSpec, _ctx: WorkerContext): Promise<AgentResult> {
+              const phase = spec.prompt.includes("synthesizing") ? "Synthesize" : "Review"
+              executed.push({ provider: id, model: spec.model, phase })
+              return onRun(spec, phase)
+            },
+            async shutdown() {},
+          }
+        },
+        async shutdownAll() {},
+      }
+      const loaded: LoadedJournal = resume ? Journal.load(runId) : { results: new Map(), indexByKey: new Map() }
+      const runtime = new Runtime({
+        runId,
+        defaults: { ...DEFAULTS, cwd: root, sandbox: "read-only" },
+        factory,
+        journal: new Journal(runId),
+        loaded,
+        events: sink,
+        args,
+        seed: 7,
+        baseTimeMs: 1_000_000,
+        signal: new AbortController().signal,
+      })
+      const out = JSON.parse(JSON.stringify(await runInSandbox({ body, filename: file, globals: runtime.globals() })))
+      await runtime.settle()
+      return { out, executed, events }
+    }
+
+    // Attempt 1: Wave 1 [R1(muse), R2(claude)] both fail; Wave 2 [R3(claude), R4(grok)] -> R3 succeeds, R4 fails (402).
+    let claudeCalls1 = 0
+    const first = await executeRun(false, (spec) => {
+      if (spec.provider === "muse") {
+        throw new AgentError({ provider: "muse", code: "turn_failed", message: "API error 429: Subscription quota exhausted" })
+      }
+      if (spec.provider === "grok") {
+        throw new AgentError({ provider: "grok", code: "provider_error", message: "API error (status 402 Payment Required)" })
+      }
+      claudeCalls1 += 1
+      if (claudeCalls1 === 1) {
+        throw new AgentError({ provider: "claude-code", code: "provider_error", message: "transient R2 failure" })
+      }
+      const payload = { verdict: "approve", assessment: "from-R3", findings: [] }
+      return { text: JSON.stringify(payload), structured: payload, status: "completed", usage: emptyUsage() }
+    })
+    assert.deepEqual(
+      first.out.reviewers.map((r: { reviewer: string; assessment: string }) => [r.reviewer, r.assessment]),
+      [["R3", "from-R3"]],
+    )
+
+    // Attempt 2 (resume): R1 now recovers while R2 still fails, shrinking Wave 2 from 2 slots to 1 ([R3]).
+    // R3 must replay from its own journal slot (cached, never re-billed or cross-replayed under R2).
+    const second = await executeRun(true, (spec, phase) => {
+      if (phase === "Synthesize") {
+        const payload = { verdict: "approve", findings: [], report: "merged R1+R3" }
+        return { text: JSON.stringify(payload), structured: payload, status: "completed", usage: emptyUsage() }
+      }
+      if (spec.provider === "muse") {
+        const payload = { verdict: "approve", assessment: "from-R1", findings: [] }
+        return { text: JSON.stringify(payload), structured: payload, status: "completed", usage: emptyUsage() }
+      }
+      // Only R2 should invoke claude-code during Review; R3 must hit the journal cache.
+      throw new AgentError({ provider: "claude-code", code: "provider_error", message: "R2 still down" })
+    })
+    assert.deepEqual(
+      second.out.reviewers.map((r: { reviewer: string; assessment: string }) => [r.reviewer, r.assessment]),
+      [
+        ["R1", "from-R1"],
+        ["R3", "from-R3"],
+      ],
+    )
+    const cachedR3 = second.events.find((e) => e.type === "agent" && e.label === "review: R3" && e.cached === true)
+    assert.ok(cachedR3, "expected R3 to replay from cache on resume despite changed wave length")
+    assert.deepEqual(
+      second.executed.filter((e) => e.phase === "Review").map((e) => e.provider),
+      ["muse", "claude-code"],
     )
   })
 

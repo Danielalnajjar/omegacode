@@ -195,7 +195,7 @@ if (cfg.reviewers !== undefined) {
 
 // Disambiguate duplicate reviewer names globally so SYNTHESIS_SCHEMA foundBy enums never collide.
 const usedNames = new Set()
-pool = pool.map((r) => {
+pool = pool.map((r, poolIndex) => {
   let candidate = r.name
   if (usedNames.has(candidate)) {
     let n = 2
@@ -203,7 +203,7 @@ pool = pool.map((r) => {
     candidate = `${r.name} #${n}`
   }
   usedNames.add(candidate)
-  return candidate === r.name ? r : { ...r, name: candidate }
+  return { ...r, poolIndex, name: candidate }
 })
 
 const explicitSynth =
@@ -268,6 +268,7 @@ while (reviews.length < targetCount && cursor < pool.length) {
         model: r.model,
         effort: r.effort,
         ...(r.claudeProfile ? { claudeProfile: r.claudeProfile } : {}),
+        key: `review:${r.poolIndex}:${r.name}:${r.provider}:${r.model}:${r.effort}:${r.claudeProfile ?? ""}`,
         label: `review: ${r.name}`,
         phase: "Review",
         schema: REVIEW_SCHEMA,

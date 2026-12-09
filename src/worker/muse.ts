@@ -4,11 +4,11 @@ import { type Dirent, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync,
 import { isDeepStrictEqual } from "node:util"
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { addUsage, emptyUsage, type AgentResult, type AgentSpec, type AgentUsage, type Effort } from "../dsl/types.js"
+import { addUsage, emptyUsage, type AgentResult, type AgentSpec, type AgentUsage, type Effort, type JSONSchema } from "../dsl/types.js"
 import { AgentError, AgentInterrupted, type Worker, type WorkerContext } from "./index.js"
 import { githubTokenReader, hasGithubToken, type ReadGithubToken } from "./github-token.js"
 import { MUSE_PROFILE_MCP_SERVERS, type MuseExecutionProfileName } from "./muse-profile.js"
-import { assertValidSchema, parseJsonLoose, parseValidJson, validate } from "./schema.js"
+import { assertValidSchema, parseJsonLoose, parseValidJson, stripNullOptionals, toCodexOutputSchema, validate } from "./schema.js"
 import { captureStdout, exitError, runJsonlSubprocess, versionAtLeast, type SpawnProcess } from "./subprocess-jsonl.js"
 
 const PROVIDER = "muse" as const
@@ -68,10 +68,12 @@ export class MuseWorker implements Worker {
     if (spec.serviceTier !== undefined || spec.approval !== "never") {
       throw new AgentError({ provider: PROVIDER, code: "unsupported_option", message: 'Muse requires approval: "never" and does not support codex-only serviceTier' })
     }
+    let outputSchema: JSONSchema | undefined
     if (spec.schema) {
       try { assertValidSchema(spec.schema) } catch (err) {
         throw new AgentError({ provider: PROVIDER, code: "invalid_schema", message: `output schema does not compile: ${(err as Error).message}` })
       }
+      outputSchema = toCodexOutputSchema(spec.schema)
     }
     try { await this.ensureVersion(ctx.signal) } catch (err) {
       if (!(err instanceof AgentInterrupted) || ctx.signal.aborted) throw err
@@ -87,22 +89,22 @@ export class MuseWorker implements Worker {
       const env = privateConfigEnv(scratch, spec.sandbox === "read-only", spec.museExecutionProfile)
       if (spec.museExecutionProfile && !hasGithubToken(env)) env.GH_TOKEN = await this.ghToken(ctx.signal)
       let prompt = spec.instructions ? `${spec.instructions}\n\n${spec.prompt}` : spec.prompt
-      if (spec.schema) prompt += `\n\nReturn ONLY a JSON value conforming to this JSON Schema, without prose or code fences:\n${JSON.stringify(spec.schema)}`
+      if (outputSchema) prompt += `\n\nReturn ONLY a JSON value conforming to this JSON Schema, without prose or code fences:\n${JSON.stringify(outputSchema)}`
       const working = await this.runExec(spec, {
         prompt, env, scratch, sessionId: workingSessionId, ctx,
-        effort: spec.effort, maxTurns: spec.maxTurns, forwardProgress: true,
+        effort: spec.effort, maxTurns: spec.maxTurns, forwardProgress: true, outputSchema,
         onSpawn: (started) => { run = started },
       })
       run = working.run
       let text = working.text
       usage = sessionUsage(workingSessionId, ctx)
       let structured: unknown
-      if (spec.schema) {
+      if (spec.schema && outputSchema) {
         structured = parseValidJson(text, spec.schema)
         if (structured === undefined) {
           let errors = "not valid JSON"
           try {
-            errors = validate(spec.schema, parseJsonLoose(text)).errors ?? errors
+            errors = validate(spec.schema, stripNullOptionals(parseJsonLoose(text), spec.schema)).errors ?? errors
           } catch { /* keep */ }
           const extractSessionId = randomUUID()
           usageSessionId = extractSessionId
@@ -110,10 +112,10 @@ export class MuseWorker implements Worker {
             ? EXTRACTION_MAX_TURNS
             : Math.min(EXTRACTION_MAX_TURNS, spec.maxTurns)
           const extraction = await this.runExec(spec, {
-            prompt: extractionPrompt(spec, text, errors),
+            prompt: extractionPrompt(outputSchema, text, errors),
             env, scratch, sessionId: extractSessionId, ctx,
             effort: "low", maxTurns: extractTurns, forwardProgress: false,
-            promptFile: "extract.txt", denyTools: true,
+            promptFile: "extract.txt", denyTools: true, outputSchema,
             onSpawn: (started) => { run = started },
           })
           run = extraction.run
@@ -158,6 +160,7 @@ export class MuseWorker implements Worker {
     forwardProgress: boolean
     promptFile?: string
     denyTools?: boolean
+    outputSchema?: JSONSchema
     onSpawn?: (run: ReturnType<typeof runJsonlSubprocess>) => void
   }): Promise<{ text: string; run: ReturnType<typeof runJsonlSubprocess> }> {
     const promptPath = join(opts.scratch, opts.promptFile ?? "prompt.txt")
@@ -174,9 +177,9 @@ export class MuseWorker implements Worker {
     if (spec.model) args.push("--model", spec.model)
     if (opts.effort) args.push("--reasoning-effort", opts.effort)
     if (opts.maxTurns !== undefined) args.push("--max-model-steps", String(opts.maxTurns))
-    if (spec.schema) {
+    if (opts.outputSchema) {
       const schemaPath = join(opts.scratch, "schema.json")
-      writeFileSync(schemaPath, JSON.stringify(spec.schema), { mode: 0o600 })
+      writeFileSync(schemaPath, JSON.stringify(opts.outputSchema), { mode: 0o600 })
       args.push("--output-schema", schemaPath)
     }
     let terminal: { type: string; payload: Record<string, unknown> } | undefined
@@ -249,14 +252,14 @@ export class MuseWorker implements Worker {
   }
 }
 
-function extractionPrompt(spec: AgentSpec, workingText: string, errors: string): string {
+function extractionPrompt(outputSchema: JSONSchema, workingText: string, errors: string): string {
   return (
     `Earlier you produced this answer:\n\n${workingText}\n\n` +
     `It did not match the JSON Schema (${errors}). ` +
     "Return that same answer as a single JSON value that conforms to the following JSON Schema. " +
     "Output ONLY the JSON — no prose, no explanation, no code fences. Do not call tools. " +
     "Keep every finding and recommendation; only fix property names, enums, and required fields.\n\nSchema:\n" +
-    JSON.stringify(spec.schema)
+    JSON.stringify(outputSchema)
   )
 }
 

@@ -73,7 +73,7 @@ describe("resolveGitDiff", () => {
     git("commit", "-qm", "big")
     const r = await resolveGitDiff(dir, { target: "main..feature", maxInlineBytes: 100 })
     assert.equal(r.diff, null)
-    assert.ok(resolve(r.diffFile!).startsWith(resolve(realpathSync(dir), ".git")), r.diffFile ?? "")
+    assert.ok(resolve(r.diffFile!).toLowerCase().startsWith(resolve(realpathSync.native(dir), ".git").toLowerCase()), r.diffFile ?? "")
     assert.equal(readFileSync(r.diffFile!, "utf8").split("diff --git").length - 1, 2)
     assert.deepEqual(r.files.map((f) => [f.path, f.additions]), [["x.ts", 200], ["y.ts", 200]])
     assert.equal(git("status", "--porcelain").trim(), "", "the diff file does not dirty the working tree")

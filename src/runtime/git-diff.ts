@@ -89,7 +89,12 @@ async function writeDiffFile(cwd: string, diff: string): Promise<string> {
   return file
 }
 
-export async function resolveGitDiff(cwd: string, opts: GitDiffOptions = {}): Promise<GitDiffResult> {
+export async function resolveGitDiff(requestedCwd: string, opts: GitDiffOptions = {}): Promise<GitDiffResult> {
+  // Expand symlinks and Windows 8.3 short names once, so every later path comparison agrees with git's.
+  let cwd = requestedCwd
+  try {
+    cwd = realpathSync.native(requestedCwd)
+  } catch {}
   const maxInline = opts.maxInlineBytes ?? DEFAULT_MAX_INLINE_BYTES
   let root: string
   try {
@@ -126,7 +131,7 @@ export async function resolveGitDiff(cwd: string, opts: GitDiffOptions = {}): Pr
   } else {
     const abs = isAbsolute(target) ? target : resolve(cwd, target)
     // git reports the real toplevel; compare real paths (macOS /var, Windows short names).
-    const rel = existsSync(abs) ? relative(realpathSync(root), realpathSync(abs)) : ".."
+    const rel = existsSync(abs) ? relative(realpathSync.native(root), realpathSync.native(abs)) : ".."
     if (!rel.startsWith("..") && !isAbsolute(rel)) {
       const tracked = (await git(root, ["ls-files", "-z", "--", rel || "."])).split("\0").filter(Boolean)
       return {

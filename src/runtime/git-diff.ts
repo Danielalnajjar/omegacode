@@ -99,8 +99,8 @@ export async function resolveGitDiff(requestedCwd: string, opts: GitDiffOptions 
   let root: string
   try {
     root = (await git(cwd, ["rev-parse", "--show-toplevel"])).trim()
-  } catch {
-    throw new GitDiffError(`${cwd} is not inside a git repository, so there is no diff to review`)
+  } catch (err) {
+    throw new GitDiffError(`${cwd} is not inside a git repository, so there is no diff to review (${(err as Error).message})`)
   }
   const target = opts.target?.trim()
   let label: string

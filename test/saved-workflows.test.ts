@@ -27,7 +27,13 @@ const NEW_BUILTINS = [
 function setupEnv(t: TestContext): string {
   const home = mkdtempSync(join(tmpdir(), "omega-saved-wf-"))
   t.after(() => rmSync(home, { recursive: true, force: true }))
-  setTestEnv(t, { OMEGACODE_HOME: home })
+  // git (used by gitDiff) needs PATH, and on Windows SystemRoot, to start at all.
+  const keep = Object.fromEntries(
+    ["PATH", "Path", "PATHEXT", "SystemRoot", "SYSTEMROOT", "HOME", "USERPROFILE", "TEMP", "TMP"]
+      .filter((k) => process.env[k] !== undefined)
+      .map((k) => [k, process.env[k]]),
+  )
+  setTestEnv(t, { ...keep, OMEGACODE_HOME: home })
   return home
 }
 

@@ -2,7 +2,6 @@
 
 import type { CodexExecutionProfileName } from "../worker/codex-profile.js"
 import type { MuseExecutionProfileName } from "../worker/muse-profile.js"
-import type { GitDiffOptions, GitDiffResult } from "../runtime/git-diff.js"
 import type { Models } from "./models.js"
 
 /** The closed set of backend providers. Model strings stay open — each backend is authoritative. */
@@ -179,6 +178,35 @@ export interface WorkflowBudget {
   total: number | null
   spent(): number
   remaining(): number
+}
+
+export interface GitDiffFile {
+  path: string
+  additions: number
+  deletions: number
+}
+
+export interface GitDiffResult {
+  /** "diff": a change set; "path": the target is a file or directory to read, with no diff. */
+  kind: "diff" | "path"
+  /** What the change is, in words: the range, commit, path, or the default-branch comparison. */
+  label: string
+  /** Changed files (kind "diff") or tracked files under the path (kind "path"), capped at 300. */
+  files: GitDiffFile[]
+  fileCount: number
+  additions: number
+  deletions: number
+  bytes: number
+  /** The whole diff when it fits the inline cap; otherwise null. */
+  diff: string | null
+  /** Absolute path of the full diff when it is over the inline cap; otherwise null. */
+  diffFile: string | null
+}
+
+export interface GitDiffOptions {
+  /** Ref range ("a..b", "a...b"), single ref/commit, or file/dir path. Omit for the current branch against the default branch plus uncommitted changes. */
+  target?: string
+  maxInlineBytes?: number
 }
 
 /** The injected globals available inside a workflow file. */

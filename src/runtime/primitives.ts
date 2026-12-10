@@ -28,6 +28,7 @@ import { CODEX_EXECUTION_PROFILE_NAMES, codexProfileToolSelectionError } from ".
 import { MUSE_EXECUTION_PROFILE_NAMES } from "../worker/muse-profile.js"
 import { withRetry } from "../worker/errors.js"
 import { stripNullOptionals, validate } from "../worker/schema.js"
+import { GitDiffError, resolveGitDiff } from "./git-diff.js"
 import { Journal, type LoadedJournal } from "./journal.js"
 import { branchKey, chainKey, explicitKey, keyedSpec, ROOT_KEY } from "./keys.js"
 import type { EventSink } from "./events.js"
@@ -206,6 +207,14 @@ export class Runtime {
       random: this.random.bind(this),
       budget,
       args: this.o.args,
+      gitDiff: async (opts) => {
+        try {
+          return await resolveGitDiff(this.o.defaults.cwd, opts)
+        } catch (err) {
+          if (err instanceof GitDiffError) throw new WorkflowError(`gitDiff: ${err.message}`)
+          throw err
+        }
+      },
       models: MODELS,
     }
   }

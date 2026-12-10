@@ -180,6 +180,35 @@ export interface WorkflowBudget {
   remaining(): number
 }
 
+export interface GitDiffFile {
+  path: string
+  additions: number
+  deletions: number
+}
+
+export interface GitDiffResult {
+  /** "diff": a change set; "path": the target is a file or directory to read, with no diff. */
+  kind: "diff" | "path"
+  /** What the change is, in words: the range, commit, path, or the default-branch comparison. */
+  label: string
+  /** Changed files (kind "diff") or tracked files under the path (kind "path"), capped at 300. */
+  files: GitDiffFile[]
+  fileCount: number
+  additions: number
+  deletions: number
+  bytes: number
+  /** The whole diff when it fits the inline cap; otherwise null. */
+  diff: string | null
+  /** Absolute path of the full diff when it is over the inline cap; otherwise null. */
+  diffFile: string | null
+}
+
+export interface GitDiffOptions {
+  /** Ref range ("a..b", "a...b"), single ref/commit, or file/dir path. Omit for the current branch against the default branch plus uncommitted changes. */
+  target?: string
+  maxInlineBytes?: number
+}
+
 /** The injected globals available inside a workflow file. */
 export interface WorkflowGlobals {
   agent: <T = string>(prompt: string, opts?: AgentOpts) => Promise<T>
@@ -191,6 +220,12 @@ export interface WorkflowGlobals {
   random: () => number
   budget: WorkflowBudget
   args: unknown
+  /**
+   * Resolve a review target to its real change set with git, in the host process, so reviewers on
+   * providers without a terminal still judge the actual diff. Throws when nothing can be resolved or
+   * the change is empty. Optional for embedders; `runInSandbox` leaves it undefined when omitted.
+   */
+  gitDiff?: (opts?: GitDiffOptions) => Promise<GitDiffResult>
   /**
    * Current model id per family (src/dsl/models.ts); pin with `{ provider: "codex", model: models.sol }`.
    * Optional for embedders: `runInSandbox` supplies the canonical `MODELS` when it is omitted.

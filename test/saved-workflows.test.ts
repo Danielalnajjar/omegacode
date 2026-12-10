@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, test, type TestContext } from "node:test"
@@ -26,13 +27,42 @@ const NEW_BUILTINS = [
 function setupEnv(t: TestContext): string {
   const home = mkdtempSync(join(tmpdir(), "omega-saved-wf-"))
   t.after(() => rmSync(home, { recursive: true, force: true }))
-  setTestEnv(t, { OMEGACODE_HOME: home })
+  // git (used by gitDiff) needs PATH, and on Windows SystemRoot, to start at all.
+  const keep = Object.fromEntries(
+    ["PATH", "Path", "PATHEXT", "SystemRoot", "SYSTEMROOT", "HOME", "USERPROFILE", "TEMP", "TMP"]
+      .filter((k) => process.env[k] !== undefined)
+      .map((k) => [k, process.env[k]]),
+  )
+  setTestEnv(t, { ...keep, OMEGACODE_HOME: home })
   return home
 }
 
+// A throwaway repository: main has one commit; HEAD is a feature branch two commits ahead.
+function seedRepo(t: TestContext): string {
+  const dir = mkdtempSync(join(tmpdir(), "omega-review-repo-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "pipe" })
+  git("init", "-q", "-b", "main")
+  git("config", "user.email", "t@example.com")
+  git("config", "user.name", "t")
+  writeFileSync(join(dir, "a.ts"), "export const a = 1\n")
+  git("add", "-A")
+  git("commit", "-qm", "base")
+  git("checkout", "-qb", "feature")
+  writeFileSync(join(dir, "a.ts"), "export const a = 1\nexport const b = a / 0\n")
+  git("commit", "-qam", "one")
+  writeFileSync(join(dir, "c.ts"), "export const c = 3\n")
+  git("add", "-A")
+  git("commit", "-qm", "two")
+  return dir
+}
+
+/** What a reviewer returns after reading the change. */
+const READ = { diffRead: "read", filesRead: ["a.ts"] } as const
+
 type AgentDispatch = Extract<WorkflowEvent, { type: "agent" }>
 
-async function runBuiltinFake(name: string, args: unknown): Promise<{
+async function runBuiltinFake(name: string, args: unknown, cwd?: string): Promise<{
   status: string
   result: unknown
   error?: string
@@ -45,6 +75,7 @@ async function runBuiltinFake(name: string, args: unknown): Promise<{
   const outcome = await runWorkflow({
     file,
     args,
+    overrides: cwd ? { cwd } : undefined,
     fake: true,
     quiet: true,
     onEvent: (ev) => {
@@ -73,17 +104,18 @@ describe("Phase 3 saved builtins", () => {
   })
 
   test("cross-family-review excludes authorFamily/skipProviders, skips synthesis on count=1, and passes claudeProfile safely", async (t) => {
+    const repo = seedRepo(t)
     setupEnv(t)
 
     // Excluding codex & gemini should pick Muse + Claude, synthesizing with first surviving (Muse),
     // while forwarding claudeProfile to Claude only (not failing non-Claude calls).
     const two = await runBuiltinFake("cross-family-review", {
-      target: "origin/main..HEAD",
+      target: "main..HEAD",
       authorFamily: "codex",
       skipProviders: ["gemini"],
       claudeProfile: "icloud",
       count: 2,
-    })
+    }, repo)
     assert.equal(two.status, "completed", two.error)
     const reviewDispatches = two.dispatched.filter((d) => d.phaseTitle === "Review")
     assert.deepEqual(
@@ -97,7 +129,7 @@ describe("Phase 3 saved builtins", () => {
     assert.equal(synthDispatches.length, 1)
     assert.equal(synthDispatches[0]!.provider, "muse")
     const out = two.result as { target: string; reviewers: Array<{ provider: string }>; verdict: string }
-    assert.equal(out.target, "origin/main..HEAD")
+    assert.equal(out.target, "main..HEAD")
     assert.equal(out.reviewers.length, 2)
     assert.equal(out.verdict, "approve")
 
@@ -107,7 +139,7 @@ describe("Phase 3 saved builtins", () => {
       excludeFamilies: ["codex", "antigravity", "muse"],
       claudeProfile: "icloud",
       count: 1,
-    })
+    }, repo)
     assert.equal(one.status, "completed", one.error)
     assert.deepEqual(
       one.dispatched.map((d) => [d.phaseTitle, d.provider, d.model]),
@@ -236,10 +268,24 @@ describe("Phase 3 saved builtins", () => {
   })
 })
 
+const STUB_DIFF = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1,2 @@\n export const a = 1\n+export const b = a / 0\n"
+const STUB_CHANGE = {
+  kind: "diff" as const,
+  label: "the change HEAD~1..HEAD",
+  files: [{ path: "a.ts", additions: 1, deletions: 0 }],
+  fileCount: 1,
+  additions: 1,
+  deletions: 0,
+  bytes: STUB_DIFF.length,
+  diff: STUB_DIFF,
+  diffFile: null,
+}
+
 async function runBuiltinStubbed(
   name: string,
   args: unknown,
   handler: (prompt: string, opts: AgentOpts | undefined, callIndex: number) => unknown | Promise<unknown>,
+  gitDiff: NonNullable<WorkflowGlobals["gitDiff"]> = async () => STUB_CHANGE,
 ): Promise<{
   result: unknown
   calls: Array<{ prompt: string; opts: AgentOpts | undefined }>
@@ -286,6 +332,7 @@ async function runBuiltinStubbed(
     random: () => 0.5,
     budget: { total: null, spent: () => 0, remaining: () => Infinity },
     args,
+    gitDiff,
   }
   const result = JSON.parse(JSON.stringify(await runInSandbox({ body, filename: file, globals })))
   return { result, calls, logs }
@@ -337,7 +384,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
         if (opts?.phase === "Review") {
           if (opts.provider === "claude-code") assert.equal(opts.claudeProfile, "icloud")
           else assert.equal(opts?.claudeProfile, undefined)
-          return { verdict: "comment", assessment: "a", findings: [] }
+          return { verdict: "comment", assessment: "a", findings: [], ...READ }
         }
         const enumValues = (opts?.schema as { properties: { findings: { items: { properties: { foundBy: { items: { enum: string[] } } } } } } })
           .properties.findings.items.properties.foundBy.items.enum
@@ -363,7 +410,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       }
       if (opts?.provider === "codex") throw new Error("You've hit your usage limit")
       if (opts?.provider === "muse") throw new Error("API error 429: Subscription quota exhausted")
-      return { verdict: "approve", assessment: "clean", findings: [] }
+      return { verdict: "approve", assessment: "clean", findings: [], ...READ }
     })
     assert.deepEqual(
       fallback.calls.filter((c) => c.opts?.phase === "Review").map((c) => [c.opts?.provider, c.opts?.model]),
@@ -396,7 +443,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       (_p, opts) => {
         if (opts?.provider === "muse" && opts.model === MODELS.museEmber) throw new Error("API error 429: quota exhausted")
         if (opts?.provider === "grok") throw new Error("API error (status 402 Payment Required): balance exhausted")
-        return { verdict: "approve", assessment: "clean", findings: [] }
+        return { verdict: "approve", assessment: "clean", findings: [], ...READ }
       },
     )
     assert.deepEqual(
@@ -418,7 +465,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       },
       (_p, opts) => {
         if (opts?.provider === "codex") throw new Error("quota_exceeded")
-        return { verdict: "approve", assessment: "clean", findings: [] }
+        return { verdict: "approve", assessment: "clean", findings: [], ...READ }
       },
     )
     assert.equal(partial.calls.filter((c) => c.opts?.phase === "Synthesize").length, 0)
@@ -433,6 +480,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
   })
 
   test("cross-family-review fallback and resume preserve journal slots through real Runtime.parallel", async (t) => {
+    const repo = seedRepo(t)
     setupEnv(t)
     const file = resolveWorkflowName("cross-family-review", root)
     const { body } = parseWorkflow(readFileSync(file, "utf8"))
@@ -477,7 +525,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       const loaded: LoadedJournal = resume ? Journal.load(runId) : { results: new Map(), indexByKey: new Map() }
       const runtime = new Runtime({
         runId,
-        defaults: { ...DEFAULTS, cwd: root, sandbox: "read-only" },
+        defaults: { ...DEFAULTS, cwd: repo, sandbox: "read-only" },
         factory,
         journal: new Journal(runId),
         loaded,
@@ -505,7 +553,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       if (claudeCalls1 === 1) {
         throw new AgentError({ provider: "claude-code", code: "provider_error", message: "transient R2 failure" })
       }
-      const payload = { verdict: "approve", assessment: "from-R3", findings: [] }
+      const payload = { verdict: "approve", assessment: "from-R3", findings: [], ...READ }
       return { text: JSON.stringify(payload), structured: payload, status: "completed", usage: emptyUsage() }
     })
     assert.deepEqual(
@@ -521,7 +569,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
         return { text: JSON.stringify(payload), structured: payload, status: "completed", usage: emptyUsage() }
       }
       if (spec.provider === "muse") {
-        const payload = { verdict: "approve", assessment: "from-R1", findings: [] }
+        const payload = { verdict: "approve", assessment: "from-R1", findings: [], ...READ }
         return { text: JSON.stringify(payload), structured: payload, status: "completed", usage: emptyUsage() }
       }
       // Only R2 should invoke claude-code during Review; R3 must hit the journal cache.
@@ -540,6 +588,112 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       second.executed.filter((e) => e.phase === "Review").map((e) => e.provider),
       ["muse", "claude-code"],
     )
+  })
+
+  test("cross-family-review gives every reviewer the real diff and requires a read attestation", async () => {
+    const targets: Array<string | undefined> = []
+    const res = await runBuiltinStubbed(
+      "cross-family-review",
+      { target: "HEAD~1..HEAD", count: 2, reviewers: [{ provider: "acp-cursor" }, { provider: "codex" }] },
+      (prompt, opts) => {
+        if (opts?.phase === "Synthesize") return { verdict: "needs-changes", findings: [], report: "merged" }
+        // Both providers get the diff in the prompt and are not told to run git.
+        assert.ok(prompt.includes(STUB_DIFF), "prompt carries the whole diff")
+        assert.doesNotMatch(prompt, /git merge-base/)
+        const schema = opts?.schema as { required: string[]; properties: Record<string, unknown> }
+        assert.ok(schema.required.includes("diffRead") && schema.required.includes("filesRead"))
+        assert.ok(schema.properties.diffRead)
+        return { verdict: "needs-changes", assessment: "divides by zero", findings: [], ...READ }
+      },
+      async (o) => {
+        targets.push(o?.target)
+        return STUB_CHANGE
+      },
+    )
+    assert.deepEqual(targets, ["HEAD~1..HEAD"])
+    assert.equal((res.result as { change: { fileCount: number } }).change.fileCount, 1)
+
+    // No target: the host resolves the default-branch comparison, not the reviewers.
+    targets.length = 0
+    await runBuiltinStubbed(
+      "cross-family-review",
+      { count: 1, reviewers: [{ provider: "acp-cursor" }] },
+      () => ({ verdict: "approve", assessment: "ok", findings: [], ...READ }),
+      async (o) => {
+        targets.push(o?.target)
+        return STUB_CHANGE
+      },
+    )
+    assert.deepEqual(targets, [undefined])
+  })
+
+  test("cross-family-review points reviewers at the diff file and lists every file when the diff is over the cap", async () => {
+    const files = Array.from({ length: 4 }, (_, i) => ({ path: `src/f${i}.ts`, additions: i + 1, deletions: 0 }))
+    const res = await runBuiltinStubbed(
+      "cross-family-review",
+      { count: 1, reviewers: [{ provider: "acp-cursor" }] },
+      (prompt) => {
+        assert.ok(prompt.includes("/repo/.git/omegacode-review/review-abc.diff"))
+        assert.ok(prompt.includes("too large to inline"))
+        for (const f of files) assert.ok(prompt.includes(f.path), f.path)
+        assert.ok(!prompt.includes("<diff>"))
+        return { verdict: "approve", assessment: "ok", findings: [], diffRead: "read", filesRead: ["src/f0.ts"] }
+      },
+      async () => ({
+        ...STUB_CHANGE,
+        files,
+        fileCount: 400,
+        diff: null,
+        diffFile: "/repo/.git/omegacode-review/review-abc.diff",
+      }),
+    )
+    assert.equal(res.calls.length, 1)
+    assert.ok(res.calls[0]!.prompt.includes("and 396 more files"))
+  })
+
+  test("cross-family-review fails the run when any reviewer could not read the change, and never reads as clean", async () => {
+    // One reviewer reads, the other cannot: the run still fails rather than reporting the survivor.
+    await assert.rejects(
+      runBuiltinStubbed(
+        "cross-family-review",
+        { target: "HEAD~1..HEAD", count: 2, reviewers: [{ provider: "codex" }, { provider: "acp-cursor", name: "Grok" }] },
+        (_prompt, opts) =>
+          opts?.provider === "acp-cursor"
+            ? { verdict: "comment", assessment: "no terminal", findings: [], diffRead: "could_not_read", unreadableReason: "no terminal to run git", filesRead: [] }
+            : { verdict: "approve", assessment: "ok", findings: [], ...READ },
+      ),
+      /Grok \(acp-cursor\/.*\): no terminal to run git.*could not read/,
+    )
+
+    // A reviewer that claims it read the diff but names no file is not trusted.
+    await assert.rejects(
+      runBuiltinStubbed("cross-family-review", { target: "HEAD~1..HEAD", count: 1, reviewers: [{ provider: "acp-cursor" }] }, () => ({
+        verdict: "comment",
+        assessment: "clean",
+        findings: [],
+        diffRead: "read",
+        filesRead: [],
+      })),
+      /listed no files/,
+    )
+
+    // A target the host cannot resolve fails before any reviewer is launched.
+    let launched = 0
+    await assert.rejects(
+      runBuiltinStubbed(
+        "cross-family-review",
+        { target: "nope" },
+        () => {
+          launched++
+          return {}
+        },
+        async () => {
+          throw new Error("gitDiff: target \"nope\" is not a ref range")
+        },
+      ),
+      /gitDiff: target "nope"/,
+    )
+    assert.equal(launched, 0)
   })
 
   test("finder-verifier reconciles unverifiedCount, inherits finder into verifier/report, and warns on ignored claudeProfile", async () => {

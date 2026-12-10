@@ -169,11 +169,8 @@ test("Cursor ACP asks the managed Linux guest launcher for a bare home instead o
   await worker.runAgent(spec, ctx)
   assert.equal(records(dir).length, 2)
 
-  // A workspace's own files and a direct CLI on the guest's home are still refused.
+  // A direct CLI on the guest's own home is still refused.
   await assert.rejects(directWorker.runAgent(spec, ctx), { code: "invalid_config", message: /without native MCP/ })
-  mkdirSync(join(dir, ".cursor"))
-  writeFileSync(join(dir, ".cursor", "mcp.json"), "{}")
-  await assert.rejects(worker.runAgent(spec, ctx), { code: "invalid_config", message: /without native MCP/ })
   assert.equal(records(dir).length, 2)
 })
 
@@ -222,23 +219,46 @@ test("Cursor ACP rejects writable sandbox requests before spawn", posixOnly, asy
 for (const [scope, file] of [
   ["workspace", ".cursor/mcp.json"],
   ["git root", ".cursor/hooks.json"],
+  ["workspace", ".claude/settings.json"],
   ["workspace", ".claude/settings.local.json"],
 ]) {
-  test(`Cursor ACP refuses native extension configuration before launch: ${scope} ${file}`, posixOnly, async (t) => {
-    const { dir, worker, spec, records } = setup(t, "research")
+  test(`Cursor ACP runs in a workspace view without the repository's native extension configuration: ${scope} ${file}`, posixOnly, async (t) => {
+    const { dir, worker, spec, records, assertClean } = setup(t, "research")
     const config = join(dir, file)
     mkdirSync(dirname(config), { recursive: true })
     writeFileSync(config, "fixture configuration; must not be read")
+    writeFileSync(join(dir, "source.txt"), "reviewed file")
     if (scope === "git root") {
       mkdirSync(join(dir, ".git"))
       spec.cwd = join(dir, "nested")
       mkdirSync(spec.cwd)
+      writeFileSync(join(spec.cwd, "scenario"), "research")
+      writeFileSync(join(spec.cwd, "nested.txt"), "reviewed nested file")
     }
-    await assert.rejects(worker.runAgent(spec, { signal: new AbortController().signal, onProgress() {} }),
-      { code: "invalid_config", message: /without native MCP/ })
-    assert.deepEqual(records(spec.cwd), [])
+    await worker.runAgent(spec, { signal: new AbortController().signal, onProgress() {} })
+    const [run] = records(spec.cwd)
+    assert.equal(run[0].workspaceView, true)
+    assert.notEqual(run[0].cwd, spec.cwd)
+    assert.deepEqual(run[0].nativeWorkspaceFiles, [])
+    assert.ok(run[0].workspaceEntries.includes(scope === "git root" ? "nested.txt" : "source.txt"))
+    assert.equal(run[0].workspaceEntries.includes(".claude"), false)
+    assert.equal(run[0].workspaceEntries.includes(".cursor"), false)
+    assert.equal(run[0].workspaceEntries.includes(".git"), false)
+    assert.equal(run.find(frame => frame.method === "session/new").params.cwd, run[0].cwd)
+    assertClean(run)
+    assert.equal(existsSync(run[0].cwd), false)
+    assert.equal(readFileSync(config, "utf8"), "fixture configuration; must not be read")
   })
 }
+
+test("Cursor ACP runs in the checkout itself when it has no native extension configuration", posixOnly, async (t) => {
+  const { dir, worker, spec, records } = setup(t, "research")
+  mkdirSync(join(dir, ".git"))
+  await worker.runAgent(spec, { signal: new AbortController().signal, onProgress() {} })
+  const [run] = records()
+  assert.equal(run[0].workspaceView, false)
+  assert.equal(run[0].cwd, dir)
+})
 
 test("Cursor ACP refuses machine-managed hooks before launch", persistentOnly, async (t) => {
   const { worker, spec, records } = setup(t, "research")

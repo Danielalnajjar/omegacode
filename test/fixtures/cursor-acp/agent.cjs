@@ -12,8 +12,10 @@ const bareHome = process.argv[2] === "--thread-vm-bare-home"
 assert.deepEqual(process.argv.slice(bareHome ? 3 : 2), ["--disable-auto-update", "--disable-project-configs", "acp"])
 const cwd = process.cwd()
 const scenario = fs.readFileSync(path.join(cwd, "scenario"), "utf8")
+// The workspace Cursor is given can be a view of the caller's directory; records go to the real one.
+const recordDir = path.dirname(fs.realpathSync(path.join(cwd, "scenario")))
 const sessionId = `fixture-${process.pid}`
-const record = path.join(cwd, `${sessionId}.jsonl`)
+const record = path.join(recordDir, `${sessionId}.jsonl`)
 const config = process.env.CURSOR_CONFIG_DIR
 assert.ok(fs.statSync(config).isDirectory())
 assert.equal(process.env.CURSOR_DATA_DIR, config)
@@ -24,7 +26,11 @@ const home = homedir()
 const keychainsDir = path.join(home, "Library", "Keychains")
 const loginKeychain = path.join(keychainsDir, "login.keychain-db")
 note({
-  pid: process.pid, bareHome, config, cwd, home, homeMode: fs.statSync(home).mode & 0o777,
+  pid: process.pid, bareHome, config, cwd, workspaceView: cwd !== recordDir,
+  workspaceEntries: fs.readdirSync(cwd).sort(),
+  nativeWorkspaceFiles: [".claude/settings.json", ".claude/settings.local.json", ".cursor/hooks.json", ".cursor/mcp.json"]
+    .filter(file => fs.existsSync(path.join(cwd, file))),
+  home, homeMode: fs.statSync(home).mode & 0o777,
   nativeHomeFiles: [".claude/settings.json", ".cursor/hooks.json", ".cursor/mcp.json"]
     .filter(file => fs.existsSync(path.join(home, file))),
   hasConfigHooks: fs.existsSync(path.join(config, "hooks.json")),

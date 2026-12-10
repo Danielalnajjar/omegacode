@@ -2,6 +2,7 @@
 
 import type { CodexExecutionProfileName } from "../worker/codex-profile.js"
 import type { MuseExecutionProfileName } from "../worker/muse-profile.js"
+import type { GitDiffOptions, GitDiffResult } from "../runtime/git-diff.js"
 import type { Models } from "./models.js"
 
 /** The closed set of backend providers. Model strings stay open — each backend is authoritative. */
@@ -191,6 +192,12 @@ export interface WorkflowGlobals {
   random: () => number
   budget: WorkflowBudget
   args: unknown
+  /**
+   * Resolve a review target to its real change set with git, in the host process, so reviewers on
+   * providers without a terminal still judge the actual diff. Throws when nothing can be resolved or
+   * the change is empty. Optional for embedders; `runInSandbox` leaves it undefined when omitted.
+   */
+  gitDiff?: (opts?: GitDiffOptions) => Promise<GitDiffResult>
   /**
    * Current model id per family (src/dsl/models.ts); pin with `{ provider: "codex", model: models.sol }`.
    * Optional for embedders: `runInSandbox` supplies the canonical `MODELS` when it is omitted.

@@ -309,6 +309,17 @@ describe("CLI end-to-end (--fake)", () => {
     assert.equal(status.stderr, rerun)
   })
 
+  test("cross-family-review exits 1 when the target cannot be resolved to a diff, before any reviewer runs", async () => {
+    const notRepo = mkdtempSync(join(tmpdir(), "omegacode-not-a-repo-"))
+    try {
+      const run = await runCli(["run", "cross-family-review", "--fake", "--no-serve", "--cwd", notRepo, "--args", '{"count":1}'], { OMEGACODE_HOME: home })
+      assert.equal(run.code, 1, run.stdout + run.stderr)
+      assert.match(run.stderr, /gitDiff: .* is not inside a git repository/)
+    } finally {
+      rmSync(notRepo, { recursive: true, force: true })
+    }
+  })
+
   test("a completed run in which every agent failed exits 1 from run and wait, with and without --json", async () => {
     const allFailed = join(home, "all-failed.workflow.js")
     writeFileSync(allFailed,

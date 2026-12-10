@@ -241,6 +241,7 @@ export async function runInSandbox(opts: RunInSandboxOptions): Promise<unknown> 
     random: opts.globals.random,
     budget: opts.globals.budget,
     args: opts.globals.args,
+    ...(opts.globals.gitDiff ? { gitDiff: opts.globals.gitDiff } : {}),
     models: opts.globals.models ?? MODELS,
     console,
     setTimeout,

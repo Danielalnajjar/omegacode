@@ -1,7 +1,12 @@
 // Built-in: blind multi-family code review with synthesis across surviving reviewers.
 // Defaults follow shared/routes/routes.json review/second-opinion ordering (Codex, Gemini, Muse,
 // Claude, Grok). Callers can exclude author/prior reviewer families or override reviewers/count.
-// Run with: omegacode run cross-family-review [--args '{"target": "<ref|path|diff>", "authorFamily": "codex", "count": 2}']
+// Run with: omegacode run cross-family-review [--args '{"target": "<ref range|commit|path>", "authorFamily": "codex", "count": 2}']
+//
+// The change under review is resolved by the host (gitDiff) and handed to every reviewer: inline when it
+// fits, otherwise as a file plus an explicit file list. Reviewers never have to run git, so a provider
+// without a terminal (Cursor read-only) reviews the same change as the rest. Each reviewer must attest
+// that it read the change; any reviewer that could not fails the run instead of reading as clean.
 
 export const meta = {
   name: "cross-family-review",
@@ -17,9 +22,8 @@ export const meta = {
 const MAX_FINDINGS_DEFAULT = 15
 const DEFAULT_TARGET =
   "the current branch in its entirety — every change relative to its merge-base with the " +
-  "repository's default branch (git merge-base, then git diff <base>...HEAD), plus any " +
-  "uncommitted changes; if already on the default branch, the most recent commit plus any " +
-  "uncommitted changes"
+  "repository's default branch, plus any uncommitted changes; if already on the default branch, " +
+  "the most recent commit plus any uncommitted changes"
 
 const PROVIDER_DEFAULTS = {
   codex: { family: "codex", name: "Codex", model: models.sol, effort: "high" },
@@ -110,14 +114,17 @@ if (args !== undefined && typeof args !== "string" && (typeof args !== "object" 
 
 const cfg = typeof args === "object" && args !== null ? args : {}
 let target = DEFAULT_TARGET
+let explicitTarget
 if (typeof args === "string") {
   if (!args.trim()) throw new Error(`cross-family-review: string args target must be non-empty`)
   target = args.trim()
+  explicitTarget = target
 } else if (cfg.target !== undefined) {
   if (typeof cfg.target !== "string" || !cfg.target.trim()) {
     throw new Error(`cross-family-review: "target" must be a non-empty string when provided`)
   }
   target = cfg.target.trim()
+  explicitTarget = target
 }
 
 let focus = ""
@@ -216,10 +223,13 @@ if (explicitSynth && isExcluded(explicitSynth)) {
 
 const REVIEW_SCHEMA = {
   type: "object",
-  required: ["verdict", "assessment", "findings"],
+  required: ["verdict", "assessment", "findings", "diffRead", "filesRead"],
   properties: {
     verdict: { type: "string", enum: ["approve", "needs-changes", "comment"] },
     assessment: { type: "string" },
+    diffRead: { type: "string", enum: ["read", "could_not_read"] },
+    unreadableReason: { type: "string" },
+    filesRead: { type: "array", items: { type: "string" } },
     findings: {
       type: "array",
       items: {
@@ -241,16 +251,66 @@ const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3 }
 
 phase("Review")
 
-const focusBlock = focus ? `\nReview focus / context:\n${focus}\n` : ""
+const focusBlock = focus ? "\nReview focus / context:\n" + focus + "\n" : ""
+
+// Resolved once by the host, deterministically; throws (failing the run) if nothing can be resolved
+// or the change is empty.
+const change = await gitDiff(explicitTarget ? { target: explicitTarget } : {})
+
+const fileList = (change.files || [])
+  .map((f) => (change.kind === "diff" ? "- " + f.path + " (+" + f.additions + " -" + f.deletions + ")" : "- " + f.path))
+  .join("\n")
+const moreFiles = change.fileCount > change.files.length ? "\n- … and " + (change.fileCount - change.files.length) + " more files" : ""
+const stats = change.fileCount + " files, +" + change.additions + " -" + change.deletions
+
+let changeBlock
+if (change.kind === "path") {
+  changeBlock =
+    "The target is a file or directory, not a diff: " + change.label + ". Read every file under it (" +
+    change.fileCount + " tracked files):\n" + fileList + moreFiles
+} else if (change.diff !== null) {
+  changeBlock =
+    "The change under review is " + change.label + ": " + stats + ". It was computed for you; do not run git " +
+    "to find it. The complete diff follows.\n\n<diff>\n" + change.diff + "\n</diff>"
+} else {
+  changeBlock =
+    "The change under review is " + change.label + ": " + stats + ", " + change.bytes + " bytes — too large to " +
+    "inline. It was computed for you; do not run git to find it. The complete diff is in the file " +
+    change.diffFile + "; read all of it (in chunks if needed) before judging. Changed files:\n" + fileList + moreFiles
+}
+
 const reviewPrompt =
-  `You are conducting a complete, independent code review of ${target}. Review the WHOLE change, ` +
-  `not a slice of it: read the full diff and enough surrounding code to judge it in context. ` +
-  `Cover correctness, security, error handling, concurrency, resource handling, API contracts, ` +
-  `performance, and test coverage.\n${focusBlock}\n` +
-  `Report up to ${maxFindings} concrete findings: file, line when you can pinpoint ` +
-  `it, a short title, why it is a real problem, and a severity (critical|high|medium|low). Only ` +
-  `report issues you can point to in the code — no speculation, no style nits. Also give an ` +
-  `overall assessment (2-4 sentences) and verdict (approve|needs-changes|comment).`
+  "You are conducting a complete, independent code review of " + target + ". Review the WHOLE change, " +
+  "not a slice of it: read the full change and enough surrounding code in the working tree to judge it " +
+  "in context. Cover correctness, security, error handling, concurrency, resource handling, API " +
+  "contracts, performance, and test coverage.\n" + focusBlock + "\n" + changeBlock + "\n\n" +
+  "Report up to " + maxFindings + " concrete findings: file, line when you can pinpoint " +
+  "it, a short title, why it is a real problem, and a severity (critical|high|medium|low). Only " +
+  "report issues you can point to in the code — no speculation, no style nits. Also give an " +
+  "overall assessment (2-4 sentences) and verdict (approve|needs-changes|comment).\n\n" +
+  "Also attest what you read. Set diffRead to \"read\" only if you read the entire change above, and list " +
+  "in filesRead the changed files you examined. If you could not read it (no file access, missing file, " +
+  "truncated), set diffRead to \"could_not_read\" and say why in unreadableReason; do not guess at a verdict " +
+  "for a change you did not read."
+
+// A reviewer that did not read the change must not read as a clean review.
+const unreadableReason = (res) => {
+  if (res.diffRead !== "read") return res.unreadableReason || "reported it could not read the change"
+  if (change.kind === "diff" && (!Array.isArray(res.filesRead) || res.filesRead.length === 0)) {
+    return "claimed to have read the diff but listed no files it examined"
+  }
+  return null
+}
+const changeSummary = {
+  kind: change.kind,
+  label: change.label,
+  fileCount: change.fileCount,
+  additions: change.additions,
+  deletions: change.deletions,
+  bytes: change.bytes,
+  diffFile: change.diffFile,
+}
+const changeFingerprint = [change.kind, change.label, change.fileCount, change.additions, change.deletions, change.bytes].join(":")
 
 const reviews = []
 let cursor = 0
@@ -266,7 +326,7 @@ while (reviews.length < targetCount && cursor < pool.length) {
         model: r.model,
         effort: r.effort,
         ...(r.claudeProfile ? { claudeProfile: r.claudeProfile } : {}),
-        key: `review:${JSON.stringify([r.name, r.provider, r.model, r.effort, r.claudeProfile ?? ""])}`,
+        key: `review:${JSON.stringify([r.name, r.provider, r.model, r.effort, r.claudeProfile ?? "", changeFingerprint])}`,
         label: `review: ${r.name}`,
         phase: "Review",
         schema: REVIEW_SCHEMA,
@@ -277,10 +337,19 @@ while (reviews.length < targetCount && cursor < pool.length) {
         claudeProfile: r.claudeProfile,
         verdict: res.verdict,
         assessment: res.assessment,
+        unreadable: unreadableReason(res),
         findings: (res.findings || []).slice(0, maxFindings),
       })),
     ),
   )
+  const unread = wave.filter((r) => r && r.unreadable)
+  if (unread.length > 0) {
+    throw new Error(
+      "cross-family-review: " +
+        unread.map((r) => r.reviewer + " (" + r.provider + "/" + r.model + "): " + r.unreadable).join("; ") +
+        " — refusing to report a review of a change the reviewer could not read",
+    )
+  }
   for (const r of wave) {
     if (r) reviews.push(r)
   }
@@ -317,6 +386,7 @@ if (reviews.length === 1) {
       findingCount: r.findings.length,
     })),
     findings,
+    change: changeSummary,
     verdict: only.verdict,
     report,
   }
@@ -402,6 +472,7 @@ return {
     findingCount: r.findings.length,
   })),
   findings,
+  change: changeSummary,
   verdict: synthesis.verdict,
   report: synthesis.report,
 }

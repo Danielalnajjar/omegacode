@@ -206,10 +206,15 @@ supported; `maxTurns` is not supported. The client approves Cursor's native web 
 per request, rejects other tool approvals, and provides no client filesystem,
 terminal, or MCP tools. Ask mode is enforced by Cursor, not an OS sandbox.
 Project CLI settings are disabled. Cursor can run native MCP and hooks outside
-ACP approvals, so OmegaCode checks the launch home, workspace, and applicable
+ACP approvals, so OmegaCode checks the launch home and applicable
 machine-managed paths without reading or modifying config files. It refuses
 native extensions on those paths and private-inference overrides. Use an
 account without Cursor team-managed hooks; ACP cannot disable them.
+A workspace (or its git root) that checks in `.cursor/mcp.json`,
+`.cursor/hooks.json` or `.claude/settings{,.local}.json` is not refused:
+Cursor runs in a scratch directory that links every entry of the workspace
+except `.git`, `.cursor` and `.claude`, so it reads the same files and loads
+none of that configuration. A workspace without those files is used as it is.
 
 Each attempt keeps Cursor's session and model selection in private scratch
 state. On persistent macOS and Linux hosts, only the Cursor subprocess uses

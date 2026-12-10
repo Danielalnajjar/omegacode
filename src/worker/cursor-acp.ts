@@ -100,6 +100,15 @@ export class CursorAcpWorker implements Worker {
     }
     // This token route writes to the native login store, unlike inherited API-key auth.
     delete env.CURSOR_AUTH_TOKEN
+    // The directory Cursor runs in: the caller's, unless it holds native extension config.
+    let workspace: string
+    try {
+      await assertNoNativeExtensions(bareManagedHome ? undefined : launchHome, env)
+      workspace = await cursorWorkspace(cwd, state)
+    } catch (err) {
+      await rm(state, { recursive: true, force: true })
+      throw err
+    }
     let sessionId: string | undefined
     let prompting = false
     let text = ""
@@ -109,7 +118,7 @@ export class CursorAcpWorker implements Worker {
     const client = new JsonRpcStdioClient({
       bin,
       args: [...(bareManagedHome ? [BARE_HOME_FLAG] : []), "--disable-auto-update", "--disable-project-configs", "acp"],
-      cwd,
+      cwd: workspace,
       env,
       requestTimeoutMs: this.opts.requestTimeoutMs ?? SETUP_TIMEOUT_MS,
       stderrLimit: 0,
@@ -157,7 +166,6 @@ export class CursorAcpWorker implements Worker {
     }
 
     try {
-      await assertNoNativeExtensions(cwd, bareManagedHome ? undefined : launchHome, env)
       if (isolateHome) await prepareNativeLogin(env, hostHome, launchHome)
       if (ctx.signal.aborted) throw new AgentInterrupted()
       ctx.signal.addEventListener("abort", cancel, { once: true })
@@ -170,7 +178,7 @@ export class CursorAcpWorker implements Worker {
       }))
       if (init?.protocolVersion !== 1) throw failure("protocol_error", "Cursor did not negotiate ACP v1")
 
-      const session = asRecord(await client.request("session/new", { cwd, mcpServers: [] }))
+      const session = asRecord(await client.request("session/new", { cwd: workspace, mcpServers: [] }))
       if (typeof session?.sessionId !== "string" || !session.sessionId) {
         throw failure("protocol_error", "Cursor did not return an ACP session ID")
       }
@@ -288,44 +296,77 @@ async function prepareNativeLogin(env: NodeJS.ProcessEnv, hostHome: string, laun
 
 /** Native MCP startup and hooks run outside ACP tool approvals. Inspect
  * paths only, never config contents. */
-async function assertNoNativeExtensions(cwd: string, launchHome: string | undefined, env: NodeJS.ProcessEnv): Promise<void> {
+async function assertNoNativeExtensions(launchHome: string | undefined, env: NodeJS.ProcessEnv): Promise<void> {
   if (env.CURSOR_PRIVATE_INFERENCE_CONFIG?.trim()) {
     throw failure("invalid_config", "Cursor ACP requires a launch without private-inference configuration")
   }
 
   const managedDir = process.platform === "darwin" ? "/Library/Application Support/Cursor"
     : process.platform === "win32" ? "C:\\ProgramData\\Cursor" : "/etc/cursor"
-  const configs = new Set([
+  const configs = [
     "/etc/cursor/private-inference.toml",
     join(managedDir, "private-inference.toml"),
     join(managedDir, "hooks.json"),
-  ])
-  const addNativeConfigs = (dir: string, project: boolean) => {
-    configs.add(join(dir, ".cursor", "mcp.json"))
-    configs.add(join(dir, ".cursor", "hooks.json"))
-    configs.add(join(dir, ".claude", "settings.json"))
-    if (project) configs.add(join(dir, ".claude", "settings.local.json"))
+    ...(launchHome ? nativeConfigs(launchHome, false) : []),
+  ]
+  if (await anyPresent(configs)) {
+    throw failure("invalid_config", "Cursor ACP requires a home and machine without native MCP, hooks, or private-inference configuration")
   }
-  if (launchHome) addNativeConfigs(launchHome, false)
-  addNativeConfigs(cwd, true)
-  // Only the nearest git root is a project config source in the CLI.
-  for (let dir = cwd; ; dir = dirname(dir)) {
-    if (fs.existsSync(join(dir, ".git"))) {
-      addNativeConfigs(dir, true)
-      break
-    }
-    const parent = dirname(dir)
-    if (parent === dir) break
-  }
+}
 
-  for (const path of configs) {
+function nativeConfigs(dir: string, project: boolean): string[] {
+  return [
+    join(dir, ".cursor", "mcp.json"),
+    join(dir, ".cursor", "hooks.json"),
+    join(dir, ".claude", "settings.json"),
+    ...(project ? [join(dir, ".claude", "settings.local.json")] : []),
+  ]
+}
+
+async function anyPresent(paths: string[]): Promise<boolean> {
+  for (const path of paths) {
     try {
       await fs.promises.lstat(path)
     } catch (err) {
       if (isMissingPath(err)) continue
     }
-    throw failure("invalid_config", "Cursor ACP requires a home and workspace without native MCP, hooks, or private-inference configuration")
+    return true
   }
+  return false
+}
+
+/** Directory entries a workspace view leaves out: the native extension sources and git metadata. */
+const HIDDEN_FROM_VIEW = new Set([".git", ".cursor", ".claude"])
+
+/**
+ * The directory Cursor runs in. A repository that checks in its own Claude or Cursor settings
+ * (hooks, MCP) cannot be handed to Cursor as it is, because those start outside ACP approvals,
+ * and refusing it would refuse every such repository. Cursor instead gets a scratch directory that
+ * links each entry of the workspace except those config directories and .git, so it reads the same
+ * files and finds no extension config at the workspace or its git root. Other workspaces are used as they are.
+ */
+async function cursorWorkspace(cwd: string, state: string): Promise<string> {
+  const dirs = [cwd]
+  // Only the nearest git root is a project config source in the CLI.
+  for (let dir = cwd; ; dir = dirname(dir)) {
+    if (fs.existsSync(join(dir, ".git"))) {
+      if (dir !== cwd) dirs.push(dir)
+      break
+    }
+    const parent = dirname(dir)
+    if (parent === dir) break
+  }
+  if (!(await anyPresent(dirs.flatMap(dir => nativeConfigs(dir, true))))) return cwd
+  const view = join(state, "workspace")
+  try {
+    await mkdir(view, { mode: 0o700 })
+    for (const entry of await fs.promises.readdir(cwd)) {
+      if (!HIDDEN_FROM_VIEW.has(entry)) await symlink(join(cwd, entry), join(view, entry))
+    }
+  } catch {
+    throw failure("invalid_config", "Cursor ACP could not prepare a workspace without native MCP, hooks, or private-inference configuration")
+  }
+  return realpath(view)
 }
 
 function isMissingPath(err: unknown): boolean {

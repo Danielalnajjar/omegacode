@@ -4,7 +4,7 @@
 
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, readdirSync, statSync, unlinkSync } from "node:fs"
+import { existsSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs"
 import { mkdir, writeFile } from "node:fs/promises"
 import { isAbsolute, join, relative, resolve } from "node:path"
 import { promisify } from "node:util"
@@ -125,8 +125,9 @@ export async function resolveGitDiff(cwd: string, opts: GitDiffOptions = {}): Pr
     diff = await git(cwd, ["show", "--no-color", "--no-ext-diff", "--format=fuller", "--patch", target])
   } else {
     const abs = isAbsolute(target) ? target : resolve(cwd, target)
-    const rel = relative(root, abs)
-    if (existsSync(abs) && !rel.startsWith("..") && !isAbsolute(rel)) {
+    // git reports the real toplevel; compare real paths (macOS /var, Windows short names).
+    const rel = existsSync(abs) ? relative(realpathSync(root), realpathSync(abs)) : ".."
+    if (!rel.startsWith("..") && !isAbsolute(rel)) {
       const tracked = (await git(root, ["ls-files", "-z", "--", rel || "."])).split("\0").filter(Boolean)
       return {
         kind: "path",

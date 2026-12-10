@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { describe, test, type TestContext } from "node:test"
 import { GitDiffError, resolveGitDiff } from "../src/runtime/git-diff.ts"
 
@@ -73,7 +73,7 @@ describe("resolveGitDiff", () => {
     git("commit", "-qm", "big")
     const r = await resolveGitDiff(dir, { target: "main..feature", maxInlineBytes: 100 })
     assert.equal(r.diff, null)
-    assert.ok(r.diffFile?.startsWith(join(dir, ".git")))
+    assert.ok(resolve(r.diffFile!).startsWith(resolve(realpathSync(dir), ".git")), r.diffFile ?? "")
     assert.equal(readFileSync(r.diffFile!, "utf8").split("diff --git").length - 1, 2)
     assert.deepEqual(r.files.map((f) => [f.path, f.additions]), [["x.ts", 200], ["y.ts", 200]])
     assert.equal(git("status", "--porcelain").trim(), "", "the diff file does not dirty the working tree")

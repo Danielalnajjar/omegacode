@@ -98,8 +98,8 @@ describe("Phase 3 saved builtins", () => {
   })
 
   test("cross-family-review excludes authorFamily/skipProviders, skips synthesis on count=1, and passes claudeProfile safely", async (t) => {
-    setupEnv(t)
     const repo = seedRepo(t)
+    setupEnv(t)
 
     // Excluding codex & gemini should pick Muse + Claude, synthesizing with first surviving (Muse),
     // while forwarding claudeProfile to Claude only (not failing non-Claude calls).
@@ -474,8 +474,8 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
   })
 
   test("cross-family-review fallback and resume preserve journal slots through real Runtime.parallel", async (t) => {
-    setupEnv(t)
     const repo = seedRepo(t)
+    setupEnv(t)
     const file = resolveWorkflowName("cross-family-review", root)
     const { body } = parseWorkflow(readFileSync(file, "utf8"))
     const runId = "wf_cross_family_resume_test"

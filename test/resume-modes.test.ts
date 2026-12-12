@@ -89,25 +89,16 @@ test("foreground and detached CLI preserve omitted versus explicit false mode fl
   assert.equal(invoke("run", file, "--resume", first.runId, "--no-serve", "--json").status, "completed")
   const detached = invoke("run", file, "--resume", first.runId, "--detach", "--no-serve", "--json")
   assert.equal(detached.runId, first.runId)
-  // Wait for this new invocation to append its own terminal event: an earlier
-  // successful run's terminal status is not proof that the detached resume ran.
+  // An immediate wait must observe this attempt, not the preceding terminal event.
+  assert.equal(invoke("wait", detached.runId, "--json", "--timeout-ms", "15000").status, "completed")
   const eventsPath = join(omegaHome, "runs", first.runId, "events.jsonl")
-  const deadline = Date.now() + 15_000
-  for (;;) {
-    const events = readFileSync(eventsPath, "utf8").trim().split("\n").map(line => JSON.parse(line))
-    if (events.filter(event => event.type === "run" && event.status === "completed").length >= 3) break
-    assert.ok(Date.now() < deadline, "detached resume did not publish its own completion")
-    await new Promise(resolve => setTimeout(resolve, 25))
-  }
+  const events = readFileSync(eventsPath, "utf8").trim().split("\n").map(line => JSON.parse(line))
+  assert.equal(events.filter(event => event.type === "run" && event.status === "completed").length, 3)
   // An explicit --fake=false must survive detached argv forwarding, not be omitted and
-  // therefore inherited as true. Its append-only child log records the rejection.
-  const fakeRejected = invoke("run", file, "--resume", first.runId, "--fake=false", "--detach", "--no-serve", "--json")
-  const fakeDeadline = Date.now() + 15_000
-  for (;;) {
-    let log = ""
-    try { log = readFileSync(fakeRejected.logPath, "utf8") } catch {}
-    if (log.includes("explicit --fake must match")) break
-    assert.ok(Date.now() < fakeDeadline, "explicit fake false was lost in detached forwarding")
-    await new Promise(resolve => setTimeout(resolve, 25))
-  }
+  // therefore inherited as true. The launcher now reports preflight rejection directly.
+  assert.throws(
+    () => invoke("run", file, "--resume", first.runId, "--fake=false", "--detach", "--no-serve", "--json"),
+    /could not confirm start of detached resume/,
+  )
+  assert.match(readFileSync(detached.logPath, "utf8"), /explicit --fake must match/)
 })

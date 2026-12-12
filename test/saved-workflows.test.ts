@@ -15,6 +15,7 @@ import { runWorkflow } from "../src/runtime/run.ts"
 import { parseWorkflow, runInSandbox } from "../src/runtime/sandbox.ts"
 import { FakeWorker } from "../src/worker/fake.ts"
 import { AgentError, type Worker, type WorkerContext, type WorkerFactory } from "../src/worker/index.ts"
+import { crewFixture } from "./crew-fixture.ts"
 import { setTestEnv } from "./test-env.ts"
 
 const root = fileURLToPath(new URL("..", import.meta.url))
@@ -34,7 +35,9 @@ function setupEnv(t: TestContext): string {
       .filter((k) => process.env[k] !== undefined)
       .map((k) => [k, process.env[k]]),
   )
-  setTestEnv(t, { ...keep, OMEGACODE_HOME: home })
+  const crew = crewFixture(home)
+  crew.set("open", [])
+  setTestEnv(t, { ...keep, OMEGACODE_HOME: home, ...crew.env })
   return home
 }
 
@@ -1043,4 +1046,81 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       /all challengers failed/,
     )
   })
+})
+
+test("Crew holds: null reviewers/count=1 and Neon/Carbon before Grok skip paused choices, not explicit seats", async t => {
+  const cwd = seedRepo(t)
+  const crew = crewFixture(setupEnv(t))
+  Object.assign(process.env, crew.env)
+  stubReviewReads(t)
+  const review = (args: object) => runBuiltinFake("cross-family-review", { target: "main..HEAD", count: 1, authorFamily: "codex", ...args }, cwd)
+  for (const args of [{ reviewers: null }, {}]) {
+    const out = await review(args)
+    assert.equal(out.status, "completed", out.error)
+    assert.deepEqual(out.dispatched.map(d => d.provider), ["muse"])
+  }
+  const premise = await runBuiltinFake("premise-check", { plan: "Check a plan", count: 1 }, cwd)
+  assert.deepEqual(premise.dispatched.map(d => d.provider), ["acp-cursor"])
+  const models = crew.calls().map(c => c.model)
+  assert.ok(models.includes(MODELS.geminiNeon) && models.includes(MODELS.geminiCarbon))
+  const ordered = await review({ reviewers: [
+    { provider: "acp-antigravity", model: "geminiNeon" },
+    { provider: "acp-antigravity", model: "geminiCarbon" },
+    { provider: "acp-cursor" },
+  ] })
+  assert.deepEqual(ordered.dispatched.map(d => d.provider), ["acp-cursor"])
+  const pin = await review({ reviewers: [{ provider: "acp-antigravity" }] })
+  assert.equal(pin.status, "failed")
+  assert.match(pin.error!, /paused in w-1001/)
+  assert.equal(pin.result, undefined)
+  const only = await review({ excludeFamilies: ["grok", "muse", "claude"] })
+  assert.equal(only.status, "failed")
+  assert.match(only.error!, /paused in w-1001/)
+})
+
+test("Crew pause after explicit selection cannot start a stale reviewer or synthesize; resume does not redo the first seat", async t => {
+  const cwd = seedRepo(t)
+  const crew = crewFixture(setupEnv(t))
+  Object.assign(process.env, crew.env)
+  crew.set("open")
+  stubReviewReads(t)
+  const file = resolveWorkflowName("cross-family-review", root)
+  const fresh: string[] = []
+  const run = (resumeRunId?: string) => runWorkflow({
+    file, resumeRunId, fake: true, quiet: true, overrides: { cwd, concurrency: 1 },
+    args: { target: "main..HEAD", reviewers: [{ provider: "codex" }, { provider: "acp-antigravity" }] },
+    onEvent(event) {
+      if (event.type !== "agent") return
+      if (!resumeRunId && event.state === "queued" && event.provider === "acp-antigravity") crew.set("held")
+      if (event.state === "done" && !event.cached) fresh.push(event.label)
+    },
+  })
+  const first = await run()
+  assert.equal(first.errorCode, "provider_held", first.error)
+  assert.deepEqual(fresh, ["review: Codex"])
+  crew.set("open")
+  const second = await run(first.runId)
+  assert.equal(second.status, "completed", second.error)
+  assert.deepEqual(fresh, ["review: Codex", "review: Gemini", "synthesize"])
+})
+
+test("Crew lift after a pinned synthesis hold reuses the completed default panel", async t => {
+  const crew = crewFixture(setupEnv(t))
+  const starts: string[] = []
+  const original = FakeWorker.prototype.runAgent
+  t.mock.method(FakeWorker.prototype, "runAgent", async function (spec, ctx) {
+    starts.push(spec.provider)
+    return original.call(this, spec, ctx)
+  })
+  const run = (resumeRunId?: string) => runWorkflow({
+    file: resolveWorkflowName("premise-check", root), resumeRunId, fake: true, quiet: true,
+    args: { plan: "A plan", count: 2, synthesizer: { provider: "acp-antigravity" } },
+  })
+  const paused = await run()
+  assert.equal(paused.errorCode, "provider_held", paused.error)
+  assert.deepEqual(starts.slice().sort(), ["acp-cursor", "muse"])
+  crew.set("open")
+  const resumed = await run(paused.runId)
+  assert.equal(resumed.status, "completed", resumed.error)
+  assert.deepEqual(starts.slice().sort(), ["acp-antigravity", "acp-cursor", "muse"])
 })

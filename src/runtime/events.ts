@@ -5,7 +5,7 @@
 import type { ProviderId } from "../dsl/types.js"
 
 export type AgentState = "queued" | "running" | "done" | "failed" | "skipped"
-export type RunErrorCode = "agent_start_stalled" | "agent_restart_failed"
+export type RunErrorCode = "provider_held" | "agent_start_stalled" | "agent_restart_failed"
 
 export type WorkflowEvent =
   | { t: number; type: "run"; status: "started" | "completed" | "failed" | "interrupted"; runId: string; workflowFile?: string; workflowName?: string; error?: string; errorCode?: RunErrorCode }

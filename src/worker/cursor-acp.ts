@@ -3,6 +3,7 @@ import fs from "node:fs"
 import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { basename, dirname, isAbsolute, join } from "node:path"
+import { isThreadVm } from "../runtime/bb-origin.js"
 import { emptyUsage, type AgentResult, type AgentSpec } from "../dsl/types.js"
 import { encodeNotification, encodeResult, type JsonRpcId } from "./codex-protocol.js"
 import { AgentError, AgentInterrupted, type Worker, type WorkerContext } from "./index.js"
@@ -14,7 +15,6 @@ const PROVIDER = "acp-cursor"
 const ASK = "ask"
 const SETUP_TIMEOUT_MS = 60_000
 const AUTH_REQUIRED = "Cursor ACP requires preconfigured host login or an inherited CURSOR_API_KEY"
-const GUEST_MARKER = "/etc/thread-vm/base-verified"
 /** The thread-VM guest's scoped Cursor entry point, delivered with the guest's Cursor key. */
 const MANAGED_LAUNCHER = join(".local", "bin", "thread-vm-cursor")
 /** Asks the managed launcher for a home with no MCP servers, hooks or rules, as a scratch home is elsewhere. */
@@ -74,7 +74,7 @@ export class CursorAcpWorker implements Worker {
 
     // The managed guest launcher needs the original home to locate its generation;
     // it isolates HOME itself before executing Cursor. Match Skills' guest marker.
-    const guest = process.platform === "linux" && fs.existsSync(GUEST_MARKER)
+    const guest = isThreadVm()
     const isolateHome = process.platform === "darwin" || (process.platform === "linux" && !guest)
     // Cursor persists ACP sessions and model selection. It also reads user
     // hooks and MCP from its process home, independently of these state dirs.
@@ -169,6 +169,8 @@ export class CursorAcpWorker implements Worker {
       if (isolateHome) await prepareNativeLogin(env, hostHome, launchHome)
       if (ctx.signal.aborted) throw new AgentInterrupted()
       ctx.signal.addEventListener("abort", cancel, { once: true })
+      await ctx.gate?.check(spec, ctx.signal)
+      Object.assign(env, ctx.gate?.environment())
       client.start()
       const init = asRecord(await client.request("initialize", {
         protocolVersion: 1,
@@ -201,6 +203,7 @@ export class CursorAcpWorker implements Worker {
         throw failure("invalid_config", "Cursor did not retain the requested Ask mode and model")
       }
 
+      await ctx.gate?.check(spec, ctx.signal)
       prompting = true
       const result = asRecord(await client.request("session/prompt", {
         sessionId,

@@ -1,8 +1,10 @@
+import type { ProviderGate } from "../runtime/provider-gate.js"
 import type { AgentResult, AgentSpec, AgentUsage, ProviderId } from "../dsl/types.js"
 import type { CodexExecutionProfileName } from "./codex-profile.js"
 
 /** Conversation/progress signals a worker emits while a turn runs (drives the live chat feed). */
 export type WorkerProgress =
+  | { kind: "origin"; crewIds: string[] }
   | { kind: "text"; text: string } // assistant message text (chunk or delta)
   | { kind: "reasoning"; text: string } // thinking / reasoning text
   | { kind: "tool"; id?: string; name: string; input?: unknown } // tool / command / file-change use
@@ -12,6 +14,7 @@ export type WorkerProgress =
   | { kind: "claude-profile"; label: string } // authored subscription name after profile resolve; display-only, never a chat chunk
 
 export interface WorkerContext {
+  gate?: ProviderGate
   signal: AbortSignal
   onProgress: (e: WorkerProgress) => void
 }

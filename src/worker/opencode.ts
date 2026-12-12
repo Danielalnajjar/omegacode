@@ -199,12 +199,13 @@ export class OpencodeWorker implements Worker {
       if (forwardProgress) ctx.onProgress(e)
     }
 
+    await ctx.gate?.check(spec, ctx.signal)
     const exit = await runJsonlSubprocess({
       provider: PROVIDER,
       bin: this.bin,
       args,
       cwd: spec.cwd,
-      env: this.env(),
+      env: { ...this.env(), ...ctx.gate?.environment() },
       stdin: prompt,
       signal: ctx.signal,
       stallTimeoutMs: this.stallTimeoutMs,

@@ -8,6 +8,8 @@ import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { crewFixture } from "./crew-fixture.ts"
+import { setTestEnv } from "./test-env.ts"
 import { runWorkflow } from "../src/runtime/run.ts"
 
 const posixOnly = { skip: process.platform === "win32" }
@@ -39,7 +41,7 @@ function writeFakeBin(path: string, version: string, eventJson: string | string[
       'process.stdin.on("end", () => {',
       '  const promptIndex = args.indexOf("--prompt-file");',
       '  const prompt = promptIndex === -1 ? undefined : fs.readFileSync(args[promptIndex + 1], "utf8");',
-      "  fs.writeFileSync(process.env.RECORD, JSON.stringify({ argv: args, stdin, prompt, cwd: process.cwd(), env: { OPENCODE_DISABLE_AUTOUPDATE: process.env.OPENCODE_DISABLE_AUTOUPDATE, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, GROK_DISABLE_AUTOUPDATER: process.env.GROK_DISABLE_AUTOUPDATER } }));",
+      "  fs.writeFileSync(process.env.RECORD, JSON.stringify({ argv: args, stdin, prompt, cwd: process.cwd(), env: { OMEGACODE_BB_ORIGIN: process.env.OMEGACODE_BB_ORIGIN, OPENCODE_DISABLE_AUTOUPDATE: process.env.OPENCODE_DISABLE_AUTOUPDATE, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, GROK_DISABLE_AUTOUPDATER: process.env.GROK_DISABLE_AUTOUPDATER } }));",
       `  for (const event of ${JSON.stringify(events)}) console.log(event);`,
       "});",
     ].join("\n"),
@@ -231,4 +233,28 @@ console.log(JSON.stringify({payload_type:'run.terminal.completed',payload:{termi
     for (const [key, value] of Object.entries(prev)) restoreEnv(key, value)
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test("Crew scope travels through the worker process to a nested workflow without BB session variables", posixOnly, async t => {
+  const dir = mkdtempSync(join(tmpdir(), "omega-nested-"))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const crew = crewFixture(dir)
+  const bin = join(dir, "opencode.cjs")
+  const record = join(dir, "launch.json")
+  const file = join(dir, "outer.workflow.js")
+  setTestEnv(t, { PATH: process.env.PATH, HOME: dir, RECORD: record, OMEGACODE_HOME: dir, ...crew.env })
+  writeFakeBin(bin, "1.16.2", JSON.stringify({ type: "text", part: { text: "ok" } }))
+  writeFileSync(file, 'export const meta = { name: "outer", description: "outer" }\nreturn await agent("outer", {provider:"opencode", model:"other", sandbox:"danger-full-access"})')
+  const outer = await runWorkflow({ file, quiet: true, overrides: { opencodeBin: bin } })
+  assert.equal(outer.status, "completed", outer.error)
+  const { env } = JSON.parse(readFileSync(record, "utf8")) as Launch
+  assert.deepEqual(JSON.parse(env.OMEGACODE_BB_ORIGIN!), { threadIds: ["thr_original"], crewIds: ["w-1001"] })
+
+  delete process.env.BB_THREAD_ID
+  Object.assign(process.env, env)
+  crew.set("held", [])
+  writeFileSync(file, 'export const meta = { name: "nested", description: "nested" }\nreturn await agent("standalone", { provider:"acp-antigravity", model:models.geminiCarbon, threadId:args.threadId })')
+  const nested = await runWorkflow({ file, quiet: true, fake: true, args: { threadId: "thr_other", originCrewIds: [] } })
+  assert.equal(nested.errorCode, "provider_held")
+  assert.equal(crew.calls().at(-1).threadId, "thr_original")
 })

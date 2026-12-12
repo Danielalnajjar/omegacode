@@ -7,7 +7,8 @@ import { join, resolve } from "node:path"
 import { DEFAULTS, type Effort, type ProviderId, type RunDefaults, type Sandbox } from "../dsl/types.js"
 import { DefaultWorkerFactory } from "../worker/factory.js"
 import { MUSE_DEFAULT_STALL_TIMEOUT_MS } from "../worker/muse.js"
-import { writeBbOrigin } from "./bb-origin.js"
+import { providerHeld } from "./provider-gate.js"
+import { runGate } from "./bb-origin.js"
 import { type EventListener, FileEventSink } from "./event-sink.js"
 import type { AgentState, RunErrorCode } from "./events.js"
 import { determinismLint, KEY_VERSION } from "./keys.js"
@@ -144,13 +145,13 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   const baseTimeMs = loaded.meta?.createdAt ?? Date.now()
 
   ensureRunDir(runId)
-  writeBbOrigin(runId, baseTimeMs)
-  opts.onStart?.(runId)
   const journal = new Journal(runId)
+  const gate = runGate(runId, baseTimeMs, journal, loaded)
   if (!loaded.meta) {
-    journal.append({ type: "meta", runId, workflowFile: filePath, fileHash, args: opts.args ?? null, seed, createdAt: baseTimeMs, keyVersion: KEY_VERSION, fake: modes.fake, agentTimeoutMs: defaults.agentTimeoutMs })
+    journal.append({ type: "meta", origin: gate.origin, runId, workflowFile: filePath, fileHash, args: opts.args ?? null, seed, createdAt: baseTimeMs, keyVersion: KEY_VERSION, fake: modes.fake, agentTimeoutMs: defaults.agentTimeoutMs })
   }
 
+  opts.onStart?.(runId)
   const renderer = new TerminalRenderer({ enabled: !opts.quiet })
   const agentStates = new Map<number, AgentState>()
   const providerStartups = new Map<number, { deadline: number; expire: () => void }>()
@@ -252,7 +253,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     && [...agentStates.values()].includes("failed")
   const restartFailure = "All fresh agents failed on resume without any provider progress; inspect the agent errors."
   const runtime = new Runtime({
-    runId, defaults, factory, journal, loaded, events, args: opts.args, seed, baseTimeMs, signal: ac.signal, declaredPhases: parsed.meta.phases,
+    gate, runId, defaults, factory, journal, loaded, events, args: opts.args, seed, baseTimeMs, signal: ac.signal, declaredPhases: parsed.meta.phases,
     observeStartCriticalAgent: opts.resumeRunId === undefined ? (agent) => {
       startCriticalAgents.add(agent)
       // A workflow can catch individual failures; the engine still owns required startup.
@@ -284,9 +285,11 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     // process after we've declared "completed".
     await runtime.settle()
     ac.signal.throwIfAborted()
+    if (runtime.hold) throw runtime.hold
     if (allFreshAgentsFailed()) throw new Error(restartFailure)
     writeResult(runId, result ?? null)
   } catch (err) {
+    if (providerHeld(err)) runtime.hold = err
     status = ac.signal.aborted ? "interrupted" : "failed"
     if (status === "interrupted") result = undefined
     error = err instanceof Error ? err.message : String(err)
@@ -294,7 +297,12 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     // A workflow rejection can race live siblings. Only a settled attempt
     // establishes that no fresh agent made progress.
     await runtime.settle()
-    if (startupFailure !== undefined) {
+    if (runtime.hold && !ac.signal.aborted) {
+      status = "failed"
+      result = undefined
+      error = runtime.hold.message
+      errorCode = "provider_held"
+    } else if (startupFailure !== undefined) {
       status = "failed"
       result = undefined
       error = startupFailure

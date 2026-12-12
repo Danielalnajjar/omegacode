@@ -8,6 +8,7 @@
 // Every call ends with exactly one `done` or `error` line; a stream that ends without one is a lost
 // connection, whatever the SSH exit code says (Tailscale SSH exits 0 regardless).
 
+import type { DispatchOrigin } from "../runtime/provider-gate.js"
 import type { AgentResult, AgentSpec, AgentUsage } from "../dsl/types.js"
 import type { WorkerProgress } from "../worker/index.js"
 
@@ -36,6 +37,7 @@ export interface PrepareRequest {
 export interface PrepareReply { path: string }
 
 export interface RunRequest {
+  origin: DispatchOrigin
   spec: AgentSpec
   /** Worktree name, so `collect` can stop a run still going in it. */
   name: string
@@ -69,7 +71,7 @@ export const REQUEST_KEYS: Record<RemoteCommand, readonly string[]> = {
   hello: [],
   have: ["repoKey"],
   prepare: ["repoKey", "name", "base", "generation", "branches", "payloadBytes", "payloadSha256"],
-  run: ["spec", "name", "fake", "claudeModel", "timeoutMs"],
+  run: ["origin", "spec", "name", "fake", "claudeModel", "timeoutMs"],
   collect: ["repoKey", "name", "base", "index"],
   cleanup: ["repoKey", "name"],
 } satisfies { [C in RemoteCommand]: readonly (keyof RequestOf<C> & string)[] }

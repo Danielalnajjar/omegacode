@@ -166,7 +166,7 @@ const excludedFamilies = new Set(rawExclusions.map(normalizeFamily))
 const isExcluded = (entry) => excludedFamilies.has(entry.family) || excludedFamilies.has(normalizeFamily(entry.provider))
 
 let pool
-if (cfg.reviewers !== undefined) {
+if (cfg.reviewers != null) {
   if (!Array.isArray(cfg.reviewers) || cfg.reviewers.length === 0) {
     throw new Error(`cross-family-review: "reviewers" must be a non-empty array when provided`)
   }
@@ -314,7 +314,12 @@ const changeSummary = {
   diffFile: change.diffFile,
 }
 
+const reviewKey = (r) => `review:${JSON.stringify([r.name, r.provider, r.model, r.effort, r.claudeProfile ?? "", change.fingerprint])}`
+// A lift must not displace completed fallback seats while resuming synthesis.
+const completedSeat = r => reviewCompleted(reviewKey(r))
+if (cfg.reviewers == null) pool.sort((a, b) => Number(completedSeat(b)) - Number(completedSeat(a)))
 const reviews = []
+let held
 const failed = new Set()
 while (reviews.length < targetCount) {
   // Alternate routes for the same family may replace a failure, never fill two seats.
@@ -322,6 +327,12 @@ while (reviews.length < targetCount) {
   const batch = []
   for (const r of pool) {
     if (failed.has(r.name) || families.has(r.family)) continue
+    const pause = completedSeat(r) ? null : await providerHold(r.provider, r.model)
+    if (pause) {
+      held = pause
+      failed.add(r.name)
+      continue
+    }
     families.add(r.family)
     batch.push(r)
     if (families.size === targetCount) break
@@ -337,7 +348,7 @@ while (reviews.length < targetCount) {
         effort: r.effort,
         sandbox: "read-only",
         ...(r.claudeProfile ? { claudeProfile: r.claudeProfile } : {}),
-        key: `review:${JSON.stringify([r.name, r.provider, r.model, r.effort, r.claudeProfile ?? "", change.fingerprint])}`,
+        key: reviewKey(r),
         label: `review: ${r.name}`,
         phase: "Review",
         schema: REVIEW_SCHEMA,
@@ -371,6 +382,7 @@ while (reviews.length < targetCount) {
 }
 
 if (reviews.length < targetCount) {
+  if (held) throw held
   const reason = reviews.length === 0 ? "all reviewers failed" : `completed only ${reviews.length} of ${targetCount} reviews`
   throw new Error(`cross-family-review: ${reason}; failed: ${[...failed].join(", ")}`)
 }
@@ -469,7 +481,13 @@ let synthesis
 if (explicitSynth) {
   synthesis = await synthesize(explicitSynth)
 } else {
+  let synthHold
   for (const reviewer of reviews) {
+    const pause = await providerHold(reviewer.provider, reviewer.model)
+    if (pause) {
+      synthHold = pause
+      continue
+    }
     const [result] = await parallel([() => synthesize(reviewer)])
     if (result) {
       synthesis = result
@@ -477,6 +495,7 @@ if (explicitSynth) {
     }
     log(`warning: synthesis failed with ${reviewer.reviewer}`)
   }
+  if (!synthesis && synthHold) throw synthHold
 }
 if (!synthesis) throw new Error("cross-family-review: synthesis failed — no combined review")
 

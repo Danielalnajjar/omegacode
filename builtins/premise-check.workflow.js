@@ -150,8 +150,12 @@ const excludedFamilies = new Set(rawExclusions.map(normalizeFamily))
 const excludedProviders = new Set(rawExclusions.map((x) => x.toLowerCase()))
 const isExcluded = (entry) => excludedFamilies.has(entry.family) || excludedProviders.has(entry.provider.toLowerCase())
 
+// The plan and profiles are pinned by resume. Keep a completed challenge
+// even if a newly eligible family would otherwise move it to a later slot.
+const challengeKey = c => `challenge:${JSON.stringify([c.name, c.provider, c.model, c.effort])}`
+const completedSeat = c => reviewCompleted(challengeKey(c))
 let selected
-if (cfg.challengers !== undefined) {
+if (cfg.challengers != null) {
   if (!Array.isArray(cfg.challengers) || cfg.challengers.length === 0) {
     throw new Error(`premise-check: "challengers" must be a non-empty array when provided`)
   }
@@ -166,11 +170,18 @@ if (cfg.challengers !== undefined) {
   })
 } else {
   const eligible = DEFAULT_CHALLENGERS.filter((entry) => !isExcluded(entry))
+    .sort((a, b) => Number(completedSeat(b)) - Number(completedSeat(a)))
   // Pick at most one challenger per family so multi-challenger panels remain cross-family.
   const picked = []
+  let held
   const usedFamilies = new Set()
   for (const entry of eligible) {
     if (usedFamilies.has(entry.family)) continue
+    const pause = completedSeat(entry) ? null : await providerHold(entry.provider, entry.model)
+    if (pause) {
+      held = pause
+      continue
+    }
     usedFamilies.add(entry.family)
     picked.push({
       ...entry,
@@ -178,6 +189,7 @@ if (cfg.challengers !== undefined) {
     })
     if (picked.length === count) break
   }
+  if (picked.length < count && held) throw held
   if (picked.length === 0) {
     throw new Error(
       `premise-check: exclusions (${rawExclusions.join(", ") || "none"}) left no eligible challengers; loosen exclusions or supply "challengers"`,
@@ -256,6 +268,7 @@ const rawChallenges = await parallel(
       model: c.model,
       effort: c.effort,
       ...(c.claudeProfile ? { claudeProfile: c.claudeProfile } : {}),
+      key: challengeKey(c),
       label: `challenge: ${c.name}`,
       phase: "Challenge",
       schema: CHALLENGE_SCHEMA,

@@ -183,8 +183,9 @@ export class MuseWorker implements Worker {
       args.push("--output-schema", schemaPath)
     }
     let terminal: { type: string; payload: Record<string, unknown> } | undefined
+    await opts.ctx.gate?.check(spec, opts.ctx.signal)
     const run = runJsonlSubprocess({
-      provider: PROVIDER, bin: this.bin, args, cwd: spec.cwd, env: opts.env,
+      provider: PROVIDER, bin: this.bin, args, cwd: spec.cwd, env: { ...opts.env, ...opts.ctx.gate?.environment() },
       signal: opts.ctx.signal, spawnProcess: this.spawnProcess, stallTimeoutMs: this.stallTimeoutMs,
       onValue: (value) => {
         if (!isObject(value) || !isObject(value.payload)) return

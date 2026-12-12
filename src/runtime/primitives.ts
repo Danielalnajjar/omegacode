@@ -29,6 +29,7 @@ import { MUSE_EXECUTION_PROFILE_NAMES } from "../worker/muse-profile.js"
 import { withRetry } from "../worker/errors.js"
 import { stripNullOptionals, validate } from "../worker/schema.js"
 import { GitDiffError, resolveGitDiff } from "./git-diff.js"
+import { providerHeld, type ProviderGate } from "./provider-gate.js"
 import { Journal, type LoadedJournal } from "./journal.js"
 import { branchKey, chainKey, explicitKey, keyedSpec, ROOT_KEY } from "./keys.js"
 import type { EventSink } from "./events.js"
@@ -97,6 +98,7 @@ export interface StartCriticalAgent {
 }
 
 export interface RuntimeOpts {
+  gate?: ProviderGate
   runId: string
   defaults: RunDefaults
   factory: WorkerFactory
@@ -170,6 +172,7 @@ export class Runtime {
   // In-flight agent() promises so the run loop can await settlement and a fire-and-forget agent()
   // (launched without `await`) can't turn into an unhandledRejection crash after "completed".
   private readonly inFlight = new Set<Promise<unknown>>()
+  hold?: AgentError
   totalUsage = emptyUsage()
 
   constructor(private readonly o: RuntimeOpts) {
@@ -199,6 +202,17 @@ export class Runtime {
     })
     return {
       agent: this.agent.bind(this) as WorkflowGlobals["agent"],
+      reviewCompleted: key => this.o.loaded.results.get(explicitKey(key))?.status === "completed",
+      providerHold: async (provider, model) => {
+        try {
+          await this.o.gate?.check({ provider, model }, this.o.signal)
+          return null
+        } catch (err) {
+          if (!providerHeld(err)) throw err
+          this.log(err.message)
+          return err
+        }
+      },
       parallel: this.parallel.bind(this),
       pipeline: this.pipeline.bind(this),
       phase: this.phase.bind(this),
@@ -311,6 +325,7 @@ export class Runtime {
     // Provider included: an unknown provider would otherwise only fail at the factory — and not
     // at all under --fake, where it silently routes to the FakeWorker.
     checkSpecEnum("provider", spec.provider)
+    if (spec.model !== undefined && typeof spec.model !== "string") throw new WorkflowError("model must be a string")
     checkSpecEnum("sandbox", spec.sandbox)
     checkSpecEnum("effort", spec.effort)
     checkSpecEnum("approval", spec.approval)
@@ -394,6 +409,7 @@ export class Runtime {
     const done = () => this.inFlight.delete(p)
     p.then(done, (error) => {
       done()
+      if (providerHeld(error)) this.hold ??= error
       if (startup && !isControlFlow(error)) {
         startup.failed = true
         observeStartup?.(startup)
@@ -570,6 +586,8 @@ export class Runtime {
       // Tracked so the post-teardown worktree event (below) can re-state the right terminal state.
       let succeeded = false
       try {
+        const gate = this.o.gate
+        if (gate?.origin) await withinDeadline(gate.check(runSpec, agentAbort.signal))
         if (isolated && !machine) {
           const setup = this.setupWorktree(runSpec, isolated, index, Boolean(opts?.worktree))
           try {
@@ -614,6 +632,7 @@ export class Runtime {
           this.o.onProviderProgress?.(index)
         }
         const workerCtx = {
+          gate,
           signal: agentAbort.signal,
           onProgress: (e: WorkerProgress) => {
             if (agentAbort.signal.aborted) return
@@ -694,10 +713,13 @@ export class Runtime {
         if (runSpec.claudeProfile !== undefined && !prepared) {
           throw new AgentError({ provider: runSpec.provider, code: "claude_profile_unavailable", message: `Claude profile ${runSpec.claudeProfile} cannot be prepared by this worker; no fallback occurred` })
         }
-        const runAttempt = prepared ?? ((attemptSpec: AgentSpec, attemptContext: typeof workerCtx) => worker.runAgent(attemptSpec, attemptContext))
+        const runAttempt = async (attemptSpec: AgentSpec) => {
+          if (gate?.origin) await gate.check(attemptSpec, agentAbort.signal, true)
+          return prepared ? prepared(attemptSpec, workerCtx) : worker.runAgent(attemptSpec, workerCtx)
+        }
         // Wrap the worker call in withRetry so a retryable AgentError (429/overload) backs off
         // instead of killing the agent and usually the whole run.
-        let result = await withinDeadline(withRetry(() => runAttempt(runSpec, workerCtx), agentAbort.signal, {
+        let result = await withinDeadline(withRetry(() => runAttempt(runSpec), agentAbort.signal, {
           beforeProviderProgress: (failure) => {
             if (hasProviderUsage(failure.usage)) noteProviderProgress()
             return !sawProviderProgress
@@ -720,7 +742,7 @@ export class Runtime {
               ...runSpec,
               instructions: `${runSpec.instructions ?? ""}\n\nYour previous response did not match the required JSON schema (${err.message}). Respond again with ONLY a JSON value that exactly matches the schema.`.trim(),
             }
-            result = await withinDeadline(withRetry(() => runAttempt(corrective, workerCtx), agentAbort.signal, {
+            result = await withinDeadline(withRetry(() => runAttempt(corrective), agentAbort.signal, {
               onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
                 if (error.usage) attemptUsage = addUsage(attemptUsage, error.usage)
                 this.o.events.emit({ type: "log", message: `[${label}] corrective retry after ${error.code} (attempt ${attempt}/${maxAttempts}, backoff ${delayMs}ms): ${error.message}` })
@@ -1065,7 +1087,7 @@ function isProviderProgress(event: WorkerProgress): boolean {
 }
 
 function isControlFlow(err: unknown): boolean {
-  return err instanceof AgentInterrupted || (err instanceof WorkflowError && !(err instanceof AgentFailedError))
+  return providerHeld(err) || err instanceof AgentInterrupted || (err instanceof WorkflowError && !(err instanceof AgentFailedError))
 }
 
 function isStructuredOutputFailure(err: WorkflowError): boolean {

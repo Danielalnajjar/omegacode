@@ -215,6 +215,9 @@ export interface GitDiffOptions {
 
 /** The injected globals available inside a workflow file. */
 export interface WorkflowGlobals {
+  /** Advisory only: ordered review panels can skip a held candidate before filling a seat. */
+  providerHold?: (provider: ProviderId, model: string) => Promise<Error | null>
+  reviewCompleted?: (key: string) => boolean
   agent: <T = string>(prompt: string, opts?: AgentOpts) => Promise<T>
   parallel: <T>(thunks: Array<() => Promise<T>>) => Promise<T[]>
   pipeline: (items: unknown[], ...stages: PipelineStage[]) => Promise<unknown[]>

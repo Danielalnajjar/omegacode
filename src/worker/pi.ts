@@ -244,6 +244,7 @@ export class PiWorker implements Worker {
       }
     }
 
+    await ctx.gate?.check(spec, ctx.signal)
     const exit = await runJsonlSubprocess({
       provider: PROVIDER,
       bin: this.bin,
@@ -253,7 +254,7 @@ export class PiWorker implements Worker {
       // dir (~/.pi/agent/auth.json), so a scratch PI_CODING_AGENT_DIR would break every run.
       // --no-session keeps run state out of the user's session history; only the --version
       // probe (which needs no auth) gets the scratch-dir treatment.
-      env: process.env,
+      env: { ...process.env, ...ctx.gate?.environment() },
       stdin: prompt,
       signal: ctx.signal,
       stallTimeoutMs: this.stallTimeoutMs,

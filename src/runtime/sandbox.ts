@@ -233,6 +233,8 @@ export async function runInSandbox(opts: RunInSandboxOptions): Promise<unknown> 
   if (opts.signal?.aborted) throw new WorkflowAbortedError()
   const sandbox: Record<string, unknown> = {
     agent: opts.globals.agent,
+    reviewCompleted: opts.globals.reviewCompleted ?? (() => false),
+    providerHold: opts.globals.providerHold ?? (async () => null),
     parallel: opts.globals.parallel,
     pipeline: opts.globals.pipeline,
     phase: opts.globals.phase,

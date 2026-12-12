@@ -307,12 +307,13 @@ export class GrokWorker implements Worker {
     }
 
     try {
+      await ctx.gate?.check(spec, ctx.signal)
       const exit = await runJsonlSubprocess({
         provider: PROVIDER,
         bin: launch.bin,
         args,
         cwd: spec.cwd,
-        env: launch.env,
+        env: { ...launch.env, ...ctx.gate?.environment() },
         signal: ctx.signal,
         stallTimeoutMs: this.stallTimeoutMs,
         spawnProcess: this.spawnProcess,

@@ -8,6 +8,7 @@ import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { promisify } from "node:util"
+import { parseOrigin, ProviderGate } from "../runtime/provider-gate.js"
 import { dataRoot } from "../runtime/journal.js"
 import { DefaultWorkerFactory } from "../worker/factory.js"
 import { AgentError, AgentInterrupted, type WorkerFactory, type WorkerProgress } from "../worker/index.js"
@@ -489,10 +490,12 @@ function notUnderstood(what: string): HelperError {
 async function runTurn(req: RunRequest, abort: AbortController, send: (line: ReplyBody) => void, makeFactory: RemoteFactory): Promise<RunReply> {
   checkRunRequest(req)
   const spec = req.spec
+  const gate = new ProviderGate(parseOrigin(req.origin), crewIds => send({ t: "progress", e: { kind: "origin", crewIds } }))
   const factory = makeFactory(req)
   try {
     const worker = factory.get(spec.provider, spec.serviceTier, spec.codexExecutionProfile)
     const ctx = {
+      gate,
       signal: abort.signal,
       onProgress: (e: WorkerProgress) => send({ t: "progress", e }),
     }
@@ -501,6 +504,7 @@ async function runTurn(req: RunRequest, abort: AbortController, send: (line: Rep
       if (!worker.prepareAgentCall) throw new AgentError({ provider: spec.provider, code: "claude_profile_unavailable", message: `Claude profile ${spec.claudeProfile} cannot be prepared by this worker; no fallback occurred` })
       call = await worker.prepareAgentCall(spec, ctx)
     }
+    await gate.check(spec, ctx.signal, true)
     return { result: await call(spec, ctx) }
   } finally {
     await factory.shutdownAll()

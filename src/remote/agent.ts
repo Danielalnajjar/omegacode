@@ -276,6 +276,7 @@ export class RemoteWorker implements Worker {
         command: "run",
         request: {
           spec,
+          origin: ctx.gate?.origin ?? null,
           name: this.o.name,
           fake: this.o.fake,
           ...(this.o.claudeModel ? { claudeModel: this.o.claudeModel } : {}),
@@ -283,7 +284,10 @@ export class RemoteWorker implements Worker {
         },
         signal: ctx.signal,
         abortGraceMs: RUN_ABORT_GRACE_MS,
-        onProgress: ctx.onProgress,
+        onProgress: e => {
+          if (e.kind === "origin") ctx.gate?.carry(e.crewIds)
+          else ctx.onProgress(e)
+        },
       })) as RunReply
       if (!reply?.result || typeof reply.result.text !== "string") {
         throw new AgentError({ provider: this.id, code: "remote_protocol", message: `${this.o.machine.label} returned a malformed agent result` })

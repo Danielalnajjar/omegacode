@@ -21,6 +21,8 @@ import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { DEFAULTS, type AgentSpec, type Effort } from "../src/dsl/types.js"
 import { Journal } from "../src/runtime/journal.ts"
+import { ProviderGate } from "../src/runtime/provider-gate.ts"
+import { crewFixture } from "./crew-fixture.ts"
 import { Runtime } from "../src/runtime/primitives.ts"
 import { AntigravityAcpWorker, evaluatePermissionDecision, sandboxToMode } from "../src/worker/antigravity-acp.ts"
 import {
@@ -997,4 +999,17 @@ test("background edge cases (perm during wait, duplicate terminal dedup, exit/ti
   })
   assert.equal(process.env.OMEGA_SET_ENV_PROBE, undefined)
   assert.equal(process.env.PATH, beforePath)
+})
+
+test("Crew rechecks before a second profile can launch after auth fallback", posixOnly, async t => {
+  const { worker, spec, logs, dir, setEnv } = setup(t, {
+    extraProfiles: [{ label: "secondary", signedIn: true }],
+    env: { FAKE_AGY_AUTH_FAIL_PROFILE: "default" },
+  })
+  const crew = crewFixture(dir)
+  crew.set("after-launch")
+  setEnv("BB_CLI", crew.env.BB_CLI)
+  const gate = new ProviderGate({ threadIds: [crew.env.BB_THREAD_ID], crewIds: [] }, () => {})
+  await assert.rejects(worker.runAgent(spec, { signal: new AbortController().signal, onProgress() {}, gate }), { code: "provider_held" })
+  assert.equal(logs().filter(e => e.type === "launch").length, 1)
 })

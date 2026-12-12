@@ -222,8 +222,10 @@ export class AntigravityAcpWorker implements Worker {
     ctx: WorkerContext,
   ): Promise<AgentResult> {
     const bin = this.opts.bin ?? process.env.AGY_BIN ?? "agy"
+    await ctx.gate?.check(spec, ctx.signal)
     await this.ensureVersion(bin, ctx.signal)
     const home = this.opts.homeDir ?? homedir()
+    await ctx.gate?.check(spec, ctx.signal)
     const candidates = await this.selectCandidateProfiles(bin, home, requestedModel, cwd, ctx.signal)
     const tried = new Set<string>()
     let lastError: unknown
@@ -234,6 +236,7 @@ export class AntigravityAcpWorker implements Worker {
       tried.add(profile.label)
       if (ctx.signal.aborted) throw new AgentInterrupted()
 
+      await ctx.gate?.check(spec, ctx.signal)
       let geminiDir: string | undefined
       try {
         geminiDir = syncAntigravityGeminiDir(profile, {
@@ -336,6 +339,7 @@ export class AntigravityAcpWorker implements Worker {
     const args = geminiDir ? ["acp", "--gemini-dir", geminiDir] : ["acp"]
     const env: NodeJS.ProcessEnv = {
       ...sanitizeAntigravitySpawnEnv(process.env),
+      ...ctx.gate?.environment(),
       GEMINI_HOME: profile.fileTokens && geminiDir ? geminiDir : join(home, ".gemini"),
       ...antigravityProfileEnv(profile, "session"),
     }
@@ -644,6 +648,7 @@ export class AntigravityAcpWorker implements Worker {
       let nextPrompt = buildPrompt(spec, !supportsSystemPromptAppend)
 
       for (;;) {
+        await ctx.gate?.check(spec, ctx.signal)
         prompting = true
         const result = asRecord(await client.request("session/prompt", {
           sessionId,

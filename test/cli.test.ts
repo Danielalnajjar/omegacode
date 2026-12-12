@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url"
 import { after, before, describe, test } from "node:test"
 
 import { parseArgs, resolveModelFlag, UsageError, isUserFacingError, browserOpenCommand, openBrowser, linkSkill } from "../src/cli.ts"
+import { crewFixture } from "./crew-fixture.ts"
 import { MODELS } from "../src/dsl/models.ts"
 import { WorkflowSyntaxError } from "../src/runtime/sandbox.ts"
 import { WorkflowError } from "../src/runtime/primitives.ts"
@@ -535,8 +536,10 @@ describe("CLI end-to-end (--fake)", () => {
 
   // Regression: new provider ids must round-trip through CLI admission.
   test("subprocess providers are accepted by --provider (fake round-trip)", async () => {
+    const crew = crewFixture(home)
+    crew.set("open", [])
     for (const provider of PROVIDER_IDS) {
-      const r = await runCli(["run", wf, "--provider", provider, "--model", "openrouter/foo/bar", "--fake", "--no-serve", "--json"], { OMEGACODE_HOME: home })
+      const r = await runCli(["run", wf, "--provider", provider, "--model", "openrouter/foo/bar", "--fake", "--no-serve", "--json"], { OMEGACODE_HOME: home, ...crew.env })
       assert.equal(r.code, 0, `stderr=${r.stderr}`)
       assert.equal(JSON.parse(r.stdout).status, "completed")
     }

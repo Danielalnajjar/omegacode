@@ -618,6 +618,9 @@ export class CodexWorker implements Worker {
     try {
       startResult = await this.threadStartSemaphore.run(async () => {
         if (ctx.signal.aborted) throw new AgentInterrupted()
+        await ctx.gate?.check(spec, ctx.signal)
+        const origin = ctx.gate?.environment().OMEGACODE_BB_ORIGIN
+        if (origin) startParams.config["shell_environment_policy.set.OMEGACODE_BB_ORIGIN"] = origin
         return await this.request("thread/start", startParams)
       })
     } catch (err) {
@@ -951,7 +954,7 @@ export class CodexWorker implements Worker {
   }
 
   /** Run one codex turn on an existing thread; resolves on turn completion. */
-  private runTurn(
+  private async runTurn(
     ctx: WorkerContext,
     sandbox: AgentSpec["sandbox"],
     cwd: string,
@@ -960,6 +963,7 @@ export class CodexWorker implements Worker {
     seedUsage?: AgentUsage,
     requiredChildRole?: string,
   ): Promise<AgentResult> {
+    await ctx.gate?.check({ provider: PROVIDER, model: turnParams.model }, ctx.signal)
     const { threadId } = turnParams
     const proof = this.childRoleProofs.get(threadId)
     let onAbort: (() => void) | undefined

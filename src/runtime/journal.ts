@@ -5,8 +5,10 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, write
 import { dirname, join } from "node:path"
 import { homedir } from "node:os"
 import type { AgentStatus, AgentUsage, Effort, ProviderId } from "../dsl/types.js"
+import type { DispatchOrigin } from "./provider-gate.js"
 
 export interface JournalMeta {
+  origin?: DispatchOrigin
   type: "meta"
   fake?: boolean
   runId: string
@@ -59,9 +61,10 @@ export interface JournalResult {
   claudeProfileLabel?: string
 }
 
-export type JournalEntry = JournalMeta | JournalStarted | JournalResult
+export type JournalEntry = { type: "origin"; origin: DispatchOrigin } | JournalMeta | JournalStarted | JournalResult
 
 export interface LoadedJournal {
+  origin?: DispatchOrigin
   meta?: JournalMeta
   /** key -> result (last one wins on duplicates). Only `completed` results are replayable. */
   results: Map<string, JournalResult>
@@ -156,7 +159,10 @@ export class Journal {
       } catch {
         continue // skip unparseable / torn line
       }
-      if (entry.type === "meta") out.meta = entry
+      if (entry.type === "meta") {
+        out.meta = entry
+        out.origin = entry.origin
+      } else if (entry.type === "origin") out.origin = entry.origin
       else if (entry.type === "result") out.results.set(entry.key, entry)
       if ((entry.type === "started" || entry.type === "result") && typeof entry.index === "number") {
         out.indexByKey.set(entry.key, entry.index)

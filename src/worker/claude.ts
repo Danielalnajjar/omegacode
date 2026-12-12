@@ -230,6 +230,8 @@ export class ClaudeWorker implements Worker {
       let lastUsageId: string | undefined
       let streamUsage = emptyUsage()
       const runQuery = this.opts.queryFn ?? query
+      await ctx.gate?.check({ provider: spec.provider, model: options.model }, ctx.signal)
+      Object.assign(options.env!, ctx.gate?.environment())
       stream = runQuery({ prompt: spec.prompt, options })[Symbol.asyncIterator]()
       const stallTimeoutMs = this.opts.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS
       while (true) {

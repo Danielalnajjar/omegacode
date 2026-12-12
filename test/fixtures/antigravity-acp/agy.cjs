@@ -300,7 +300,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         update({ sessionUpdate: "tool_call", toolCallId: "open_max", kind: "execute", title: "sleep 10", status: "in_progress" })
         return reply({ stopReason: "max_tokens" })
       }
-      if (scenario === "permissions") {
+      if (scenario === "permissions" || scenario === "permissions-empty") {
         const probes = JSON.parse(process.env.FAKE_AGY_PERM_PROBES || "[]")
         void Promise.all(
           probes.map((probe, idx) => new Promise((resolve) => {
@@ -325,7 +325,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
             })
           })),
         ).then((outcomes) => {
-          textChunk(JSON.stringify({ mode, model, effort, outcomes }))
+          if (scenario === "permissions") textChunk(JSON.stringify({ mode, model, effort, outcomes }))
           reply({ stopReason: "end_turn" })
         })
         return

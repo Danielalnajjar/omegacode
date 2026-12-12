@@ -1,4 +1,4 @@
-// Built-in: blind multi-family code review with synthesis across surviving reviewers.
+// Built-in: blind multi-family code review with synthesis across a complete panel.
 // Defaults follow shared/routes/routes.json review/second-opinion ordering (Codex, Gemini, Muse,
 // Claude, Grok). Callers can exclude author/prior reviewer families or override reviewers/count.
 // Run with: omegacode run cross-family-review [--args '{"target": "<ref range|commit|path>", "authorFamily": "codex", "count": 2}']
@@ -31,7 +31,7 @@ const PROVIDER_DEFAULTS = {
   muse: { family: "muse", name: "Muse", model: models.museEmber, effort: "xhigh" },
   "claude-code": { family: "claude", name: "Claude", model: models.opus, effort: "high" },
   "acp-cursor": { family: "grok", name: "Grok", model: models.grok, effort: "high" },
-  grok: { family: "grok", name: "Grok", model: models.grok, effort: "high" },
+  grok: { family: "grok", name: "Grok", model: models.grokBuildFast, effort: "high" },
 }
 
 const DEFAULT_PANEL = ["codex", "acp-antigravity", "muse", "claude-code", "acp-cursor"].map((provider) => ({
@@ -41,7 +41,7 @@ const DEFAULT_PANEL = ["codex", "acp-antigravity", "muse", "claude-code", "acp-c
 
 const normalizeFamily = (raw) => {
   const token = String(raw || "").trim().toLowerCase()
-  if (token === "codex" || token === "openai") return "codex"
+  if (token === "codex" || token === "openai" || token === "gpt") return "codex"
   if (token === "gemini" || token === "acp-antigravity" || token === "antigravity") return "gemini"
   if (token === "muse") return "muse"
   if (token === "claude" || token === "claude-code" || token === "anthropic") return "claude"
@@ -85,11 +85,13 @@ const resolveSpec = (input, topClaudeProfile, defaultEffort, fallbackLabel) => {
           return input.effort.trim()
         })()
       : defaultEffort ?? defaults?.effort ?? "high"
-  const name =
-    typeof input.name === "string" && input.name.trim() ? input.name.trim() : defaults?.name ?? provider
+  // ACP catalogs can offer another family's models (e.g. Claude through Antigravity).
+  const family = normalizeFamily(model.match(/(?:^|\/)(gpt|claude|gemini|muse|grok)-/i)?.[1] ?? provider)
+  const defaultName = defaults && family !== defaults.family ? model : defaults?.name ?? provider
+  const name = typeof input.name === "string" && input.name.trim() ? input.name.trim() : defaultName
   const profile = cleanProfile(input.claudeProfile) ?? topClaudeProfile
   return {
-    family: normalizeFamily(provider),
+    family,
     name,
     provider,
     model,
@@ -161,11 +163,9 @@ const rawExclusions = [
   ...normalizeStringList(cfg.skipProviders, "skipProviders"),
 ]
 const excludedFamilies = new Set(rawExclusions.map(normalizeFamily))
-const excludedProviders = new Set(rawExclusions.map((x) => x.toLowerCase()))
-const isExcluded = (entry) => excludedFamilies.has(entry.family) || excludedProviders.has(entry.provider.toLowerCase())
+const isExcluded = (entry) => excludedFamilies.has(entry.family) || excludedFamilies.has(normalizeFamily(entry.provider))
 
 let pool
-let targetCount
 if (cfg.reviewers !== undefined) {
   if (!Array.isArray(cfg.reviewers) || cfg.reviewers.length === 0) {
     throw new Error(`cross-family-review: "reviewers" must be a non-empty array when provided`)
@@ -179,10 +179,6 @@ if (cfg.reviewers !== undefined) {
     }
     return spec
   })
-  if (cfg.count !== undefined && pool.length < count) {
-    log(`warning: requested ${count} reviewers, only ${pool.length} supplied`)
-  }
-  targetCount = cfg.count === undefined ? pool.length : Math.min(count, pool.length)
 } else {
   const eligible = DEFAULT_PANEL.filter((entry) => !isExcluded(entry))
   if (eligible.length === 0) {
@@ -190,14 +186,15 @@ if (cfg.reviewers !== undefined) {
       `cross-family-review: exclusions (${rawExclusions.join(", ") || "none"}) left no eligible reviewers; loosen exclusions or supply "reviewers"`,
     )
   }
-  if (eligible.length < count) {
-    log(`warning: requested ${count} reviewers, only ${eligible.length} eligible remain after exclusions`)
-  }
   pool = eligible.map((entry) => ({
     ...entry,
     ...(entry.provider === "claude-code" && topClaudeProfile ? { claudeProfile: topClaudeProfile } : {}),
   }))
-  targetCount = Math.min(count, pool.length)
+}
+const targetCount = cfg.reviewers && cfg.count === undefined ? pool.length : count
+const eligibleFamilies = new Set(pool.map((r) => r.family)).size
+if (eligibleFamilies < targetCount) {
+  throw new Error(`cross-family-review: requested ${targetCount} distinct reviewer families, only ${eligibleFamilies} eligible`)
 }
 
 // Disambiguate duplicate reviewer names globally so SYNTHESIS_SCHEMA foundBy enums never collide.
@@ -219,6 +216,15 @@ if (explicitSynth && isExcluded(explicitSynth)) {
   throw new Error(
     `cross-family-review: synthesizer "${explicitSynth.name}" (${explicitSynth.provider}) conflicts with exclusions (${rawExclusions.join(", ")})`,
   )
+}
+
+phase("Review")
+
+// Resolve once, including the complete manifest even for changes over the normal file-list cap.
+const change = await gitDiff({ target: explicitTarget, listAllFiles: true })
+const changedPaths = change.files.map((f) => f.path)
+if (!changedPaths.length || changedPaths.length !== change.fileCount) {
+  throw new Error("cross-family-review: missing or incomplete file list for the change")
 }
 
 const REVIEW_SCHEMA = {
@@ -249,34 +255,27 @@ const REVIEW_SCHEMA = {
 
 const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3 }
 
-phase("Review")
-
 const focusBlock = focus ? "\nReview focus / context:\n" + focus + "\n" : ""
 
-// Resolved once by the host, deterministically; throws (failing the run) if nothing can be resolved
-// or the change is empty.
-const change = await gitDiff(explicitTarget ? { target: explicitTarget } : {})
-
-const fileList = (change.files || [])
+const fileList = change.files
   .map((f) => (change.kind === "diff" ? "- " + f.path + " (+" + f.additions + " -" + f.deletions + ")" : "- " + f.path))
   .join("\n")
-const moreFiles = change.fileCount > change.files.length ? "\n- … and " + (change.fileCount - change.files.length) + " more files" : ""
 const stats = change.fileCount + " files, +" + change.additions + " -" + change.deletions
 
 let changeBlock
 if (change.kind === "path") {
   changeBlock =
     "The target is a file or directory, not a diff: " + change.label + ". Read every file under it (" +
-    change.fileCount + " tracked files):\n" + fileList + moreFiles
+    change.fileCount + " tracked files):\n" + fileList
 } else if (change.diff !== null) {
   changeBlock =
     "The change under review is " + change.label + ": " + stats + ". It was computed for you; do not run git " +
-    "to find it. The complete diff follows.\n\n<diff>\n" + change.diff + "\n</diff>"
+    "to find it. Changed files:\n" + fileList + "\n\nThe complete diff follows.\n\n<diff>\n" + change.diff + "\n</diff>"
 } else {
   changeBlock =
     "The change under review is " + change.label + ": " + stats + ", " + change.bytes + " bytes — too large to " +
     "inline. It was computed for you; do not run git to find it. The complete diff is in the file " +
-    change.diffFile + "; read all of it (in chunks if needed) before judging. Changed files:\n" + fileList + moreFiles
+    change.diffFile + "; read all of it (in chunks if needed) before judging. Changed files:\n" + fileList
 }
 
 const reviewPrompt =
@@ -289,16 +288,20 @@ const reviewPrompt =
   "report issues you can point to in the code — no speculation, no style nits. Also give an " +
   "overall assessment (2-4 sentences) and verdict (approve|needs-changes|comment).\n\n" +
   "Also attest what you read. Set diffRead to \"read\" only if you read the entire change above, and list " +
-  "in filesRead the changed files you examined. If you could not read it (no file access, missing file, " +
+  "in filesRead every file you examined using its repository-relative path (use the new path for renames). " +
+  "If you could not read it (no file access, missing file, " +
   "truncated), set diffRead to \"could_not_read\" and say why in unreadableReason; do not guess at a verdict " +
   "for a change you did not read."
 
 // A reviewer that did not read the change must not read as a clean review.
 const unreadableReason = (res) => {
   if (res.diffRead !== "read") return res.unreadableReason || "reported it could not read the change"
-  if (change.kind === "diff" && (!Array.isArray(res.filesRead) || res.filesRead.length === 0)) {
-    return "claimed to have read the diff but listed no files it examined"
+  if (!Array.isArray(res.filesRead) || res.filesRead.length === 0) {
+    return "claimed to have read the change but listed no files it examined"
   }
+  const read = new Set(res.filesRead.map((path) => path.replace(/^\.\//, "")))
+  const missing = changedPaths.find((path) => !read.has(path))
+  if (missing) return "did not list " + missing + " in filesRead"
   return null
 }
 const changeSummary = {
@@ -310,14 +313,21 @@ const changeSummary = {
   bytes: change.bytes,
   diffFile: change.diffFile,
 }
-const changeFingerprint = [change.kind, change.label, change.fileCount, change.additions, change.deletions, change.bytes].join(":")
 
 const reviews = []
-let cursor = 0
-while (reviews.length < targetCount && cursor < pool.length) {
-  const prefix = cursor === 0 ? "reviewing" : "falling back on"
-  const batch = pool.slice(cursor, cursor + (targetCount - reviews.length))
-  cursor += batch.length
+const failed = new Set()
+while (reviews.length < targetCount) {
+  // Alternate routes for the same family may replace a failure, never fill two seats.
+  const families = new Set(reviews.map((r) => r.family))
+  const batch = []
+  for (const r of pool) {
+    if (failed.has(r.name) || families.has(r.family)) continue
+    families.add(r.family)
+    batch.push(r)
+    if (families.size === targetCount) break
+  }
+  if (families.size < targetCount) break
+  const prefix = failed.size === 0 ? "reviewing" : "falling back on"
   log(`${prefix} ${target} with ${batch.map((r) => `${r.name} (${r.provider}/${r.model})`).join(", ")}`)
   const wave = await parallel(
     batch.map((r) => () =>
@@ -325,15 +335,19 @@ while (reviews.length < targetCount && cursor < pool.length) {
         provider: r.provider,
         model: r.model,
         effort: r.effort,
+        sandbox: "read-only",
         ...(r.claudeProfile ? { claudeProfile: r.claudeProfile } : {}),
-        key: `review:${JSON.stringify([r.name, r.provider, r.model, r.effort, r.claudeProfile ?? "", changeFingerprint])}`,
+        key: `review:${JSON.stringify([r.name, r.provider, r.model, r.effort, r.claudeProfile ?? "", change.fingerprint])}`,
         label: `review: ${r.name}`,
         phase: "Review",
         schema: REVIEW_SCHEMA,
       }).then((res) => ({
         reviewer: r.name,
+        family: r.family,
         provider: r.provider,
         model: r.model,
+        // Antigravity model variants can pin the effort. Reuse the known-working pair.
+        effort: r.provider === "acp-antigravity" ? r.effort : "medium",
         claudeProfile: r.claudeProfile,
         verdict: res.verdict,
         assessment: res.assessment,
@@ -350,15 +364,17 @@ while (reviews.length < targetCount && cursor < pool.length) {
         " — refusing to report a review of a change the reviewer could not read",
     )
   }
-  for (const r of wave) {
+  for (const [i, r] of wave.entries()) {
     if (r) reviews.push(r)
+    else failed.add(batch[i].name)
   }
 }
 
-if (reviews.length === 0) throw new Error("all reviewers failed — nothing to report")
-
-const missing = pool.slice(0, cursor).filter((s) => !reviews.some((r) => r.reviewer === s.name)).map((s) => s.name)
-if (missing.length > 0) log(`warning: reviewer(s) failed: ${missing.join(", ")}`)
+if (reviews.length < targetCount) {
+  const reason = reviews.length === 0 ? "all reviewers failed" : `completed only ${reviews.length} of ${targetCount} reviews`
+  throw new Error(`cross-family-review: ${reason}; failed: ${[...failed].join(", ")}`)
+}
+if (failed.size) log(`warning: reviewer(s) failed: ${[...failed].join(", ")}`)
 for (const r of reviews) log(`${r.reviewer}: ${r.verdict}, ${r.findings.length} finding(s)`)
 
 if (reviews.length === 1) {
@@ -393,12 +409,6 @@ if (reviews.length === 1) {
 }
 
 phase("Synthesize")
-const synthSource = explicitSynth ?? {
-  provider: reviews[0].provider,
-  model: reviews[0].model,
-  effort: "medium",
-  ...(reviews[0].claudeProfile ? { claudeProfile: reviews[0].claudeProfile } : {}),
-}
 
 const SYNTHESIS_SCHEMA = {
   type: "object",
@@ -424,9 +434,9 @@ const SYNTHESIS_SCHEMA = {
   },
 }
 
-const synthesis = await agent(
+const synthesize = (synthSource) => agent(
   `You are synthesizing ${reviews.length} independent full code reviews of ${target}, each from a ` +
-    `different reviewer. Merge them into one picture:\n` +
+    `different reviewer. Review input SHA-256: ${change.fingerprint}. Merge them into one picture:\n` +
     `1. Match findings that describe the same underlying issue — even when worded differently or ` +
     `pointing at slightly different lines — and merge them into one finding with foundBy listing ` +
     `every reviewer that caught it. Consensus findings are highest confidence; rank them first, ` +
@@ -445,12 +455,30 @@ const synthesis = await agent(
     provider: synthSource.provider,
     model: synthSource.model,
     effort: synthSource.effort,
+    sandbox: "read-only",
     ...(synthSource.claudeProfile ? { claudeProfile: synthSource.claudeProfile } : {}),
     label: "synthesize",
     phase: "Synthesize",
     schema: SYNTHESIS_SCHEMA,
   },
 )
+
+// A pinned synthesizer is mandatory. Otherwise try only the reviewers that read the change.
+// parallel converts ordinary worker failures to null without swallowing cancellation or limits.
+let synthesis
+if (explicitSynth) {
+  synthesis = await synthesize(explicitSynth)
+} else {
+  for (const reviewer of reviews) {
+    const [result] = await parallel([() => synthesize(reviewer)])
+    if (result) {
+      synthesis = result
+      break
+    }
+    log(`warning: synthesis failed with ${reviewer.reviewer}`)
+  }
+}
+if (!synthesis) throw new Error("cross-family-review: synthesis failed — no combined review")
 
 const findings = (synthesis.findings || [])
   .slice()

@@ -104,9 +104,11 @@ declare global {
   interface OmegacodeGitDiff {
     /** "diff": a change set; "path": the target is a file or directory to read, with no diff. */
     kind: "diff" | "path"
+    /** SHA-256 of the patch or tracked path state, for content-sensitive replay. */
+    fingerprint: string
     /** What the change is, in words. */
     label: string
-    /** Changed files (or tracked files under the path), capped at 300. */
+    /** Changed files or tracked files under the path, capped at 300 unless listAllFiles is set. */
     files: OmegacodeGitDiffFile[]
     fileCount: number
     additions: number
@@ -122,7 +124,7 @@ declare global {
    *  terminal still judge the real diff. `target`: ref range, commit, or path; omit for the current
    *  branch against the default branch plus uncommitted changes. Throws when it cannot resolve or the
    *  change is empty. */
-  function gitDiff(opts?: { target?: string; maxInlineBytes?: number }): Promise<OmegacodeGitDiff>
+  function gitDiff(opts?: { target?: string; maxInlineBytes?: number; listAllFiles?: boolean }): Promise<OmegacodeGitDiff>
 
   /** Journal-seeded clock (use instead of Date.now(), which throws). */
   function now(): number

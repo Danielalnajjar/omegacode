@@ -47,35 +47,42 @@ async function defaultBranchRef(cwd: string): Promise<string> {
   throw new GitDiffError("cannot find the repository's default branch (origin/HEAD, main or master)")
 }
 
+// Ask git for NUL-delimited paths in the same operation as the patch. Display headers
+// can contain quoted bytes, tabs, or ambiguous spaces; they are not a file manifest.
+async function patch(cwd: string, command: "diff" | "show", args: string[], files: GitDiffFile[], ok = [0]): Promise<string> {
+  const output = await git(cwd, [command, "--no-color", "--no-ext-diff", "--numstat", "-z", "--patch", ...args], ok)
+  const end = output.indexOf("\0\0")
+  if (end < 0) return ""
+  // A single-commit show has a commit header before the first numstat row.
+  const start = output.search(/^(?:\d+|-)\t(?:\d+|-)\t/m)
+  if (start < 0 || start >= end) throw new GitDiffError("cannot read git's file manifest")
+  const rows = output.slice(start, end).split("\0")
+  for (let i = 0; i < rows.length; i++) {
+    const row = /^(\d+|-)\t(\d+|-)\t(.*)$/s.exec(rows[i]!)
+    if (!row) throw new GitDiffError("invalid git numstat record")
+    // Renames and copies have an empty path followed by separate source and destination fields.
+    let path = row[3]
+    if (!path) {
+      i += 2
+      path = rows[i]
+    }
+    if (!path) throw new GitDiffError("missing git numstat path")
+    files.push({ path, additions: Number(row[1]) || 0, deletions: Number(row[2]) || 0 })
+  }
+  return output.slice(0, start) + output.slice(end + 2)
+}
+
 /** Staged, unstaged and untracked changes against `base`, as one patch. */
-async function workingTreeDiff(cwd: string, base: string): Promise<string> {
-  const tracked = await git(cwd, ["diff", "--no-color", "--no-ext-diff", base])
+async function workingTreeDiff(cwd: string, base: string, files: GitDiffFile[]): Promise<string> {
+  let out = await patch(cwd, "diff", [base], files)
   const untracked = (await git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"])).split("\0").filter(Boolean)
-  let out = tracked
   for (const f of untracked) {
-    out += await git(cwd, ["diff", "--no-color", "--no-ext-diff", "--no-index", "--", "/dev/null", f], [0, 1])
+    out += await patch(cwd, "diff", ["--no-index", "--", "/dev/null", f], files, [0, 1])
   }
   return out
 }
 
-function parseFiles(diff: string): GitDiffFile[] {
-  const files: GitDiffFile[] = []
-  let current: GitDiffFile | undefined
-  for (const line of diff.split("\n")) {
-    if (line.startsWith("diff --git ")) {
-      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line)
-      current = { path: m ? m[2]! : line.slice(11), additions: 0, deletions: 0 }
-      files.push(current)
-    } else if (current && line.startsWith("+") && !line.startsWith("+++")) {
-      current.additions++
-    } else if (current && line.startsWith("-") && !line.startsWith("---")) {
-      current.deletions++
-    }
-  }
-  return files
-}
-
-async function writeDiffFile(cwd: string, diff: string): Promise<string> {
+async function writeDiffFile(cwd: string, diff: string, fingerprint: string): Promise<string> {
   const dir = (await git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "omegacode-review"])).trim()
   await mkdir(dir, { recursive: true })
   for (const name of readdirSync(dir)) {
@@ -84,7 +91,7 @@ async function writeDiffFile(cwd: string, diff: string): Promise<string> {
       if (Date.now() - statSync(p).mtimeMs > STALE_MS) unlinkSync(p)
     } catch {}
   }
-  const file = join(dir, `review-${createHash("sha256").update(diff).digest("hex").slice(0, 16)}.diff`)
+  const file = join(dir, `review-${fingerprint.slice(0, 16)}.diff`)
   await writeFile(file, diff)
   return file
 }
@@ -96,6 +103,7 @@ export async function resolveGitDiff(requestedCwd: string, opts: GitDiffOptions 
     cwd = realpathSync.native(requestedCwd)
   } catch {}
   const maxInline = opts.maxInlineBytes ?? DEFAULT_MAX_INLINE_BYTES
+  const fileLimit = opts.listAllFiles ? undefined : MAX_FILE_LIST
   let root: string
   try {
     root = (await git(cwd, ["rev-parse", "--show-toplevel"])).trim()
@@ -105,6 +113,7 @@ export async function resolveGitDiff(requestedCwd: string, opts: GitDiffOptions 
   const target = opts.target?.trim()
   let label: string
   let diff: string
+  const parsed: GitDiffFile[] = []
 
   if (!target) {
     const def = await defaultBranchRef(cwd)
@@ -117,27 +126,33 @@ export async function resolveGitDiff(requestedCwd: string, opts: GitDiffOptions 
     } else {
       label = `this branch against ${def} (merge-base ${base.slice(0, 12)}) plus uncommitted changes`
     }
-    diff = await workingTreeDiff(cwd, base)
+    diff = await workingTreeDiff(cwd, base, parsed)
   } else if (target.includes("..")) {
     const [a, b] = target.split(/\.{2,3}/)
     for (const side of [a, b]) {
       if (side && !(await verifies(cwd, side))) throw new GitDiffError(`target "${target}": "${side}" is not a commit in this repository`)
     }
     label = `the change ${target}`
-    diff = await git(cwd, ["diff", "--no-color", "--no-ext-diff", target])
+    diff = await patch(cwd, "diff", [target], parsed)
   } else if (await verifies(cwd, target)) {
     label = `commit ${target}`
-    diff = await git(cwd, ["show", "--no-color", "--no-ext-diff", "--format=fuller", "--patch", target])
+    diff = await patch(cwd, "show", ["--format=fuller", target], parsed)
   } else {
     const abs = isAbsolute(target) ? target : resolve(cwd, target)
     // git reports the real toplevel; compare real paths (macOS /var, Windows short names).
     const rel = existsSync(abs) ? relative(realpathSync.native(root), realpathSync.native(abs)) : ".."
     if (!rel.startsWith("..") && !isAbsolute(rel)) {
-      const tracked = (await git(root, ["ls-files", "-z", "--", rel || "."])).split("\0").filter(Boolean)
+      // The index covers committed and staged contents. Include unstaged changes too:
+      // the reviewer will open the working files, not the index versions.
+      const index = await git(root, ["ls-files", "--stage", "-z", "--", rel || "."])
+      const tracked = index.split("\0").filter(Boolean).map(entry => entry.slice(entry.indexOf("\t") + 1))
+      if (!tracked.length) throw new GitDiffError(`target "${target}" has no tracked files to review`)
+      const unstaged = await git(root, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--full-index", "--", rel || "."])
       return {
         kind: "path",
+        fingerprint: createHash("sha256").update(index).update(unstaged).digest("hex"),
         label: `the file or directory ${rel || "."}`,
-        files: tracked.slice(0, MAX_FILE_LIST).map((p) => ({ path: p, additions: 0, deletions: 0 })),
+        files: tracked.slice(0, fileLimit).map((p) => ({ path: p, additions: 0, deletions: 0 })),
         fileCount: tracked.length,
         additions: 0,
         deletions: 0,
@@ -152,18 +167,19 @@ export async function resolveGitDiff(requestedCwd: string, opts: GitDiffOptions 
   }
 
   if (!diff.trim()) throw new GitDiffError(`${label} has no changes; there is nothing to review`)
-  const parsed = parseFiles(diff)
+  const fingerprint = createHash("sha256").update(diff).digest("hex")
   const bytes = Buffer.byteLength(diff)
   const inline = bytes <= maxInline
   return {
     kind: "diff",
+    fingerprint,
     label,
-    files: parsed.slice(0, MAX_FILE_LIST),
+    files: parsed.slice(0, fileLimit),
     fileCount: parsed.length,
     additions: parsed.reduce((n, f) => n + f.additions, 0),
     deletions: parsed.reduce((n, f) => n + f.deletions, 0),
     bytes,
     diff: inline ? diff : null,
-    diffFile: inline ? null : await writeDiffFile(cwd, diff),
+    diffFile: inline ? null : await writeDiffFile(cwd, diff, fingerprint),
   }
 }

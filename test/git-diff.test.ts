@@ -65,6 +65,39 @@ describe("resolveGitDiff", () => {
     await assert.rejects(resolveGitDiff(dir, { target: "main..main" }), /no changes/)
   })
 
+  test("manifest uses actual UTF-8 paths, including renames and untracked files", async (t) => {
+    const { dir, git } = repo(t)
+    git("mv", "a.ts", "café.ts")
+    git("commit", "-qm", "rename")
+    for (const target of ["HEAD", "HEAD~1..HEAD"]) {
+      const changed = await resolveGitDiff(dir, { target })
+      assert.deepEqual(changed.files.map(f => f.path), ["café.ts"])
+      assert.ok(changed.diff?.includes("rename to"))
+      assert.ok(!changed.diff?.includes("\0"))
+    }
+    writeFileSync(join(dir, "入口.ts"), "new\n")
+    const all = await resolveGitDiff(dir)
+    assert.deepEqual(all.files.map(f => f.path), ["café.ts", "入口.ts"])
+  })
+
+  test("complete manifests are opt-in and fingerprints cover changes beyond the file list cap", async (t) => {
+    const { dir, git } = repo(t)
+    for (let i = 0; i < 301; i++) writeFileSync(join(dir, `new-${i}.ts`), "one\n")
+    git("add", "-A")
+    git("commit", "-qm", "many")
+    const capped = await resolveGitDiff(dir, { target: "HEAD" })
+    const full = await resolveGitDiff(dir, { target: "HEAD", listAllFiles: true, maxInlineBytes: 0 })
+    assert.equal(capped.files.length, 300)
+    assert.equal(full.files.length, 301)
+    assert.equal(full.fingerprint, capped.fingerprint)
+
+    const path = await resolveGitDiff(dir, { target: ".", listAllFiles: true })
+    assert.equal(path.files.length, 302)
+    writeFileSync(join(dir, path.files.at(-1)!.path), "two\n")
+    git("add", "-A")
+    assert.notEqual((await resolveGitDiff(dir, { target: "." })).fingerprint, path.fingerprint)
+  })
+
   test("a diff over the inline cap is written to a file inside the repository and listed by file", async (t) => {
     const { dir, git } = repo(t)
     git("checkout", "-qb", "feature")

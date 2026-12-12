@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process"
+import { once } from "node:events"
 import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, type Stats } from "node:fs"
 import { get as httpGet } from "node:http"
 import { homedir } from "node:os"
@@ -9,7 +10,7 @@ import { newRunId, runWorkflow, type RunOverrides } from "./runtime/run.js"
 import { compileWorkflowBody, parseWorkflow, WorkflowSyntaxError } from "./runtime/sandbox.js"
 import { listWorkflows, resolveWorkflowName, WorkflowNotFoundError } from "./runtime/registry.js"
 import { dataRoot, Journal, JournalNotFoundError, listRunIds, ResumePreconditionError, runDir } from "./runtime/journal.js"
-import { expectedLogPath, isValidRunId, listRuns, loadRunStatus, type AgentCounts, type RunStatusSnapshot } from "./runtime/run-store.js"
+import { expectedLogPath, isValidRunId, listRuns, loadRunStatus, parseEvents, type AgentCounts, type RunStatusSnapshot } from "./runtime/run-store.js"
 import { WorkflowError } from "./runtime/primitives.js"
 import { MachineError } from "./remote/machines.js"
 import { startViewer } from "./server/serve.js"
@@ -576,6 +577,9 @@ async function launchDetachedRun(opts: {
   const logPath = expectedLogPath(runId)
   const childArgs = buildDetachedChildArgs(opts.resolvedFile, runId, opts)
   const entry = fileURLToPath(import.meta.url)
+  const eventPath = join(rd, "events.jsonl")
+  const eventSize = () => statSync(eventPath, { throwIfNoEntry: false })?.size ?? 0
+  const offset = opts.resumeRunId ? eventSize() : undefined
   const logFd = openSync(logPath, "a")
   try {
     const child = spawn(process.execPath, [...process.execArgv, entry, ...childArgs], {
@@ -584,8 +588,24 @@ async function launchDetachedRun(opts: {
       env: process.env,
       stdio: ["ignore", logFd, logFd],
     })
-    child.on("error", () => {})
+    await once(child, "spawn")
     child.unref()
+    // A resume reuses a run ID, so wait would otherwise see the previous verdict until
+    // the child passes preflight and publishes its own start in the same event stream.
+    if (offset !== undefined) {
+      const deadline = Date.now() + 60_000
+      for (;;) {
+        const stopped = child.exitCode !== null || child.signalCode !== null
+        if (eventSize() > offset) {
+          const attempt = parseEvents(readFileSync(eventPath).subarray(offset).toString("utf8"))
+          if (attempt.some((e) => e.type === "run" && e.status === "started")) break
+        }
+        if (stopped || Date.now() >= deadline) {
+          throw new UsageError(`could not confirm start of detached resume ${runId}; see ${logPath}`)
+        }
+        await sleep(50)
+      }
+    }
   } finally {
     closeSync(logFd)
   }
@@ -1061,7 +1081,7 @@ Usage:
   By default \`run\` auto-starts the viewer (if not already up) and prints the run's URL
   (with --json the URL is in the JSON \`url\` field and the \`view:\` line is suppressed).
   Foreground \`run --json\` prints terminal JSON after completion. Detached \`run --detach --json\`
-  prints launch JSON immediately; use \`wait --json\` for terminal detached JSON.
+  prints launch JSON (on resume, after the new attempt starts); use \`wait --json\` for terminal detached JSON.
   Codex workers use a fresh stdio app-server per OmegaCode run.
 
   omegacode serve [--port 4123] [--host h] [--idle-shutdown]   Live read-only web viewer of all runs

@@ -20,7 +20,7 @@ const PROVIDER_DEFAULTS = {
   muse: { family: "muse", name: "Muse Ember", model: models.museEmber, effort: "xhigh" },
   "claude-code": { family: "claude", name: "Claude", model: models.opus, effort: "high" },
   "acp-cursor": { family: "grok", name: "Grok", model: models.grok, effort: "high" },
-  grok: { family: "grok", name: "Grok", model: models.grok, effort: "high" },
+  grok: { family: "grok", name: "Grok", model: models.grokBuildFast, effort: "high" },
 }
 
 // Ordered per routes.json second-opinion; when count > 1, one challenger per distinct family is chosen.

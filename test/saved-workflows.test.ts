@@ -13,6 +13,7 @@ import { Runtime } from "../src/runtime/primitives.ts"
 import { listWorkflows, resolveWorkflowName } from "../src/runtime/registry.ts"
 import { runWorkflow } from "../src/runtime/run.ts"
 import { parseWorkflow, runInSandbox } from "../src/runtime/sandbox.ts"
+import { FakeWorker } from "../src/worker/fake.ts"
 import { AgentError, type Worker, type WorkerContext, type WorkerFactory } from "../src/worker/index.ts"
 import { setTestEnv } from "./test-env.ts"
 
@@ -59,6 +60,20 @@ function seedRepo(t: TestContext): string {
 
 /** What a reviewer returns after reading the change. */
 const READ = { diffRead: "read", filesRead: ["a.ts"] } as const
+
+// A generic schema fake cannot attest which files it read. Supply the test repository's
+// actual paths only in the tests, never as sample answers in a production reviewer schema.
+function stubReviewReads(t: TestContext) {
+  const original = FakeWorker.prototype.runAgent
+  t.mock.method(FakeWorker.prototype, "runAgent", async function (this: FakeWorker, spec: AgentSpec, ctx: WorkerContext) {
+    const result = await original.call(this, spec, ctx)
+    if (spec.schema && Object.hasOwn(spec.schema.properties as object, "filesRead")) {
+      const structured = { ...(result.structured as object), filesRead: ["a.ts", "c.ts"] }
+      return { ...result, structured, text: JSON.stringify(structured) }
+    }
+    return result
+  })
+}
 
 type AgentDispatch = Extract<WorkflowEvent, { type: "agent" }>
 
@@ -107,6 +122,7 @@ describe("Phase 3 saved builtins", () => {
     const repo = seedRepo(t)
     setupEnv(t)
 
+    stubReviewReads(t)
     // Excluding codex & gemini should pick Muse + Claude, synthesizing with first surviving (Muse),
     // while forwarding claudeProfile to Claude only (not failing non-Claude calls).
     const two = await runBuiltinFake("cross-family-review", {
@@ -740,6 +756,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
     test(`resume invalidates both reviews and synthesis for changed contents of ${target} even with identical findings`, async (t) => {
       const cwd = seedRepo(t)
       setupEnv(t)
+      stubReviewReads(t)
       const file = resolveWorkflowName("cross-family-review", root)
       const run = async (resumeRunId?: string) => {
         const fresh: string[] = []
@@ -773,6 +790,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
         const schema = opts?.schema as { required: string[]; properties: Record<string, unknown> }
         assert.ok(schema.required.includes("diffRead") && schema.required.includes("filesRead"))
         assert.ok(schema.properties.diffRead)
+        assert.ok(!Object.hasOwn(schema.properties.filesRead as object, "examples"))
         return { verdict: "needs-changes", assessment: "divides by zero", findings: [], ...READ }
       },
       async (o) => {

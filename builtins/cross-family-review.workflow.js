@@ -235,7 +235,7 @@ const REVIEW_SCHEMA = {
     assessment: { type: "string" },
     diffRead: { type: "string", enum: ["read", "could_not_read"] },
     unreadableReason: { type: "string" },
-    filesRead: { type: "array", items: { type: "string" }, examples: [changedPaths] },
+    filesRead: { type: "array", items: { type: "string" } },
     findings: {
       type: "array",
       items: {
@@ -270,7 +270,7 @@ if (change.kind === "path") {
 } else if (change.diff !== null) {
   changeBlock =
     "The change under review is " + change.label + ": " + stats + ". It was computed for you; do not run git " +
-    "to find it. The complete diff follows.\n\n<diff>\n" + change.diff + "\n</diff>"
+    "to find it. Changed files:\n" + fileList + "\n\nThe complete diff follows.\n\n<diff>\n" + change.diff + "\n</diff>"
 } else {
   changeBlock =
     "The change under review is " + change.label + ": " + stats + ", " + change.bytes + " bytes — too large to " +

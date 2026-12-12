@@ -65,6 +65,21 @@ describe("resolveGitDiff", () => {
     await assert.rejects(resolveGitDiff(dir, { target: "main..main" }), /no changes/)
   })
 
+  test("manifest uses actual UTF-8 paths, including renames and untracked files", async (t) => {
+    const { dir, git } = repo(t)
+    git("mv", "a.ts", "café.ts")
+    git("commit", "-qm", "rename")
+    for (const target of ["HEAD", "HEAD~1..HEAD"]) {
+      const changed = await resolveGitDiff(dir, { target })
+      assert.deepEqual(changed.files.map(f => f.path), ["café.ts"])
+      assert.ok(changed.diff?.includes("rename to"))
+      assert.ok(!changed.diff?.includes("\0"))
+    }
+    writeFileSync(join(dir, "入口.ts"), "new\n")
+    const all = await resolveGitDiff(dir)
+    assert.deepEqual(all.files.map(f => f.path), ["café.ts", "入口.ts"])
+  })
+
   test("complete manifests are opt-in and fingerprints cover changes beyond the file list cap", async (t) => {
     const { dir, git } = repo(t)
     for (let i = 0; i < 301; i++) writeFileSync(join(dir, `new-${i}.ts`), "one\n")

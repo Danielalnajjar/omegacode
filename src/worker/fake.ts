@@ -135,9 +135,6 @@ function synthNumber(schema: JSONSchema, integer: boolean): number {
 }
 
 function synthArray(schema: JSONSchema): unknown[] {
-  // Examples can supply values that a bare item type cannot infer (e.g. reviewed paths).
-  const example = Array.isArray(schema.examples) ? schema.examples[0] : undefined
-  if (Array.isArray(example) && validate(schema, example).ok) return example
   const itemSchema = (Array.isArray(schema.items) ? schema.items[0] : schema.items) as JSONSchema | undefined
   const min = numOpt(schema.minItems) ?? 1
   const count = Math.max(min, 1)

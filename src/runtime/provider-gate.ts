@@ -50,7 +50,7 @@ async function eligibility(threadId: string, originCrewIds: string[], route: Rou
     const reply = JSON.parse(stdout)
     if (!ids(reply?.crewIds) || !originCrewIds.every(id => reply.crewIds.includes(id))
       || typeof reply.allowed !== "boolean"
-      || (reply.allowed ? reply.reason !== null : typeof reply.reason !== "string" || !reply.reason.trim())) {
+      || (reply.reason !== null && typeof reply.reason !== "string")) {
       throw new Error("invalid providerEligibility response")
     }
     return reply
@@ -101,7 +101,7 @@ export class ProviderGate {
         continue
       }
       this.carry(reply.crewIds)
-      if (!reply.allowed) throw hold(route, reply.reason!)
+      if (!reply.allowed) throw hold(route, reply.reason?.trim() || "Crew denied dispatch")
     }
     if (signal.aborted) throw new AgentInterrupted()
   }

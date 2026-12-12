@@ -1124,3 +1124,29 @@ test("Crew lift after a pinned synthesis hold reuses the completed default panel
   assert.equal(resumed.status, "completed", resumed.error)
   assert.deepEqual(starts.slice().sort(), ["acp-antigravity", "acp-cursor", "muse"])
 })
+
+test("Crew lift before synthesis keeps a filled panel from an explicit fallback list", async t => {
+  const cwd = seedRepo(t)
+  const crew = crewFixture(setupEnv(t))
+  stubReviewReads(t)
+  const fresh: string[] = []
+  const run = (resumeRunId?: string) => runWorkflow({
+    file: resolveWorkflowName("cross-family-review", root), resumeRunId, fake: true, quiet: true,
+    overrides: { cwd, concurrency: 1 },
+    args: {
+      target: "main..HEAD", count: 2,
+      reviewers: [{ provider: "codex" }, { provider: "acp-antigravity" }, { provider: "muse" }],
+      synthesizer: { provider: "acp-antigravity" },
+    },
+    onEvent(event) {
+      if (event.type === "agent" && event.state === "done" && !event.cached) fresh.push(event.label)
+    },
+  })
+  const paused = await run()
+  assert.equal(paused.errorCode, "provider_held", paused.error)
+  assert.deepEqual(fresh, ["review: Codex", "review: Muse"])
+  crew.set("open")
+  const resumed = await run(paused.runId)
+  assert.equal(resumed.status, "completed", resumed.error)
+  assert.deepEqual(fresh, ["review: Codex", "review: Muse", "synthesize"])
+})

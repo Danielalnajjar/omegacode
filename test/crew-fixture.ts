@@ -19,9 +19,9 @@ if (mode === "old") { console.log('{"allowed":true}'); process.exit() }
 if (mode === "down") process.exit(1)
 const crewIds = [...new Set([...ids, ...(input.originCrewIds || []), ...(remote ? ["remote"] : [])])]
 const afterLaunch = mode === "after-launch" && fs.existsSync(process.env.FAKE_AGY_LOG)
-const held = (mode === "held" || afterLaunch || (remote && mode === "far")) && crewIds.includes("w-1001")
+const held = (mode === "held" || mode === "no-reason" || afterLaunch || (remote && mode === "far")) && crewIds.includes("w-1001")
   && (input.providerId === "acp-antigravity" || /gemini/i.test(input.model))
-console.log(JSON.stringify({ crewIds, allowed: !held, reason: held ? "paused in w-1001" : null }))
+console.log(JSON.stringify({ crewIds, allowed: !held, reason: held && mode !== "no-reason" ? "paused in w-1001" : null }))
 `, { mode: 0o755 })
   const set = (mode: string, ids = ["w-1001"]) => writeFileSync(state, JSON.stringify({ mode, ids }))
   set("held")

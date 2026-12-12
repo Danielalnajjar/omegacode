@@ -179,3 +179,14 @@ test("Crew cannot be bypassed by leaving the Pi or OpenCode model blank", async 
   assert.equal((await run()).errorCode, "provider_held")
   assert.equal(starts.mock.callCount(), 0)
 })
+
+test("Crew denial with a null reason still carries the resolved scope across resume", async t => {
+  const { crew, run } = scenario(t, `return await agent("check", ${gemini})`)
+  crew.set("no-reason")
+  const held = await run()
+  assert.equal(held.errorCode, "provider_held")
+  crew.set("held", [])
+  const resumed = await run(held.runId)
+  assert.equal(resumed.errorCode, "provider_held")
+  assert.deepEqual(crew.calls().at(-1).originCrewIds, ["w-1001"])
+})

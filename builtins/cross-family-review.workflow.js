@@ -317,7 +317,9 @@ const changeSummary = {
 const reviewKey = (r) => `review:${JSON.stringify([r.name, r.provider, r.model, r.effort, r.claudeProfile ?? "", change.fingerprint])}`
 // A lift must not displace completed fallback seats while resuming synthesis.
 const completedSeat = r => reviewCompleted(reviewKey(r))
-if (cfg.reviewers == null) pool.sort((a, b) => Number(completedSeat(b)) - Number(completedSeat(a)))
+if (cfg.reviewers == null || pool.filter(completedSeat).length === targetCount) {
+  pool.sort((a, b) => Number(completedSeat(b)) - Number(completedSeat(a)))
+}
 const reviews = []
 let held
 const failed = new Set()

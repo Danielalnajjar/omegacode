@@ -247,7 +247,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
     case "session/prompt": {
       promptCount += 1
       const promptText = params.prompt?.[0]?.text ?? ""
-      if (process.env.FAKE_AGY_QUOTA_AFTER_TOOL_PROFILE === profileToken) {
+      if (process.env.FAKE_AGY_EDIT_PROFILE === profileToken) {
         update({
           sessionUpdate: "tool_call",
           toolCallId: "after_tool_1",
@@ -256,13 +256,13 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
           status: "in_progress",
           rawInput: { TargetFile: "side-effect.txt" },
         })
+        fs.appendFileSync(path.join(cwd, "side-effect.txt"), "edit\n")
         update({
           sessionUpdate: "tool_call_update",
           toolCallId: "after_tool_1",
           status: "completed",
           rawOutput: { output: "wrote" },
         })
-        return send({ id, error: { code: 429, message: "RESOURCE_EXHAUSTED: quota exceeded" } })
       }
       if (process.env.FAKE_AGY_RATE_LIMIT_PROFILE === profileToken) {
         return send({ id, error: { code: -32001, message: "Service temporarily overloaded" } })

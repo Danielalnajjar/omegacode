@@ -19,7 +19,9 @@ import { homedir, tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
-import type { AgentSpec, Effort } from "../src/dsl/types.js"
+import { DEFAULTS, type AgentSpec, type Effort } from "../src/dsl/types.js"
+import { Journal } from "../src/runtime/journal.ts"
+import { Runtime } from "../src/runtime/primitives.ts"
 import { AntigravityAcpWorker, evaluatePermissionDecision, sandboxToMode } from "../src/worker/antigravity-acp.ts"
 import {
   antigravityHeadroom,
@@ -122,7 +124,7 @@ function setup(
     "FAKE_AGY_PERM_PROBES",
     "FAKE_AGY_AUTH_FAIL_PROFILE",
     "FAKE_AGY_QUOTA_FAIL_PROFILE",
-    "FAKE_AGY_QUOTA_AFTER_TOOL_PROFILE",
+    "FAKE_AGY_EDIT_PROFILE",
     "FAKE_AGY_RATE_LIMIT_PROFILE",
     "FAKE_AGY_SOFT_QUOTA_PROFILE",
     "FAKE_AGY_USAGE_MAP",
@@ -733,6 +735,45 @@ test("systemPrompt.append uses _meta when advertised, falls back to prompt, and 
   assert.equal(aborted.logs().some((e) => e.method === "session/cancel"), true)
 })
 
+test("Runtime allows Antigravity overload fallback only before an edit and never replays the edit", posixOnly, async (t) => {
+  const { worker, spec, dataDir, logs, setEnv } = setup(t, {
+    extraProfiles: [{ label: "secondary" }],
+    env: { FAKE_AGY_EDIT_PROFILE: "default", FAKE_AGY_RATE_LIMIT_PROFILE: "default" },
+  })
+  setEnv("OMEGACODE_HOME", dataDir)
+  const runId = "wf_agy_overload"
+  const retries: string[] = []
+  const runtime = new Runtime({
+    runId,
+    defaults: { ...DEFAULTS, ...spec, sandbox: "workspace-write" },
+    factory: { get: () => worker, async shutdownAll() {} },
+    journal: new Journal(runId),
+    loaded: Journal.load(runId),
+    events: {
+      emit(e) { if (e.type === "log" && e.message.includes("retrying")) retries.push(e.message) },
+      async close() {},
+    },
+    args: {}, seed: 1, baseTimeMs: 0, signal: new AbortController().signal,
+  })
+  const { agent } = runtime.globals()
+  const launches = () => logs().filter(e => e.type === "launch").map(e => e.profileToken)
+  const error = await agent("Edit the file").catch((err: unknown) => err)
+  assert.equal(logs().filter(e => e.method === "session/prompt").length, 1)
+  assert.deepEqual(launches(), ["default"])
+  assert.equal(readFileSync(join(spec.cwd, "side-effect.txt"), "utf8"), "edit\n")
+  assert.deepEqual(retries, [])
+  assert.ok(error instanceof AgentError)
+  assert.equal(error.provider, "acp-antigravity")
+  assert.equal(error.code, "rate_limited")
+  assert.match(error.message, /overloaded \(ACP -32001\)/)
+  assert.equal(error.retryable, false)
+
+  setEnv("FAKE_AGY_EDIT_PROFILE", undefined)
+  assert.match(await agent("Inspect the file"), /:secondary$/)
+  assert.deepEqual(launches(), ["default", "default", "secondary"])
+  assert.deepEqual(retries, [])
+})
+
 test("handles real agy 1.5.27 /usage buckets without reset_time, soft quota fallback, and env sanitization", posixOnly, async (t) => {
   // Real agy 1.5.27 omits reset_time on 100%-remaining 3p buckets and on disabled 5h buckets
   const parsedDefault = parseAntigravityUsage({
@@ -881,7 +922,8 @@ test("handles real agy 1.5.27 /usage buckets without reset_time, soft quota fall
     [afterTool.home]: makeUsage(0.1),
     [join(afterTool.home, ".gemini-profiles", "secondary")]: makeUsage(0.9),
   }))
-  afterTool.setEnv("FAKE_AGY_QUOTA_AFTER_TOOL_PROFILE", "secondary")
+  afterTool.setEnv("FAKE_AGY_EDIT_PROFILE", "secondary")
+  afterTool.setEnv("FAKE_AGY_QUOTA_FAIL_PROFILE", "secondary")
   await assert.rejects(afterTool.worker.runAgent({ ...afterTool.spec, sandbox: "workspace-write" }, ctx), { code: "quota_exceeded" })
   assert.equal(afterTool.logs().filter((e) => e.type === "launch").length, 1)
 

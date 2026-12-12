@@ -1,6 +1,9 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync,
+  rmSync, symlinkSync, unlinkSync, writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, test, type TestContext } from "node:test"
@@ -94,8 +97,57 @@ describe("resolveGitDiff", () => {
     const path = await resolveGitDiff(dir, { target: ".", listAllFiles: true })
     assert.equal(path.files.length, 302)
     writeFileSync(join(dir, path.files.at(-1)!.path), "two\n")
+    const edited = await resolveGitDiff(dir, { target: "." })
+    assert.notEqual(edited.fingerprint, path.fingerprint)
     git("add", "-A")
-    assert.notEqual((await resolveGitDiff(dir, { target: "." })).fingerprint, path.fingerprint)
+    assert.equal((await resolveGitDiff(dir, { target: "." })).fingerprint, edited.fingerprint)
+  })
+
+  test("review identity includes the checkout, working directory and target label", async (t) => {
+    const { dir, git } = repo(t)
+    const other = repo(t).dir
+    const file = await resolveGitDiff(dir, { target: "a.ts" })
+    assert.notEqual(file.fingerprint, (await resolveGitDiff(other, { target: "a.ts" })).fingerprint)
+    git("checkout", "-qb", "feature")
+    writeFileSync(join(dir, "a.ts"), "different\n")
+    git("commit", "-qam", "change")
+    const sub = join(dir, "sub")
+    mkdirSync(sub)
+    const target = "main..HEAD"
+    const patch = await resolveGitDiff(dir, { target })
+    for (const same of [await resolveGitDiff(sub, { target }), await resolveGitDiff(dir, { target: "main..feature" })]) {
+      assert.equal(same.diff, patch.diff)
+      assert.notEqual(same.fingerprint, patch.fingerprint)
+    }
+  })
+
+  test("path review hashes link text and missing files, and rejects a linked parent", { skip: process.platform === "win32" }, async (t) => {
+    const { dir, git } = repo(t)
+    const folder = join(dir, "src")
+    mkdirSync(folder)
+    const link = join(folder, "link")
+    symlinkSync("../a.ts", link)
+    git("add", "src")
+    const fingerprint = async () => (await resolveGitDiff(dir, { target: "src" })).fingerprint
+    const first = await fingerprint()
+    writeFileSync(join(dir, "a.ts"), "changed target")
+    assert.equal(await fingerprint(), first)
+    assert.equal((await resolveGitDiff(dir, { target: "src/link" })).files[0]?.path, "src/link")
+    unlinkSync(link)
+    assert.notEqual(await fingerprint(), first)
+    symlinkSync("../missing", link)
+    assert.notEqual(await fingerprint(), first)
+    unlinkSync(link)
+    writeFileSync(link, "regular", { mode: 0o600 })
+    const regular = await fingerprint()
+    chmodSync(link, 0o700)
+    assert.notEqual(await fingerprint(), regular)
+    unlinkSync(link)
+    mkdirSync(link)
+    await assert.rejects(fingerprint(), /non-file/)
+    renameSync(folder, join(dir, "moved"))
+    symlinkSync("moved", folder)
+    await assert.rejects(resolveGitDiff(dir, { target: "." }), /linked parent/i)
   })
 
   test("a diff over the inline cap is written to a file inside the repository and listed by file", async (t) => {

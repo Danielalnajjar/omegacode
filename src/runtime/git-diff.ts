@@ -3,8 +3,8 @@
 // terminal), so a workflow must not ask them to run git themselves.
 
 import { execFile } from "node:child_process"
-import { createHash } from "node:crypto"
-import { existsSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs"
+import { createHash, type Hash } from "node:crypto"
+import { createReadStream, existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSync, unlinkSync } from "node:fs"
 import { mkdir, writeFile } from "node:fs/promises"
 import { isAbsolute, join, relative, resolve } from "node:path"
 import { promisify } from "node:util"
@@ -96,6 +96,25 @@ async function writeDiffFile(cwd: string, diff: string, fingerprint: string): Pr
   return file
 }
 
+// Reviewers open working files, not index blobs. Git can omit changes (e.g. assume-unchanged).
+async function hashTrackedFile(hash: Hash, root: string, name: string): Promise<void> {
+  let parent = root
+  for (const part of name.split("/").slice(0, -1)) {
+    parent = join(parent, part)
+    if (lstatSync(parent, { throwIfNoEntry: false })?.isSymbolicLink()) throw new GitDiffError(`Linked parent of ${name}`)
+  }
+  const file = join(root, name)
+  const stat = lstatSync(file, { throwIfNoEntry: false })
+  hash.update(JSON.stringify([name, stat?.mode]))
+  if (!stat) return
+  const content = createHash("sha256")
+  if (stat.isSymbolicLink()) content.update(readlinkSync(file, "buffer"))
+  else if (stat.isFile()) {
+    for await (const chunk of createReadStream(file)) content.update(chunk)
+  } else throw new GitDiffError(`Cannot fingerprint non-file ${name}`)
+  hash.update(content.digest())
+}
+
 export async function resolveGitDiff(requestedCwd: string, opts: GitDiffOptions = {}): Promise<GitDiffResult> {
   // Expand symlinks and Windows 8.3 short names once, so every later path comparison agrees with git's.
   let cwd = requestedCwd
@@ -106,10 +125,12 @@ export async function resolveGitDiff(requestedCwd: string, opts: GitDiffOptions 
   const fileLimit = opts.listAllFiles ? undefined : MAX_FILE_LIST
   let root: string
   try {
-    root = (await git(cwd, ["rev-parse", "--show-toplevel"])).trim()
+    root = realpathSync.native((await git(cwd, ["rev-parse", "--show-toplevel"])).trim())
   } catch (err) {
     throw new GitDiffError(`${cwd} is not inside a git repository, so there is no diff to review (${(err as Error).message})`)
   }
+  const identity = (kind: GitDiffResult["kind"], label: string) =>
+    createHash("sha256").update(JSON.stringify([root, cwd, kind, label]))
   const target = opts.target?.trim()
   let label: string
   let diff: string
@@ -138,20 +159,22 @@ export async function resolveGitDiff(requestedCwd: string, opts: GitDiffOptions 
     label = `commit ${target}`
     diff = await patch(cwd, "show", ["--format=fuller", target], parsed)
   } else {
-    const abs = isAbsolute(target) ? target : resolve(cwd, target)
-    // git reports the real toplevel; compare real paths (macOS /var, Windows short names).
-    const rel = existsSync(abs) ? relative(realpathSync.native(root), realpathSync.native(abs)) : ".."
+    const abs = resolve(cwd, target)
+    const invalidTarget = `target "${target}" is not a ref range, a commit, or a path in this repository; pass one of those, or omit target for the current branch`
+    // Preserve tracked links inside the checkout; expand external aliases such as macOS /var.
+    let rel = relative(root, abs)
+    if ((rel.startsWith("..") || isAbsolute(rel)) && existsSync(abs)) rel = relative(root, realpathSync.native(abs))
     if (!rel.startsWith("..") && !isAbsolute(rel)) {
-      // The index covers committed and staged contents. Include unstaged changes too:
-      // the reviewer will open the working files, not the index versions.
-      const index = await git(root, ["ls-files", "--stage", "-z", "--", rel || "."])
-      const tracked = index.split("\0").filter(Boolean).map(entry => entry.slice(entry.indexOf("\t") + 1))
-      if (!tracked.length) throw new GitDiffError(`target "${target}" has no tracked files to review`)
-      const unstaged = await git(root, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--full-index", "--", rel || "."])
+      const paths = await git(root, ["--literal-pathspecs", "ls-files", "--deduplicate", "-z", "--", rel || "."])
+      const tracked = paths.split("\0").filter(Boolean).sort()
+      if (!tracked.length) throw new GitDiffError(existsSync(abs) ? `target "${target}" has no tracked files to review` : invalidTarget)
+      label = `the file or directory ${rel || "."}`
+      const hash = identity("path", label)
+      for (const name of tracked) await hashTrackedFile(hash, root, name)
       return {
         kind: "path",
-        fingerprint: createHash("sha256").update(index).update(unstaged).digest("hex"),
-        label: `the file or directory ${rel || "."}`,
+        fingerprint: hash.digest("hex"),
+        label,
         files: tracked.slice(0, fileLimit).map((p) => ({ path: p, additions: 0, deletions: 0 })),
         fileCount: tracked.length,
         additions: 0,
@@ -161,13 +184,11 @@ export async function resolveGitDiff(requestedCwd: string, opts: GitDiffOptions 
         diffFile: null,
       }
     }
-    throw new GitDiffError(
-      `target "${target}" is not a ref range, a commit, or a path in this repository; pass one of those, or omit target for the current branch`,
-    )
+    throw new GitDiffError(invalidTarget)
   }
 
   if (!diff.trim()) throw new GitDiffError(`${label} has no changes; there is nothing to review`)
-  const fingerprint = createHash("sha256").update(diff).digest("hex")
+  const fingerprint = identity("diff", label).update(diff).digest("hex")
   const bytes = Buffer.byteLength(diff)
   const inline = bytes <= maxInline
   return {

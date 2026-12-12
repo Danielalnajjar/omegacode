@@ -559,11 +559,13 @@ describe("CLI end-to-end (--fake)", () => {
   })
 
   test("--model models.<family> resolves through MODELS and rejects unknown families cleanly", async () => {
+    const crew = crewFixture(home)
+    crew.set("open", [])
     for (const [provider, family, expectedModel] of [
       ["acp-antigravity", "models.geminiNeon", MODELS.geminiNeon],
       ["acp-cursor", "models.grok", MODELS.grok],
     ] as const) {
-      const r = await runCli(["run", wf, "--provider", provider, "--model", family, "--fake", "--no-serve", "--json"], { OMEGACODE_HOME: home })
+      const r = await runCli(["run", wf, "--provider", provider, "--model", family, "--fake", "--no-serve", "--json"], { OMEGACODE_HOME: home, ...crew.env })
       assert.equal(r.code, 0, `stderr=${r.stderr}`)
       const out = JSON.parse(r.stdout)
       assert.equal(out.status, "completed")

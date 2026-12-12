@@ -252,7 +252,13 @@ export class AntigravityAcpWorker implements Worker {
       try {
         return await this.runAttempt(spec, requestedModel, cwd, home, bin, profile, geminiDir, ctx)
       } catch (err) {
-        if (err instanceof NonFallbackError) throw err.cause
+        if (err instanceof NonFallbackError) {
+          // The runtime must not replay the entire prompt either.
+          const cause = err.cause
+          if (!(cause instanceof AgentError) || !cause.retryable) throw cause
+          const { provider, code, message, usage } = cause
+          throw new AgentError({ provider, code, message, usage, retryable: false })
+        }
         if (ctx.signal.aborted || err instanceof AgentInterrupted) throw new AgentInterrupted()
         const isProfileFallbackError = err instanceof AgentError
           && (err.code === "quota_exceeded" || err.code === "rate_limited" || err.code === "auth_required")

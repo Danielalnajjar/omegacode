@@ -771,9 +771,16 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       }
       const { runId } = await run()
       assert.deepEqual((await run(runId)).fresh, [])
-      writeFileSync(join(cwd, "c.ts"), "export const c = 4\n")
-      if (target !== ".") execFileSync("git", ["commit", "-qam", "changed"], { cwd })
-      assert.deepEqual((await run(runId)).fresh, ["Review", "Review", "Synthesize"])
+      // Reviewers see working bytes even when Git is told not to check for changes.
+      if (target === ".") execFileSync("git", ["update-index", "--assume-unchanged", "c.ts"], { cwd })
+      const edits = ["4", "40"]
+      if (target !== ".") edits.push("1".repeat(121_000), "2".repeat(121_000))
+      for (const value of edits) {
+        writeFileSync(join(cwd, "c.ts"), `export const c = ${value}\n`)
+        if (target !== ".") execFileSync("git", ["commit", "-qam", "changed"], { cwd })
+        assert.deepEqual((await run(runId)).fresh, ["Review", "Review", "Synthesize"])
+      }
+      assert.deepEqual((await run(runId)).fresh, [])
     })
   }
 

@@ -34,7 +34,7 @@ const PROVIDER_DEFAULTS = {
   muse: { model: models.museEmber, effort: "xhigh" },
   "claude-code": { model: models.opus, effort: "high" },
   "acp-cursor": { model: models.grok, effort: "high" },
-  grok: { model: models.grok, effort: "high" },
+  grok: { model: models.grokBuildFast, effort: "high" },
 }
 
 const resolveModelRef = (raw) => {

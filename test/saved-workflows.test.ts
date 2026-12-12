@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawnSync } from "node:child_process"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -145,6 +145,21 @@ describe("Phase 3 saved builtins", () => {
       one.dispatched.map((d) => [d.phaseTitle, d.provider, d.model]),
       [["Review", "claude-code", MODELS.opus]],
     )
+  })
+
+  test("native Grok provider specs without a model do not inherit Cursor's model", async (t) => {
+    setupEnv(t)
+    const grok = { provider: "grok" }
+    for (const [name, args] of [
+      ["finder-verifier", { angles: ["bugs"], finder: grok, verifier: { provider: "muse" } }],
+      ["fanout-audit", { prompt: "Audit", items: ["a.ts"], worker: grok }],
+      ["premise-check", { plan: "Review the plan", challengers: [grok] }],
+    ] as const) {
+      const run = await runBuiltinFake(name, args)
+      assert.equal(run.status, "completed", run.error)
+      assert.equal(run.dispatched[0]!.provider, "grok", name)
+      assert.equal(run.dispatched[0]!.model, MODELS.grokBuildFast, name)
+    }
   })
 
   test("finder-verifier supports custom angles, cross-family finder/verifier, and models.* key names", async (t) => {
@@ -456,20 +471,18 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
     )
     assert.equal((orderedOne.result as { reviewers: Array<{ provider: string }> }).reviewers.length, 1)
 
-    // Partial failure with no fallback left (explicit 2-reviewer list, 1 throws, 1 survives) skips synthesis cleanly
-    const partial = await runBuiltinStubbed(
-      "cross-family-review",
-      {
-        target: "HEAD~2..HEAD",
-        reviewers: [{ provider: "codex" }, { provider: "acp-antigravity" }],
-      },
-      (_p, opts) => {
-        if (opts?.provider === "codex") throw new Error("quota_exceeded")
-        return { verdict: "approve", assessment: "clean", findings: [], ...READ }
-      },
+    // With no count the supplied list is the requested panel, not permission to substitute outsiders.
+    const attempted: string[] = []
+    await assert.rejects(
+      runBuiltinStubbed("cross-family-review", { reviewers: [{ provider: "codex" }, { provider: "acp-antigravity" }] },
+        (_p, opts) => {
+          attempted.push(opts!.provider!)
+          if (opts?.provider === "codex") throw new Error("quota_exceeded")
+          return { verdict: "approve", assessment: "clean", findings: [], ...READ }
+        }),
+      /1 of 2.*Codex/,
     )
-    assert.equal(partial.calls.filter((c) => c.opts?.phase === "Synthesize").length, 0)
-    assert.equal((partial.result as { reviewers: unknown[] }).reviewers.length, 1)
+    assert.deepEqual(attempted, ["codex", "acp-antigravity"])
 
     await assert.rejects(
       runBuiltinStubbed("cross-family-review", { target: "HEAD" }, () => {
@@ -478,6 +491,114 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       /all reviewers failed/,
     )
   })
+
+  test("cross-family-review requires distinct eligible seats and skips redundant alternatives", async () => {
+    let calls = 0
+    for (const args of [
+      { authorFamily: "claude", reviewers: [{ provider: "acp-antigravity", model: "opus" }] },
+      { skipProviders: ["acp-antigravity"], reviewers: [{ provider: "acp-antigravity", model: "opus" }] },
+      { authorFamily: "codex", synthesizer: { provider: "acp-cursor", model: "sol" } },
+    ]) {
+      await assert.rejects(runBuiltinStubbed("cross-family-review", args, () => calls++), /conflicts with exclusions/)
+    }
+    for (const args of [
+      { count: 2, reviewers: [{ provider: "muse" }] },
+      { count: 2, reviewers: [{ provider: "acp-cursor" }, { provider: "grok" }] },
+      { count: 2, reviewers: [{ provider: "acp-antigravity", model: "opus" }, { provider: "claude-code" }] },
+      { count: 2, authorFamily: "openai", skipProviders: ["antigravity", "claude-code"], excludeFamilies: ["cursor"] },
+    ]) {
+      await assert.rejects(runBuiltinStubbed("cross-family-review", args, () => calls++), /2 distinct.*only 1/)
+    }
+    assert.equal(calls, 0)
+
+    const result = await runBuiltinStubbed("cross-family-review", {
+      count: 2, reviewers: [{ provider: "acp-cursor" }, { provider: "grok" }, { provider: "muse" }],
+    }, (_p, opts) => opts?.phase === "Synthesize" ? { verdict: "approve", findings: [], report: "ok" }
+      : { verdict: "approve", assessment: "ok", findings: [], ...READ })
+    assert.deepEqual(result.calls.map(c => c.opts?.provider), ["acp-cursor", "muse", "acp-cursor"])
+    assert.equal(result.calls[0]!.opts?.model, MODELS.grok)
+  })
+
+  test("cross-family-review falls back only among successful reviewers for implicit synthesis", async () => {
+    const reviewers = [{ provider: "acp-antigravity" }, { provider: "claude-code" }]
+    const args = { count: 2, reviewers: [...reviewers, { provider: "muse" }], claudeProfile: "icloud" }
+    const failed = "Antigravity completed the ACP turn without assistant text"
+    const attempts: string[] = []
+    const run = (pin: boolean, allFail: boolean) => runBuiltinStubbed("cross-family-review",
+      pin ? { ...args, synthesizer: reviewers[0] } : args, (_prompt, opts) => {
+        if (opts?.phase === "Review") return { verdict: "comment", assessment: "ok", findings: [], ...READ }
+        attempts.push(opts!.provider!)
+        if (allFail || opts?.provider === "acp-antigravity") throw new Error(failed)
+        return { verdict: "comment", report: "combined", findings: [] }
+      })
+    const recovered = await run(false, false)
+    assert.deepEqual(attempts.splice(0), ["acp-antigravity", "claude-code"])
+    assert.equal(recovered.calls[2]!.prompt, recovered.calls[3]!.prompt)
+    assert.equal(recovered.calls[3]!.opts?.claudeProfile, "icloud")
+    assert.ok(recovered.calls.every(c => c.opts?.sandbox === "read-only"))
+    await assert.rejects(run(true, false), /without assistant text/)
+    assert.deepEqual(attempts.splice(0), ["acp-antigravity"])
+    await assert.rejects(run(false, true), /synthesis failed/)
+    assert.deepEqual(attempts, ["acp-antigravity", "claude-code"])
+  })
+
+  test("cross-family-review CLI recovers denied/empty ACP, Cursor refusal and an unknown native Grok pin; wait rejects a partial panel",
+    { skip: process.platform === "win32" }, (t) => {
+      const cwd = seedRepo(t)
+      const home = setupEnv(t)
+      const grok = join(home, "grok.cjs")
+      writeFileSync(grok, `#!/usr/bin/env node
+        const args = process.argv.slice(2)
+        const flag = name => args[args.indexOf(name) + 1]
+        if (args[0] === "--version") { console.log("1.0.106"); process.exit(0) }
+        if (flag("-m") !== "${MODELS.grokBuildFast}") {
+          console.error("unknown model id " + flag("-m"))
+          process.exit(2)
+        }
+        const prompt = require("node:fs").readFileSync(flag("--prompt-file"), "utf8")
+        if (flag("--sandbox") !== "read-only" || !prompt.includes("+export const c = 3")) process.exit(3)
+        const review = { verdict: "comment", assessment: "reviewed", findings: [], diffRead: "read", filesRead: ["c.ts"] }
+        console.log(JSON.stringify({ type: "text", data: JSON.stringify(review) }))
+        console.log(JSON.stringify({ type: "end", stopReason: "end_turn" }))
+      `, { mode: 0o755 })
+      const log = join(home, "agy-log.jsonl")
+      const env = {
+        ...process.env, HOME: home, AGY_BIN: join(root, "test/fixtures/antigravity-acp/agy.cjs"),
+        FAKE_AGY_SCENARIO: "permissions-empty", FAKE_AGY_LOG: log,
+        FAKE_AGY_PERM_PROBES: JSON.stringify([{ id: "edit", toolCall: { kind: "edit", rawInput: { TargetFile: "c.ts" } } }]),
+        CURSOR_AGENT_BIN: join(home, "must-not-launch"), CURSOR_PRIVATE_INFERENCE_CONFIG: "fixture",
+        GROK_BIN: grok, GH_TOKEN: "unused-fixture",
+      }
+      const cli = (...args: string[]) => spawnSync(process.execPath,
+        ["--import", join(root, "test/register.mjs"), join(root, "src/cli.ts"), ...args, "--json"],
+        { cwd, env, encoding: "utf8", timeout: 20_000 })
+      const run = (count: number, reviewers: unknown[]) => {
+        const args = { target: "main..HEAD", authorFamily: "codex", skipProviders: ["muse", "claude-code"], count, reviewers }
+        const launch = cli("run", "cross-family-review", "--no-serve", "--detach", "--sandbox", "workspace-write", "--args", JSON.stringify(args))
+        assert.equal(launch.status, 0, launch.stderr)
+        return cli("wait", JSON.parse(launch.stdout).runId, "--poll-ms", "50", "--timeout-ms", "15000")
+      }
+
+      const gemini = { provider: "acp-antigravity" }
+      const recovered = run(1, [gemini, { provider: "acp-cursor" }, { provider: "grok", model: "grok" }, { provider: "grok" }])
+      assert.equal(recovered.status, 0, recovered.stdout + recovered.stderr)
+      const done = JSON.parse(recovered.stdout)
+      assert.equal(done.status, "completed")
+      assert.deepEqual(done.agentCounts, { done: 1, failed: 3, unfinished: 0, skipped: 0 })
+      assert.match(readFileSync(log, "utf8"), /"optionId":"do-not-run"/)
+      assert.match(done.agents[0].error, /without assistant text/)
+      assert.match(done.agents[1].error, /private-inference/)
+      assert.ok(done.agents[2].error.includes("unknown model id " + MODELS.grok))
+      assert.equal(done.result.reviewers[0].model, MODELS.grokBuildFast)
+
+      const partial = run(2, [gemini, { provider: "grok", model: "grokBuildFast" }])
+      const failed = JSON.parse(partial.stdout)
+      assert.equal(partial.status, 1, partial.stdout + partial.stderr)
+      assert.equal(failed.status, "failed")
+      assert.match(failed.error, /1 of 2/)
+      assert.deepEqual(failed.agentCounts, { done: 1, failed: 1, unfinished: 0, skipped: 0 })
+      assert.equal(failed.result, undefined)
+    })
 
   test("cross-family-review fallback and resume preserve journal slots through real Runtime.parallel", async (t) => {
     const repo = seedRepo(t)
@@ -535,14 +656,17 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
         baseTimeMs: 1_000_000,
         signal: new AbortController().signal,
       })
-      const out = JSON.parse(JSON.stringify(await runInSandbox({ body, filename: file, globals: runtime.globals() })))
-      await runtime.settle()
-      return { out, executed, events }
+      try {
+        const out = JSON.parse(JSON.stringify(await runInSandbox({ body, filename: file, globals: runtime.globals() })))
+        return { out, executed, events }
+      } finally {
+        await runtime.settle()
+      }
     }
 
     // Attempt 1: Wave 1 [R1(muse), R2(claude)] both fail; Wave 2 [R3(claude), R4(grok)] -> R3 succeeds, R4 fails (402).
     let claudeCalls1 = 0
-    const first = await executeRun(false, (spec) => {
+    await assert.rejects(executeRun(false, (spec) => {
       if (spec.provider === "muse") {
         throw new AgentError({ provider: "muse", code: "turn_failed", message: "API error 429: Subscription quota exhausted" })
       }
@@ -555,11 +679,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       }
       const payload = { verdict: "approve", assessment: "from-R3", findings: [], ...READ }
       return { text: JSON.stringify(payload), structured: payload, status: "completed", usage: emptyUsage() }
-    })
-    assert.deepEqual(
-      first.out.reviewers.map((r: { reviewer: string; assessment: string }) => [r.reviewer, r.assessment]),
-      [["R3", "from-R3"]],
-    )
+    }), /1 of 2/)
 
     // Attempt 2 (resume): R1 now recovers while R2 still fails, shrinking Wave 2 from 2 slots to 1 ([R3]).
     // R3 must replay from its own journal slot (cached, never re-billed or cross-replayed under R2).
@@ -588,6 +708,18 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       second.executed.filter((e) => e.phase === "Review").map((e) => e.provider),
       ["muse", "claude-code"],
     )
+
+    // Same ref expression, size and line counts, different patch: the old reviews cannot fill any seat.
+    writeFileSync(join(repo, "d.ts"), "export const d = 4\n")
+    execFileSync("git", ["add", "d.ts"], { cwd: repo })
+    execFileSync("git", ["commit", "-qm", "three"], { cwd: repo })
+    const changed = await executeRun(true, (_spec, phase) => {
+      const payload = phase === "Synthesize"
+        ? { verdict: "comment", findings: [], report: "new patch" }
+        : { verdict: "comment", assessment: "new patch", findings: [], diffRead: "read", filesRead: ["d.ts"] }
+      return { text: JSON.stringify(payload), structured: payload, status: "completed", usage: emptyUsage() }
+    })
+    assert.deepEqual(changed.executed.filter(e => e.phase === "Review").map(e => e.provider), ["muse", "claude-code"])
   })
 
   test("cross-family-review gives every reviewer the real diff and requires a read attestation", async () => {
@@ -656,7 +788,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
     await assert.rejects(
       runBuiltinStubbed(
         "cross-family-review",
-        { target: "HEAD~1..HEAD", count: 2, reviewers: [{ provider: "codex" }, { provider: "acp-cursor", name: "Grok" }] },
+        { target: "HEAD~1..HEAD", count: 2, reviewers: [{ provider: "codex" }, { provider: "acp-cursor", name: "Grok" }, { provider: "muse" }] },
         (_prompt, opts) =>
           opts?.provider === "acp-cursor"
             ? { verdict: "comment", assessment: "no terminal", findings: [], diffRead: "could_not_read", unreadableReason: "no terminal to run git", filesRead: [] }

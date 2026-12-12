@@ -19,7 +19,7 @@ const PROVIDER_DEFAULTS = {
   muse: { model: models.museEmber, effort: "medium" },
   "claude-code": { model: models.sonnet, effort: "medium" },
   "acp-cursor": { model: models.grok, effort: "medium" },
-  grok: { model: models.grok, effort: "medium" },
+  grok: { model: models.grokBuildFast, effort: "medium" },
 }
 
 const resolveModelRef = (raw) => {

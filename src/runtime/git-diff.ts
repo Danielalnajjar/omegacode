@@ -75,7 +75,7 @@ function parseFiles(diff: string): GitDiffFile[] {
   return files
 }
 
-async function writeDiffFile(cwd: string, diff: string): Promise<string> {
+async function writeDiffFile(cwd: string, diff: string, fingerprint: string): Promise<string> {
   const dir = (await git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "omegacode-review"])).trim()
   await mkdir(dir, { recursive: true })
   for (const name of readdirSync(dir)) {
@@ -84,7 +84,7 @@ async function writeDiffFile(cwd: string, diff: string): Promise<string> {
       if (Date.now() - statSync(p).mtimeMs > STALE_MS) unlinkSync(p)
     } catch {}
   }
-  const file = join(dir, `review-${createHash("sha256").update(diff).digest("hex").slice(0, 16)}.diff`)
+  const file = join(dir, `review-${fingerprint.slice(0, 16)}.diff`)
   await writeFile(file, diff)
   return file
 }
@@ -96,6 +96,7 @@ export async function resolveGitDiff(requestedCwd: string, opts: GitDiffOptions 
     cwd = realpathSync.native(requestedCwd)
   } catch {}
   const maxInline = opts.maxInlineBytes ?? DEFAULT_MAX_INLINE_BYTES
+  const fileLimit = opts.listAllFiles ? undefined : MAX_FILE_LIST
   let root: string
   try {
     root = (await git(cwd, ["rev-parse", "--show-toplevel"])).trim()
@@ -133,11 +134,17 @@ export async function resolveGitDiff(requestedCwd: string, opts: GitDiffOptions 
     // git reports the real toplevel; compare real paths (macOS /var, Windows short names).
     const rel = existsSync(abs) ? relative(realpathSync.native(root), realpathSync.native(abs)) : ".."
     if (!rel.startsWith("..") && !isAbsolute(rel)) {
-      const tracked = (await git(root, ["ls-files", "-z", "--", rel || "."])).split("\0").filter(Boolean)
+      // The index covers committed and staged contents. Include unstaged changes too:
+      // the reviewer will open the working files, not the index versions.
+      const index = await git(root, ["ls-files", "--stage", "-z", "--", rel || "."])
+      const tracked = index.split("\0").filter(Boolean).map(entry => entry.slice(entry.indexOf("\t") + 1))
+      if (!tracked.length) throw new GitDiffError(`target "${target}" has no tracked files to review`)
+      const unstaged = await git(root, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--full-index", "--", rel || "."])
       return {
         kind: "path",
+        fingerprint: createHash("sha256").update(index).update(unstaged).digest("hex"),
         label: `the file or directory ${rel || "."}`,
-        files: tracked.slice(0, MAX_FILE_LIST).map((p) => ({ path: p, additions: 0, deletions: 0 })),
+        files: tracked.slice(0, fileLimit).map((p) => ({ path: p, additions: 0, deletions: 0 })),
         fileCount: tracked.length,
         additions: 0,
         deletions: 0,
@@ -153,17 +160,19 @@ export async function resolveGitDiff(requestedCwd: string, opts: GitDiffOptions 
 
   if (!diff.trim()) throw new GitDiffError(`${label} has no changes; there is nothing to review`)
   const parsed = parseFiles(diff)
+  const fingerprint = createHash("sha256").update(diff).digest("hex")
   const bytes = Buffer.byteLength(diff)
   const inline = bytes <= maxInline
   return {
     kind: "diff",
+    fingerprint,
     label,
-    files: parsed.slice(0, MAX_FILE_LIST),
+    files: parsed.slice(0, fileLimit),
     fileCount: parsed.length,
     additions: parsed.reduce((n, f) => n + f.additions, 0),
     deletions: parsed.reduce((n, f) => n + f.deletions, 0),
     bytes,
     diff: inline ? diff : null,
-    diffFile: inline ? null : await writeDiffFile(cwd, diff),
+    diffFile: inline ? null : await writeDiffFile(cwd, diff, fingerprint),
   }
 }

@@ -286,6 +286,7 @@ describe("Phase 3 saved builtins", () => {
 const STUB_DIFF = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1,2 @@\n export const a = 1\n+export const b = a / 0\n"
 const STUB_CHANGE = {
   kind: "diff" as const,
+  fingerprint: "stub-patch",
   label: "the change HEAD~1..HEAD",
   files: [{ path: "a.ts", additions: 1, deletions: 0 }],
   fileCount: 1,
@@ -496,6 +497,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
     let calls = 0
     for (const args of [
       { authorFamily: "claude", reviewers: [{ provider: "acp-antigravity", model: "opus" }] },
+      { authorFamily: "openai", reviewers: [{ provider: "opencode", model: "openai/" + MODELS.sol }] },
       { skipProviders: ["acp-antigravity"], reviewers: [{ provider: "acp-antigravity", model: "opus" }] },
       { authorFamily: "codex", synthesizer: { provider: "acp-cursor", model: "sol" } },
     ]) {
@@ -542,6 +544,18 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
     assert.deepEqual(attempts, ["acp-antigravity", "claude-code"])
   })
 
+  test("synthesis fallback preserves a compatible Antigravity variant and effort", async () => {
+    const variant = { provider: "acp-antigravity", model: MODELS.geminiNeon + "-high", effort: "high" }
+    const run = await runBuiltinStubbed("cross-family-review", { reviewers: [{ provider: "muse" }, variant] }, (_, opts) => {
+      if (opts?.phase === "Review") return { verdict: "approve", assessment: "ok", findings: [], ...READ }
+      if (opts?.provider === "muse") throw new Error("failed synthesis")
+      return { verdict: "approve", report: "combined", findings: [] }
+    })
+    const last = run.calls.at(-1)!.opts!
+    assert.equal(last.model, variant.model)
+    assert.equal(last.effort, variant.effort)
+  })
+
   test("cross-family-review CLI recovers denied/empty ACP, Cursor refusal and an unknown native Grok pin; wait rejects a partial panel",
     { skip: process.platform === "win32" }, (t) => {
       const cwd = seedRepo(t)
@@ -557,7 +571,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
         }
         const prompt = require("node:fs").readFileSync(flag("--prompt-file"), "utf8")
         if (flag("--sandbox") !== "read-only" || !prompt.includes("+export const c = 3")) process.exit(3)
-        const review = { verdict: "comment", assessment: "reviewed", findings: [], diffRead: "read", filesRead: ["c.ts"] }
+        const review = { verdict: "comment", assessment: "reviewed", findings: [], diffRead: "read", filesRead: ["a.ts", "c.ts"] }
         console.log(JSON.stringify({ type: "text", data: JSON.stringify(review) }))
         console.log(JSON.stringify({ type: "end", stopReason: "end_turn" }))
       `, { mode: 0o755 })
@@ -677,7 +691,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       if (claudeCalls1 === 1) {
         throw new AgentError({ provider: "claude-code", code: "provider_error", message: "transient R2 failure" })
       }
-      const payload = { verdict: "approve", assessment: "from-R3", findings: [], ...READ }
+      const payload = { verdict: "approve", assessment: "from-R3", findings: [], diffRead: "read", filesRead: ["c.ts"] }
       return { text: JSON.stringify(payload), structured: payload, status: "completed", usage: emptyUsage() }
     }), /1 of 2/)
 
@@ -689,7 +703,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
         return { text: JSON.stringify(payload), structured: payload, status: "completed", usage: emptyUsage() }
       }
       if (spec.provider === "muse") {
-        const payload = { verdict: "approve", assessment: "from-R1", findings: [], ...READ }
+        const payload = { verdict: "approve", assessment: "from-R1", findings: [], diffRead: "read", filesRead: ["c.ts"] }
         return { text: JSON.stringify(payload), structured: payload, status: "completed", usage: emptyUsage() }
       }
       // Only R2 should invoke claude-code during Review; R3 must hit the journal cache.
@@ -721,6 +735,30 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
     })
     assert.deepEqual(changed.executed.filter(e => e.phase === "Review").map(e => e.provider), ["muse", "claude-code"])
   })
+
+  for (const target of ["main..HEAD", "."]) {
+    test(`resume invalidates both reviews and synthesis for changed contents of ${target} even with identical findings`, async (t) => {
+      const cwd = seedRepo(t)
+      setupEnv(t)
+      const file = resolveWorkflowName("cross-family-review", root)
+      const run = async (resumeRunId?: string) => {
+        const fresh: string[] = []
+        const outcome = await runWorkflow({
+          file, args: { target }, overrides: { cwd }, fake: true, quiet: true, resumeRunId,
+          onEvent(event) {
+            if (event.type === "agent" && event.state === "running" && !event.cached) fresh.push(event.phaseTitle!)
+          },
+        })
+        assert.equal(outcome.status, "completed", outcome.error)
+        return { runId: outcome.runId, fresh }
+      }
+      const { runId } = await run()
+      assert.deepEqual((await run(runId)).fresh, [])
+      writeFileSync(join(cwd, "c.ts"), "export const c = 4\n")
+      if (target !== ".") execFileSync("git", ["commit", "-qam", "changed"], { cwd })
+      assert.deepEqual((await run(runId)).fresh, ["Review", "Review", "Synthesize"])
+    })
+  }
 
   test("cross-family-review gives every reviewer the real diff and requires a read attestation", async () => {
     const targets: Array<string | undefined> = []
@@ -760,7 +798,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
   })
 
   test("cross-family-review points reviewers at the diff file and lists every file when the diff is over the cap", async () => {
-    const files = Array.from({ length: 4 }, (_, i) => ({ path: `src/f${i}.ts`, additions: i + 1, deletions: 0 }))
+    const files = Array.from({ length: 400 }, (_, i) => ({ path: `src/f${i}.ts`, additions: i + 1, deletions: 0 }))
     const res = await runBuiltinStubbed(
       "cross-family-review",
       { count: 1, reviewers: [{ provider: "acp-cursor" }] },
@@ -769,21 +807,26 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
         assert.ok(prompt.includes("too large to inline"))
         for (const f of files) assert.ok(prompt.includes(f.path), f.path)
         assert.ok(!prompt.includes("<diff>"))
-        return { verdict: "approve", assessment: "ok", findings: [], diffRead: "read", filesRead: ["src/f0.ts"] }
+        return { verdict: "approve", assessment: "ok", findings: [], diffRead: "read", filesRead: files.map(f => f.path) }
       },
-      async () => ({
-        ...STUB_CHANGE,
-        files,
-        fileCount: 400,
-        diff: null,
-        diffFile: "/repo/.git/omegacode-review/review-abc.diff",
-      }),
+      async (opts) => {
+        assert.equal(opts?.listAllFiles, true)
+        return { ...STUB_CHANGE, files, fileCount: files.length, diff: null, diffFile: "/repo/.git/omegacode-review/review-abc.diff" }
+      },
     )
     assert.equal(res.calls.length, 1)
-    assert.ok(res.calls[0]!.prompt.includes("and 396 more files"))
+    assert.ok(res.calls[0]!.prompt.includes("400 files"))
   })
 
   test("cross-family-review fails the run when any reviewer could not read the change, and never reads as clean", async () => {
+    const files = ["a.ts", "b.ts"].map(path => ({ path, additions: 1, deletions: 0 }))
+    for (const filesRead of [["unrelated.ts"], ["a.ts"], ["a.ts", "a.ts"], ["a.ts", "not-b.ts"]]) {
+      await assert.rejects(runBuiltinStubbed("cross-family-review", { count: 1 },
+        () => ({ verdict: "approve", assessment: "clean", findings: [], diffRead: "read", filesRead }),
+        async () => ({ ...STUB_CHANGE, files, fileCount: files.length }),
+      ), /did not list/)
+    }
+
     // One reviewer reads, the other cannot: the run still fails rather than reporting the survivor.
     await assert.rejects(
       runBuiltinStubbed(

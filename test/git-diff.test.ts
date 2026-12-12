@@ -65,6 +65,24 @@ describe("resolveGitDiff", () => {
     await assert.rejects(resolveGitDiff(dir, { target: "main..main" }), /no changes/)
   })
 
+  test("complete manifests are opt-in and fingerprints cover changes beyond the file list cap", async (t) => {
+    const { dir, git } = repo(t)
+    for (let i = 0; i < 301; i++) writeFileSync(join(dir, `new-${i}.ts`), "one\n")
+    git("add", "-A")
+    git("commit", "-qm", "many")
+    const capped = await resolveGitDiff(dir, { target: "HEAD" })
+    const full = await resolveGitDiff(dir, { target: "HEAD", listAllFiles: true, maxInlineBytes: 0 })
+    assert.equal(capped.files.length, 300)
+    assert.equal(full.files.length, 301)
+    assert.equal(full.fingerprint, capped.fingerprint)
+
+    const path = await resolveGitDiff(dir, { target: ".", listAllFiles: true })
+    assert.equal(path.files.length, 302)
+    writeFileSync(join(dir, path.files.at(-1)!.path), "two\n")
+    git("add", "-A")
+    assert.notEqual((await resolveGitDiff(dir, { target: "." })).fingerprint, path.fingerprint)
+  })
+
   test("a diff over the inline cap is written to a file inside the repository and listed by file", async (t) => {
     const { dir, git } = repo(t)
     git("checkout", "-qb", "feature")

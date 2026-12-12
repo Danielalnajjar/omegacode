@@ -397,6 +397,26 @@ describe("CLI end-to-end (--fake)", () => {
     assert.equal(JSON.parse(status.stdout).status, "completed")
   })
 
+  test("detached resume cannot acknowledge an old result before the new attempt starts", async () => {
+    const env = { OMEGACODE_HOME: home }
+    const cmd = ["run", wf, "--fake", "--no-serve", "--json"]
+    const initial = await runCli(cmd, env)
+    assert.equal(initial.code, 0, initial.stderr)
+    const { runId } = JSON.parse(initial.stdout)
+    const resume = [...cmd, "--detach", "--resume", runId]
+    const rejected = await runCli([...resume, "--args", '{"count":2}'], env)
+    assert.equal(rejected.code, 1, rejected.stdout)
+    assert.doesNotMatch(rejected.stdout, /"started"/)
+    assert.match(rejected.stderr, /resume.*run\.log/)
+
+    const accepted = await runCli(resume, env)
+    assert.equal(accepted.code, 0, accepted.stderr)
+    const log = readFileSync(join(home, "runs", runId, "events.jsonl"), "utf8")
+    assert.equal(log.match(/"status":"started"/g)?.length, 2)
+    const waited = await runCli(["wait", runId, "--json", "--timeout-ms", "10000"], env)
+    assert.equal(waited.code, 0, waited.stderr)
+  })
+
   test("wait --json exits nonzero and reports a failed detached workflow", async () => {
     const bad = join(home, "throws.workflow.js")
     writeFileSync(

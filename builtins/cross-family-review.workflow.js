@@ -86,7 +86,7 @@ const resolveSpec = (input, topClaudeProfile, defaultEffort, fallbackLabel) => {
         })()
       : defaultEffort ?? defaults?.effort ?? "high"
   // ACP catalogs can offer another family's models (e.g. Claude through Antigravity).
-  const family = normalizeFamily(model.match(/^(gpt|claude|gemini|muse|grok)-/i)?.[1] ?? provider)
+  const family = normalizeFamily(model.match(/(?:^|\/)(gpt|claude|gemini|muse|grok)-/i)?.[1] ?? provider)
   const defaultName = defaults && family !== defaults.family ? model : defaults?.name ?? provider
   const name = typeof input.name === "string" && input.name.trim() ? input.name.trim() : defaultName
   const profile = cleanProfile(input.claudeProfile) ?? topClaudeProfile
@@ -218,6 +218,15 @@ if (explicitSynth && isExcluded(explicitSynth)) {
   )
 }
 
+phase("Review")
+
+// Resolve once, including the complete manifest even for changes over the normal file-list cap.
+const change = await gitDiff({ target: explicitTarget, listAllFiles: true })
+const changedPaths = change.files.map((f) => f.path)
+if (!changedPaths.length || changedPaths.length !== change.fileCount) {
+  throw new Error("cross-family-review: missing or incomplete file list for the change")
+}
+
 const REVIEW_SCHEMA = {
   type: "object",
   required: ["verdict", "assessment", "findings", "diffRead", "filesRead"],
@@ -226,7 +235,7 @@ const REVIEW_SCHEMA = {
     assessment: { type: "string" },
     diffRead: { type: "string", enum: ["read", "could_not_read"] },
     unreadableReason: { type: "string" },
-    filesRead: { type: "array", items: { type: "string" } },
+    filesRead: { type: "array", items: { type: "string" }, examples: [changedPaths] },
     findings: {
       type: "array",
       items: {
@@ -246,25 +255,18 @@ const REVIEW_SCHEMA = {
 
 const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3 }
 
-phase("Review")
-
 const focusBlock = focus ? "\nReview focus / context:\n" + focus + "\n" : ""
 
-// Resolved once by the host, deterministically; throws (failing the run) if nothing can be resolved
-// or the change is empty.
-const change = await gitDiff(explicitTarget ? { target: explicitTarget } : {})
-
-const fileList = (change.files || [])
+const fileList = change.files
   .map((f) => (change.kind === "diff" ? "- " + f.path + " (+" + f.additions + " -" + f.deletions + ")" : "- " + f.path))
   .join("\n")
-const moreFiles = change.fileCount > change.files.length ? "\n- … and " + (change.fileCount - change.files.length) + " more files" : ""
 const stats = change.fileCount + " files, +" + change.additions + " -" + change.deletions
 
 let changeBlock
 if (change.kind === "path") {
   changeBlock =
     "The target is a file or directory, not a diff: " + change.label + ". Read every file under it (" +
-    change.fileCount + " tracked files):\n" + fileList + moreFiles
+    change.fileCount + " tracked files):\n" + fileList
 } else if (change.diff !== null) {
   changeBlock =
     "The change under review is " + change.label + ": " + stats + ". It was computed for you; do not run git " +
@@ -273,7 +275,7 @@ if (change.kind === "path") {
   changeBlock =
     "The change under review is " + change.label + ": " + stats + ", " + change.bytes + " bytes — too large to " +
     "inline. It was computed for you; do not run git to find it. The complete diff is in the file " +
-    change.diffFile + "; read all of it (in chunks if needed) before judging. Changed files:\n" + fileList + moreFiles
+    change.diffFile + "; read all of it (in chunks if needed) before judging. Changed files:\n" + fileList
 }
 
 const reviewPrompt =
@@ -286,16 +288,20 @@ const reviewPrompt =
   "report issues you can point to in the code — no speculation, no style nits. Also give an " +
   "overall assessment (2-4 sentences) and verdict (approve|needs-changes|comment).\n\n" +
   "Also attest what you read. Set diffRead to \"read\" only if you read the entire change above, and list " +
-  "in filesRead the changed files you examined. If you could not read it (no file access, missing file, " +
+  "in filesRead every file you examined using its repository-relative path (use the new path for renames). " +
+  "If you could not read it (no file access, missing file, " +
   "truncated), set diffRead to \"could_not_read\" and say why in unreadableReason; do not guess at a verdict " +
   "for a change you did not read."
 
 // A reviewer that did not read the change must not read as a clean review.
 const unreadableReason = (res) => {
   if (res.diffRead !== "read") return res.unreadableReason || "reported it could not read the change"
-  if (change.kind === "diff" && (!Array.isArray(res.filesRead) || res.filesRead.length === 0)) {
-    return "claimed to have read the diff but listed no files it examined"
+  if (!Array.isArray(res.filesRead) || res.filesRead.length === 0) {
+    return "claimed to have read the change but listed no files it examined"
   }
+  const read = new Set(res.filesRead.map((path) => path.replace(/^\.\//, "")))
+  const missing = changedPaths.find((path) => !read.has(path))
+  if (missing) return "did not list " + missing + " in filesRead"
   return null
 }
 const changeSummary = {
@@ -331,8 +337,7 @@ while (reviews.length < targetCount) {
         effort: r.effort,
         sandbox: "read-only",
         ...(r.claudeProfile ? { claudeProfile: r.claudeProfile } : {}),
-        // The host hashes this key. Bind replay to the supplied patch, not just its size and counts.
-        key: `review:${JSON.stringify([r.name, r.provider, r.model, r.effort, r.claudeProfile ?? "", changeBlock])}`,
+        key: `review:${JSON.stringify([r.name, r.provider, r.model, r.effort, r.claudeProfile ?? "", change.fingerprint])}`,
         label: `review: ${r.name}`,
         phase: "Review",
         schema: REVIEW_SCHEMA,
@@ -341,6 +346,8 @@ while (reviews.length < targetCount) {
         family: r.family,
         provider: r.provider,
         model: r.model,
+        // Antigravity model variants can pin the effort. Reuse the known-working pair.
+        effort: r.provider === "acp-antigravity" ? r.effort : "medium",
         claudeProfile: r.claudeProfile,
         verdict: res.verdict,
         assessment: res.assessment,
@@ -429,7 +436,7 @@ const SYNTHESIS_SCHEMA = {
 
 const synthesize = (synthSource) => agent(
   `You are synthesizing ${reviews.length} independent full code reviews of ${target}, each from a ` +
-    `different reviewer. Merge them into one picture:\n` +
+    `different reviewer. Review input SHA-256: ${change.fingerprint}. Merge them into one picture:\n` +
     `1. Match findings that describe the same underlying issue — even when worded differently or ` +
     `pointing at slightly different lines — and merge them into one finding with foundBy listing ` +
     `every reviewer that caught it. Consensus findings are highest confidence; rank them first, ` +
@@ -447,7 +454,7 @@ const synthesize = (synthSource) => agent(
   {
     provider: synthSource.provider,
     model: synthSource.model,
-    effort: synthSource.effort ?? "medium",
+    effort: synthSource.effort,
     sandbox: "read-only",
     ...(synthSource.claudeProfile ? { claudeProfile: synthSource.claudeProfile } : {}),
     label: "synthesize",

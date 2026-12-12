@@ -189,9 +189,11 @@ export interface GitDiffFile {
 export interface GitDiffResult {
   /** "diff": a change set; "path": the target is a file or directory to read, with no diff. */
   kind: "diff" | "path"
+  /** SHA-256 of the patch or tracked path state, for content-sensitive replay. */
+  fingerprint: string
   /** What the change is, in words: the range, commit, path, or the default-branch comparison. */
   label: string
-  /** Changed files (kind "diff") or tracked files under the path (kind "path"), capped at 300. */
+  /** Changed files or tracked files under the path, capped at 300 unless listAllFiles is set. */
   files: GitDiffFile[]
   fileCount: number
   additions: number
@@ -207,6 +209,8 @@ export interface GitDiffOptions {
   /** Ref range ("a..b", "a...b"), single ref/commit, or file/dir path. Omit for the current branch against the default branch plus uncommitted changes. */
   target?: string
   maxInlineBytes?: number
+  /** Include the complete file list for workflows checking read coverage. */
+  listAllFiles?: boolean
 }
 
 /** The injected globals available inside a workflow file. */

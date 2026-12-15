@@ -91,15 +91,21 @@ test("CLI capabilities and parallel Cursor ACP research work with a configured h
       schema: { type: "object", properties: { source: { const: "fixture" } }, required: ["source"] }
     })))
   `)
-  const { stdout } = await exec(process.execPath, [...cliArgs, "run", workflow,
-    "--provider", "acp-cursor", "--model", "grok-4.7", "--effort", "medium", "--no-serve", "--json"], flags)
+  const runArgs = [...cliArgs, "run", workflow,
+    "--provider", "acp-cursor", "--model", "grok-4.7", "--effort", "medium", "--no-serve", "--json"]
+  await assert.rejects(exec(process.execPath, runArgs, {
+    ...flags, env: { ...env, CURSOR_PRIVATE_INFERENCE_CONFIG: "fixture" },
+  }), { stdout: /preflight acp-cursor on local failed: .*private-inference/ })
+  assert.deepEqual(records(project), [], "a refused login check must not launch Cursor")
+  const { stdout } = await exec(process.execPath, runArgs, flags)
   const outcome = JSON.parse(stdout)
   assert.equal(outcome.agentCounts.failed, 0)
   assert.deepEqual(outcome.result, [{ source: "fixture" }, { source: "fixture" }])
   const runs = records(project)
-  assert.equal(runs.length, 2)
-  assert.notEqual(runs[0][0].config, runs[1][0].config)
-  assert.notEqual(runs[0][0].home, runs[1][0].home)
+  assert.equal(runs.length, 3)
+  assert.equal(new Set(runs.map(run => run[0].config)).size, 3)
+  assert.equal(new Set(runs.map(run => run[0].home)).size, 3)
+  let probes = 0
   for (const run of runs) {
     const launch = run[0]
     assert.notEqual(launch.home, home)
@@ -116,11 +122,15 @@ test("CLI capabilities and parallel Cursor ACP research work with a configured h
       ["mode", "ask"], ["model", "grok-4.7"], ["reasoning", "medium"],
     ])
     const prompt = run.find(frame => frame.method === "session/prompt").params.prompt[0].text
-    assert.match(prompt, /Cite a primary source/)
-    assert.match(prompt, /JSON Schema:\n\{"type":"object"/)
+    if (prompt.includes("Reply only OK. Do not use tools.")) probes++
+    else {
+      assert.match(prompt, /Cite a primary source/)
+      assert.match(prompt, /JSON Schema:\n\{"type":"object"/)
+    }
     assertClean(run)
     assert.equal(existsSync(launch.home), false)
   }
+  assert.equal(probes, 1)
   assert.equal(process.env.HOME, home)
   for (const file of nativeFiles) assert.equal(readFileSync(file, "utf8"), nativeConfig)
   if (process.platform === "darwin") assert.equal(readFileSync(keychain, "utf8"), "synthetic keychain fixture")

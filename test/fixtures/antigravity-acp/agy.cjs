@@ -301,6 +301,10 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         return reply({ stopReason: "max_tokens" })
       }
       if (scenario === "permissions" || scenario === "permissions-empty") {
+        if (promptText.includes("Reply only OK. Do not use tools.")) {
+          textChunk("OK")
+          return reply({ stopReason: "end_turn" })
+        }
         const probes = JSON.parse(process.env.FAKE_AGY_PERM_PROBES || "[]")
         void Promise.all(
           probes.map((probe, idx) => new Promise((resolve) => {

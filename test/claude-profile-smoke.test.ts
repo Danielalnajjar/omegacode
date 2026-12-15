@@ -130,6 +130,22 @@ test("profile smoke exact resolution is bounded by the shared deadline", posixOn
   }
 })
 
+function writeFakeClaude(fakeClaude: string) {
+  writeFileSync(fakeClaude, [
+    `#!${process.execPath}`,
+    `const path = require('node:path')`,
+    `const lane = path.basename(process.cwd())`,
+    `const fs = require('node:fs')`,
+    `const probe = fs.existsSync(path.join(process.env.OMEGA_PROFILE_SMOKE_TRACE, 'probing.json'))`,
+    `if (probe) fs.appendFileSync(__filename + '.probes', lane + '\\n')`,
+    `const result = probe ? 'OK' : lane + ':' + process.env.OMEGA_PROFILE_SMOKE_NONCE`,
+    `const session = '00000000-0000-4000-8000-000000000001'`,
+    `console.log(JSON.stringify({ type: 'system', subtype: 'init', cwd: process.cwd(), session_id: session, tools: [], mcp_servers: [], model: 'claude-test', permissionMode: 'default', slash_commands: [], apiKeySource: 'none', output_style: 'default' }))`,
+    `console.log(JSON.stringify({ type: 'assistant', message: { id: 'msg_1', role: 'assistant', content: [{ type: 'text', text: result }], model: 'claude-test', stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }, parent_tool_use_id: null, session_id: session }))`,
+    `console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1, duration_api_ms: 1, num_turns: 1, result, session_id: session, total_cost_usd: 0, usage: { input_tokens: 1, output_tokens: 1 }, modelUsage: {}, permission_denials: [] }))`,
+  ].join("\n"), { mode: 0o700 })
+}
+
 test("profile smoke missing-third path aborts, settles owned children, and removes its run root", posixOnly, async () => {
   const parent = mkdtempSync(join(tmpdir(), "omega-profile-smoke-test-"))
   const root = join(parent, "owned-run")
@@ -141,7 +157,7 @@ test("profile smoke missing-third path aborts, settles owned children, and remov
     `if (!['profile-a', 'profile-b'].includes(id)) process.exit(78)`,
     `process.stdout.write(JSON.stringify({ profileId: id, label: id, configDir: '/profiles/' + id, claudeCodeExecutable: ${JSON.stringify(fakeClaude)} }))`,
   ].join("\n"), { mode: 0o700 })
-  writeFileSync(fakeClaude, `#!${process.execPath}\nsetInterval(() => {}, 1000)\n`, { mode: 0o700 })
+  writeFakeClaude(fakeClaude)
   chmodSync(fakeBb, 0o700)
   chmodSync(fakeClaude, 0o700)
 
@@ -159,11 +175,12 @@ test("profile smoke missing-third path aborts, settles owned children, and remov
         runWorkflow,
         root,
         dropLane: "A2",
-        deadlineMs: 750,
+        deadlineMs: 2_000,
         nonce: "missing-third-test",
       }),
       /deadline expired|ended before all children arrived/,
     )
+    assert.equal(readFileSync(fakeClaude + ".probes", "utf8"), "A1\nB\n")
     assert.ok(Date.now() - started < 10_000, "missing-third cleanup exceeded its bounded deadline")
     assert.equal(existsSync(root), false, "run-owned trace directory survived failure cleanup")
   } finally {
@@ -236,16 +253,7 @@ test("profile smoke proves a successful direct-SDK A/B/A run and ignores inherit
     `if (!['profile-a', 'profile-b'].includes(id)) process.exit(78)`,
     `process.stdout.write(JSON.stringify({ profileId: id, label: id, configDir: '/profiles/' + id, claudeCodeExecutable: ${JSON.stringify(fakeClaude)} }))`,
   ].join("\n"), { mode: 0o700 })
-  writeFileSync(fakeClaude, [
-    `#!${process.execPath}`,
-    `const path = require('node:path')`,
-    `const lane = path.basename(process.cwd())`,
-    `const result = lane + ':' + process.env.OMEGA_PROFILE_SMOKE_NONCE`,
-    `const session = '00000000-0000-4000-8000-000000000001'`,
-    `console.log(JSON.stringify({ type: 'system', subtype: 'init', cwd: process.cwd(), session_id: session, tools: [], mcp_servers: [], model: 'claude-test', permissionMode: 'default', slash_commands: [], apiKeySource: 'none', output_style: 'default' }))`,
-    `console.log(JSON.stringify({ type: 'assistant', message: { id: 'msg_1', role: 'assistant', content: [{ type: 'text', text: result }], model: 'claude-test', stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }, parent_tool_use_id: null, session_id: session }))`,
-    `console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1, duration_api_ms: 1, num_turns: 1, result, session_id: session, total_cost_usd: 0, usage: { input_tokens: 1, output_tokens: 1 }, modelUsage: {}, permission_denials: [] }))`,
-  ].join("\n"), { mode: 0o700 })
+  writeFakeClaude(fakeClaude)
   chmodSync(fakeBb, 0o700)
   chmodSync(fakeClaude, 0o700)
 
@@ -265,6 +273,7 @@ test("profile smoke proves a successful direct-SDK A/B/A run and ignores inherit
       deadlineMs: 5_000,
       nonce: "successful-a-b-a",
     })
+    assert.equal(readFileSync(fakeClaude + ".probes", "utf8"), "A1\nB\n")
     assert.deepEqual(receipt.resultMarkers, ["A1:successful-a-b-a", "B:successful-a-b-a", "A2:successful-a-b-a"])
     assert.equal(receipt.routeBoundary, "direct-claude-agent-sdk")
     assert.equal(receipt.observedDirectSdkChildren, 3)

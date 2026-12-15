@@ -79,7 +79,14 @@ export async function runClaudeProfileSmoke(options) {
     delete process.env.OMEGA_PROFILE_SMOKE_DROP_LANE
     if (options.dropLane) process.env.OMEGA_PROFILE_SMOKE_DROP_LANE = options.dropLane
 
+    // Login probes run serially before the first agent queues. They must verify
+    // their own binding and finish before the three work children can rendezvous.
+    const probing = join(trace, "probing.json")
+    writeFileSync(probing, JSON.stringify(expectedDigests), { mode: 0o600 })
     runPromise = Promise.resolve(options.runWorkflow({
+      onEvent(event) {
+        if (event.type === "agent" && event.state === "queued") rmSync(probing, { force: true })
+      },
       file: join(here, "../examples/claude-profile-routing-smoke.workflow.js"),
       args: { profileA: options.profileA, profileB: options.profileB, model: options.model, traceRoot: root, nonce },
       signal: controller.signal,
@@ -91,6 +98,7 @@ export async function runClaudeProfileSmoke(options) {
       arrivalsPromise.then((arrivals) => ({ kind: "arrivals", arrivals })),
       runPromise.then((outcome) => ({ kind: "outcome", outcome })),
     ])
+    if (existsSync(join(trace, "wrong-binding"))) throw new Error("profile smoke probe did not observe its expected binding")
     if (first.kind === "outcome") throw new Error(`profile smoke run ended before all children arrived: ${first.outcome.error ?? first.outcome.status}`)
     const arrivals = first.arrivals
     assertArrivals(arrivals, expectedDigests, nonce)

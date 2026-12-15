@@ -455,9 +455,9 @@ export class Runtime {
 
   /** No journal, fanout or retry: one ordinary worker call per login. */
   private async probe(route: AgentSpec, machine?: RemoteMachine): Promise<void> {
-    const { provider, model, cwd, claudeProfile } = route
+    const { provider, model, effort, cwd, claudeProfile } = route
     const spec: AgentSpec = {
-      prompt: "Reply only OK. Do not use tools.", provider, model, cwd, claudeProfile, approval: "never",
+      prompt: "Reply only OK. Do not use tools.", provider, model, effort, cwd, claudeProfile, approval: "never",
       // These workers only support full access. Never grant it unless the caller did.
       sandbox: provider === "pi" || provider === "opencode" ? route.sandbox : "read-only",
     }

@@ -111,9 +111,17 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
       assert.deepEqual([mode, model, effort], ["ask", "grok-4.7", "medium"])
       assert.ok(Array.isArray(params.prompt) && params.prompt.length === 1)
       assert.equal(params.prompt[0].type, "text")
-      assert.match(params.prompt[0].text, /Inspect the fixture/)
       marker = params.prompt[0].text.split("\n").at(-1)
       assert.match(marker, /^OMEGA_CURSOR_COMPLETE_[0-9a-f-]+$/)
+      if (params.prompt[0].text.includes("Reply only OK. Do not use tools.")) {
+        message("agent_message_chunk", "OK\n" + marker)
+        return reply({ stopReason: "end_turn" })
+      }
+      if (scenario === "review-refusal") {
+        assert.match(params.prompt[0].text, /\+export const c = 3/)
+        return send({ id, error: { code: -32602, message: "Review refused" } })
+      }
+      assert.match(params.prompt[0].text, /Inspect the fixture/)
       promptId = id
       message("agent_thought_chunk", "Checking source")
       if (scenario === "timeout" || scenario === "cancel") return

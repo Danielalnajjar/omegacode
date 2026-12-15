@@ -757,22 +757,28 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
         const args = process.argv.slice(2)
         const flag = name => args[args.indexOf(name) + 1]
         if (args[0] === "--version") { console.log("1.0.106"); process.exit(0) }
+        const prompt = require("node:fs").readFileSync(flag("--prompt-file"), "utf8")
+        if (prompt.includes("Reply only OK. Do not use tools.")) {
+          console.log(JSON.stringify({ type: "text", data: "OK" }))
+          console.log(JSON.stringify({ type: "end", stopReason: "end_turn" }))
+          return
+        }
         if (flag("-m") !== "${MODELS.grokBuildFast}") {
           console.error("unknown model id " + flag("-m"))
           process.exit(2)
         }
-        const prompt = require("node:fs").readFileSync(flag("--prompt-file"), "utf8")
         if (flag("--sandbox") !== "read-only" || !prompt.includes("+export const c = 3")) process.exit(3)
         const review = { verdict: "comment", assessment: "reviewed", findings: [], diffRead: "read", filesRead: ["a.ts", "c.ts"] }
         console.log(JSON.stringify({ type: "text", data: JSON.stringify(review) }))
         console.log(JSON.stringify({ type: "end", stopReason: "end_turn" }))
       `, { mode: 0o755 })
+      writeFileSync(join(cwd, "scenario"), "review-refusal")
       const log = join(home, "agy-log.jsonl")
       const env = {
         ...process.env, HOME: home, AGY_BIN: join(root, "test/fixtures/antigravity-acp/agy.cjs"),
         FAKE_AGY_SCENARIO: "permissions-empty", FAKE_AGY_LOG: log,
         FAKE_AGY_PERM_PROBES: JSON.stringify([{ id: "edit", toolCall: { kind: "edit", rawInput: { TargetFile: "c.ts" } } }]),
-        CURSOR_AGENT_BIN: join(home, "must-not-launch"), CURSOR_PRIVATE_INFERENCE_CONFIG: "fixture",
+        CURSOR_AGENT_BIN: join(root, "test/fixtures/cursor-acp/agent.cjs"),
         GROK_BIN: grok, GH_TOKEN: "unused-fixture",
       }
       const cli = (...args: string[]) => spawnSync(process.execPath,
@@ -786,14 +792,14 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       }
 
       const gemini = { provider: "acp-antigravity" }
-      const recovered = run(1, [gemini, { provider: "acp-cursor" }, { provider: "grok", model: "grok" }, { provider: "grok" }])
+      const recovered = run(1, [gemini, { provider: "acp-cursor", effort: "medium" }, { provider: "grok", model: "grok" }, { provider: "grok" }])
       assert.equal(recovered.status, 0, recovered.stdout + recovered.stderr)
       const done = JSON.parse(recovered.stdout)
       assert.equal(done.status, "completed")
       assert.deepEqual(done.agentCounts, { done: 1, failed: 3, unfinished: 0, skipped: 0 })
       assert.match(readFileSync(log, "utf8"), /"optionId":"do-not-run"/)
       assert.match(done.agents[0].error, /without assistant text/)
-      assert.match(done.agents[1].error, /private-inference/)
+      assert.match(done.agents[1].error, /Cursor rejected an ACP request/)
       assert.ok(done.agents[2].error.includes("unknown model id " + MODELS.grok))
       assert.equal(done.result.reviewers[0].model, MODELS.grokBuildFast)
 

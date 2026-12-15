@@ -30,7 +30,7 @@ export const MODELS: Models = Object.freeze(Object.assign(Object.create(null), {
   /** Codex (OpenAI) Sol. */
   sol: "gpt-6.2-sol",
   /** Codex (OpenAI) Astra. */
-  astra: "gpt-6.2-astra",
+  astra: "gpt-6.3-astra",
   /** Codex (OpenAI) Terra. */
   terra: "gpt-6.1-terra",
   /** Codex (OpenAI) Luna. */

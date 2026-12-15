@@ -126,7 +126,7 @@ describe("Phase 3 saved builtins", () => {
     setupEnv(t)
 
     stubReviewReads(t)
-    // Excluding codex & gemini should pick Muse + Claude, synthesizing with first surviving (Muse),
+    // Excluding codex & gemini should pick Claude + Muse, synthesizing with first surviving (Claude),
     // while forwarding claudeProfile to Claude only (not failing non-Claude calls).
     const two = await runBuiltinFake("cross-family-review", {
       target: "main..HEAD",
@@ -140,13 +140,13 @@ describe("Phase 3 saved builtins", () => {
     assert.deepEqual(
       reviewDispatches.map((d) => [d.provider, d.model]),
       [
-        ["muse", MODELS.museEmber],
         ["claude-code", MODELS.opus],
+        ["muse", MODELS.museEmber],
       ],
     )
     const synthDispatches = two.dispatched.filter((d) => d.phaseTitle === "Synthesize")
     assert.equal(synthDispatches.length, 1)
-    assert.equal(synthDispatches[0]!.provider, "muse")
+    assert.equal(synthDispatches[0]!.provider, "claude-code")
     const out = two.result as { target: string; reviewers: Array<{ provider: string }>; verdict: string }
     assert.equal(out.target, "main..HEAD")
     assert.equal(out.reviewers.length, 2)
@@ -438,28 +438,29 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       ],
     )
 
-    // Default-panel fallback: when Codex (usage limit) and Muse (429) fail, backfill in panel order to reach count=2
+    // Default-panel fallback: Neon high -> Opus high -> Astra medium -> Muse Ember xhigh -> Cursor Grok high.
+    // When Neon (usage limit) and Astra (429) fail, backfill in panel order to reach count=2 (Opus + Muse).
     const fallback = await runBuiltinStubbed("cross-family-review", "HEAD~2..HEAD", (_p, opts) => {
       if (opts?.phase === "Synthesize") {
         return { verdict: "approve", findings: [], report: "merged after fallback" }
       }
-      if (opts?.provider === "codex") throw new Error("You've hit your usage limit")
-      if (opts?.provider === "muse") throw new Error("API error 429: Subscription quota exhausted")
+      if (opts?.provider === "acp-antigravity") throw new Error("You've hit your usage limit")
+      if (opts?.provider === "codex") throw new Error("API error 429: Subscription quota exhausted")
       return { verdict: "approve", assessment: "clean", findings: [], ...READ }
     })
     assert.deepEqual(
-      fallback.calls.filter((c) => c.opts?.phase === "Review").map((c) => [c.opts?.provider, c.opts?.model]),
+      fallback.calls.filter((c) => c.opts?.phase === "Review").map((c) => [c.opts?.provider, c.opts?.model, c.opts?.effort]),
       [
-        ["codex", MODELS.sol],
-        ["acp-antigravity", MODELS.geminiNeon],
-        ["muse", MODELS.museEmber],
-        ["claude-code", MODELS.opus],
+        ["acp-antigravity", MODELS.geminiNeon, "high"],
+        ["claude-code", MODELS.opus, "high"],
+        ["codex", MODELS.astra, "medium"],
+        ["muse", MODELS.museEmber, "xhigh"],
       ],
     )
     assert.equal(fallback.calls.filter((c) => c.opts?.phase === "Synthesize").length, 1)
     assert.deepEqual(
       (fallback.result as { reviewers: Array<{ provider: string }> }).reviewers.map((r) => r.provider),
-      ["acp-antigravity", "claude-code"],
+      ["claude-code", "muse"],
     )
 
     // Explicit reviewers with count=1 walks the ordered list until one succeeds (stopping before later fallbacks)
@@ -516,9 +517,9 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
     let calls = 0
     for (const args of [
       { authorFamily: "claude", reviewers: [{ provider: "acp-antigravity", model: "opus" }] },
-      { authorFamily: "openai", reviewers: [{ provider: "opencode", model: "openai/" + MODELS.sol }] },
+      { authorFamily: "openai", reviewers: [{ provider: "opencode", model: "openai/" + MODELS.astra }] },
       { skipProviders: ["acp-antigravity"], reviewers: [{ provider: "acp-antigravity", model: "opus" }] },
-      { authorFamily: "codex", synthesizer: { provider: "acp-cursor", model: "sol" } },
+      { authorFamily: "codex", synthesizer: { provider: "acp-cursor", model: "astra" } },
     ]) {
       await assert.rejects(runBuiltinStubbed("cross-family-review", args, () => calls++), /conflicts with exclusions/)
     }
@@ -538,6 +539,126 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       : { verdict: "approve", assessment: "ok", findings: [], ...READ })
     assert.deepEqual(result.calls.map(c => c.opts?.provider), ["acp-cursor", "muse", "acp-cursor"])
     assert.equal(result.calls[0]!.opts?.model, MODELS.grok)
+  })
+
+  test("cross-family-review routes Neon high -> Opus high -> Astra medium across authors, provider-only Codex, fallbacks, explicit overrides, and refuses retired Sol", async () => {
+    const cleanReview = (_p: string, opts?: AgentOpts) =>
+      opts?.phase === "Synthesize"
+        ? { verdict: "approve", findings: [], report: "combined" }
+        : { verdict: "approve", assessment: "ok", findings: [], ...READ }
+
+    // Default panel order without author exclusions (count=3 proves full Neon -> Opus -> Astra order and efforts).
+    const allThree = await runBuiltinStubbed("cross-family-review", { target: "HEAD~1..HEAD", count: 3 }, cleanReview)
+    assert.deepEqual(
+      allThree.calls.filter((c) => c.opts?.phase === "Review").map((c) => [c.opts?.provider, c.opts?.model, c.opts?.effort]),
+      [
+        ["acp-antigravity", MODELS.geminiNeon, "high"],
+        ["claude-code", MODELS.opus, "high"],
+        ["codex", MODELS.astra, "medium"],
+      ],
+    )
+
+    // Author exclusion matrix (Gemini, Claude, Codex) for count=1 and count=2.
+    const authorMatrix: Array<[string, number, Array<[string, string, string]>]> = [
+      ["gemini", 1, [["claude-code", MODELS.opus, "high"]]],
+      ["gemini", 2, [["claude-code", MODELS.opus, "high"], ["codex", MODELS.astra, "medium"]]],
+      ["claude", 1, [["acp-antigravity", MODELS.geminiNeon, "high"]]],
+      ["claude", 2, [["acp-antigravity", MODELS.geminiNeon, "high"], ["codex", MODELS.astra, "medium"]]],
+      ["codex", 1, [["acp-antigravity", MODELS.geminiNeon, "high"]]],
+      ["codex", 2, [["acp-antigravity", MODELS.geminiNeon, "high"], ["claude-code", MODELS.opus, "high"]]],
+    ]
+    for (const [authorFamily, count, expected] of authorMatrix) {
+      const run = await runBuiltinStubbed("cross-family-review", { target: "HEAD~1..HEAD", authorFamily, count }, cleanReview)
+      assert.deepEqual(
+        run.calls.filter((c) => c.opts?.phase === "Review").map((c) => [c.opts?.provider, c.opts?.model, c.opts?.effort]),
+        expected,
+        `authorFamily=${authorFamily} count=${count}`,
+      )
+    }
+
+    // Fallback when Neon fails for Claude-authored count=2: backfills Astra medium + Muse Ember xhigh (never Sol or author Claude).
+    const claudeAuthorNeonDown = await runBuiltinStubbed(
+      "cross-family-review",
+      { target: "HEAD~1..HEAD", authorFamily: "claude", count: 2 },
+      (_p, opts) => {
+        if (opts?.phase === "Synthesize") return { verdict: "approve", findings: [], report: "combined" }
+        if (opts?.provider === "acp-antigravity") throw new Error("quota exhausted")
+        return { verdict: "approve", assessment: "ok", findings: [], ...READ }
+      },
+    )
+    assert.deepEqual(
+      claudeAuthorNeonDown.calls.filter((c) => c.opts?.phase === "Review").map((c) => [c.opts?.provider, c.opts?.model, c.opts?.effort]),
+      [
+        ["acp-antigravity", MODELS.geminiNeon, "high"],
+        ["codex", MODELS.astra, "medium"],
+        ["muse", MODELS.museEmber, "xhigh"],
+      ],
+    )
+    assert.deepEqual(
+      (claudeAuthorNeonDown.result as { reviewers: Array<{ provider: string; model: string }> }).reviewers.map((r) => [r.provider, r.model]),
+      [
+        ["codex", MODELS.astra],
+        ["muse", MODELS.museEmber],
+      ],
+    )
+
+    // Provider-only Codex requests (including exact w-2782 shape { provider: "codex", effort: "high" }) default to Astra, never Sol.
+    const providerOnlyCodex = await runBuiltinStubbed(
+      "cross-family-review",
+      { target: "HEAD~1..HEAD", count: 1, reviewers: [{ provider: "codex", effort: "high" }] },
+      cleanReview,
+    )
+    assert.deepEqual(
+      providerOnlyCodex.calls.map((c) => [c.opts?.provider, c.opts?.model, c.opts?.effort]),
+      [["codex", MODELS.astra, "high"]],
+    )
+    const providerOnlyDefaultEffort = await runBuiltinStubbed(
+      "cross-family-review",
+      { target: "HEAD~1..HEAD", count: 1, reviewers: [{ provider: "codex" }] },
+      cleanReview,
+    )
+    assert.deepEqual(
+      providerOnlyDefaultEffort.calls.map((c) => [c.opts?.provider, c.opts?.model, c.opts?.effort]),
+      [["codex", MODELS.astra, "medium"]],
+    )
+
+    // Explicit non-Sol model overrides are preserved verbatim.
+    const explicitOverrides = await runBuiltinStubbed(
+      "cross-family-review",
+      {
+        target: "HEAD~1..HEAD",
+        reviewers: [
+          { provider: "codex", model: MODELS.terra, effort: "low" },
+          { provider: "acp-antigravity", model: "geminiCarbon", effort: "high" },
+        ],
+        synthesizer: { provider: "codex" },
+      },
+      cleanReview,
+    )
+    assert.deepEqual(
+      explicitOverrides.calls.map((c) => [c.opts?.phase, c.opts?.provider, c.opts?.model, c.opts?.effort]),
+      [
+        ["Review", "codex", MODELS.terra, "low"],
+        ["Review", "acp-antigravity", MODELS.geminiCarbon, "high"],
+        ["Synthesize", "codex", MODELS.astra, "medium"],
+      ],
+    )
+
+    // Retired Sol model overrides are refused before launching any agent.
+    let retiredCalls = 0
+    for (const args of [
+      { target: "HEAD~1..HEAD", count: 1, reviewers: [{ provider: "codex", model: "sol" }] },
+      { target: "HEAD~1..HEAD", count: 1, reviewers: [{ provider: "codex", model: MODELS.sol }] },
+      { target: "HEAD~1..HEAD", count: 1, reviewers: [{ provider: "opencode", model: `openai/${MODELS.sol}` }] },
+      { target: "HEAD~1..HEAD", count: 1, reviewers: [{ provider: "codex", model: "gpt-6.1-sol" }] },
+      { target: "HEAD~1..HEAD", count: 2, synthesizer: { provider: "codex", model: "sol" } },
+    ]) {
+      await assert.rejects(runBuiltinStubbed("cross-family-review", args, () => {
+        retiredCalls++
+        return {}
+      }), /retired \(Sol\)/)
+    }
+    assert.equal(retiredCalls, 0)
   })
 
   test("cross-family-review falls back only among successful reviewers for implicit synthesis", async () => {
@@ -1057,7 +1178,7 @@ test("Crew holds: null reviewers/count=1 and Neon/Carbon before Grok skip paused
   for (const args of [{ reviewers: null }, {}]) {
     const out = await review(args)
     assert.equal(out.status, "completed", out.error)
-    assert.deepEqual(out.dispatched.map(d => d.provider), ["muse"])
+    assert.deepEqual(out.dispatched.map(d => d.provider), ["claude-code"])
   }
   const premise = await runBuiltinFake("premise-check", { plan: "Check a plan", count: 1 }, cwd)
   assert.deepEqual(premise.dispatched.map(d => d.provider), ["acp-cursor"])

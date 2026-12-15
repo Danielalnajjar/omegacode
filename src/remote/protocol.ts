@@ -1,7 +1,7 @@
 // Wire format between a run and `omegacode remote <command>` on another machine (ADR 0003).
 //
 // Requests: one JSON line on stdin, then the raw bytes the request declares (`payloadBytes`), then,
-// for `run` and `prepare`, control lines such as {"t":"abort"}. The run keeps their stdin open
+// for `run`, `prepare` and `signin`, control lines such as {"t":"abort"}. The run keeps their stdin open
 // until it has the reply, so EOF there means the run gave up and aborts them.
 // Replies: JSON lines on stdout, each tagged `ocr: PROTOCOL_VERSION` so a stray line from a login
 // shell can never be mistaken for one. A `bytes` line is followed by exactly that many raw bytes.
@@ -11,10 +11,11 @@
 import type { DispatchOrigin } from "../runtime/provider-gate.js"
 import type { AgentResult, AgentSpec, AgentUsage } from "../dsl/types.js"
 import type { WorkerProgress } from "../worker/index.js"
+import type { SigninRoute } from "../runtime/preflight.js"
 
 export const PROTOCOL_VERSION = 1
 
-export const REMOTE_COMMANDS = ["hello", "have", "prepare", "run", "collect", "cleanup"] as const
+export const REMOTE_COMMANDS = ["hello", "have", "prepare", "run", "collect", "cleanup", "signin"] as const
 export type RemoteCommand = (typeof REMOTE_COMMANDS)[number]
 
 export interface HaveRequest { repoKey: string }
@@ -48,6 +49,14 @@ export interface RunRequest {
 }
 export interface RunReply { result: AgentResult }
 
+/** A route's sign-in check, run in a scratch directory with the machine's own logins (no worktree). */
+export interface SigninRequest {
+  origin: DispatchOrigin
+  route: SigninRoute
+  fake: boolean
+  claudeModel?: string
+}
+
 export interface CollectRequest { repoKey: string; name: string; base: string; index: number }
 /** `changed` replies are preceded by a `bytes` line carrying a bundle of `ref` minus the base. */
 export interface CollectReply { changed: boolean; head?: string; ref?: string; snapshot?: boolean }
@@ -74,6 +83,7 @@ export const REQUEST_KEYS: Record<RemoteCommand, readonly string[]> = {
   run: ["origin", "spec", "name", "fake", "claudeModel", "timeoutMs"],
   collect: ["repoKey", "name", "base", "index"],
   cleanup: ["repoKey", "name"],
+  signin: ["origin", "route", "fake", "claudeModel"],
 } satisfies { [C in RemoteCommand]: readonly (keyof RequestOf<C> & string)[] }
 
 type RequestOf<C extends RemoteCommand> = {
@@ -83,6 +93,7 @@ type RequestOf<C extends RemoteCommand> = {
   run: RunRequest
   collect: CollectRequest
   cleanup: CleanupRequest
+  signin: SigninRequest
 }[C]
 
 /** Every AgentSpec field; the compile-time check below fails when a new field is not listed. */

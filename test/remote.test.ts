@@ -643,6 +643,7 @@ test("remote runner rechecks carried scope after transfer and returns new crew I
     const held = await run()
     assert.equal(held.errorCode, "provider_held", held.error)
     assert.deepEqual(calls(f), [])
+    assert.ok(!existsSync(join(f.farHome, "signin.log")), "a held provider gets no sign-in call on the machine")
     assert.ok(crew.calls().some(c => c.remote && c.threadId === "thr_original" && c.originCrewIds.includes("w-1001")))
     crew.set("open", [])
     assert.equal((await run(held.runId)).status, "completed")

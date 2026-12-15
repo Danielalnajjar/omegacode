@@ -20,6 +20,8 @@ export interface MachineEntry {
   providers?: string[]
   /** SSH destination (`user@host` or an ssh_config alias). Absent: the machine takes no remote agents. */
   ssh?: string
+  /** The ssh client to use instead of `ssh`, such as `["tailscale", "ssh"]` for an instabox. */
+  sshCommand?: string[]
 }
 
 /** A validated machine other than the run's own. */
@@ -28,6 +30,7 @@ export interface RemoteMachine {
   label: string
   ssh: string
   providers?: string[]
+  sshCommand?: string[]
 }
 
 export interface LiveMachine {
@@ -148,6 +151,11 @@ export class MachinePlan {
     return found
   }
 
+  /** Add machines validated after the run started (instabox VMs). */
+  extend(other: MachinePlan): void {
+    for (const [name, machine] of other.byName) this.byName.set(name, machine)
+  }
+
   remotes(): RemoteMachine[] {
     const seen = new Map<string, RemoteMachine>()
     for (const m of this.byName.values()) if (m !== "local") seen.set(m.hostId, m)
@@ -156,13 +164,14 @@ export class MachinePlan {
 }
 
 /**
- * Resolve every declared name against the table and the live BB list. Throws one MachineError
+ * Resolve every declared name against the table (plus `extra` entries) and the live BB list. Throws one MachineError
  * listing every problem, so a run with two bad names reports both at once.
  */
-export async function resolveMachines(names: string[], sources: MachineSources = defaultMachineSources): Promise<MachinePlan> {
+export async function resolveMachines(names: string[], sources: MachineSources = defaultMachineSources, extra: MachineEntry[] = []): Promise<MachinePlan> {
   if (names.length === 0) return MachinePlan.empty()
   const tablePath = sources.tablePath()
-  const table = loadMachineTable(tablePath)
+  // `extra`: machines this run created (instabox VMs), validated like any table entry.
+  const table = [...extra, ...loadMachineTable(tablePath)]
   const [live, localId] = await Promise.all([sources.liveMachines(), sources.localHostId()])
   if (!localId) throw new MachineError("cannot tell which BB machine this run is on (no hostId from `bb status --json` and no ~/.bb/host-id or ~/.bb-machines/*/host-id)")
   const problems: string[] = []
@@ -193,7 +202,7 @@ export async function resolveMachines(names: string[], sources: MachineSources =
       problems.push(`machine "${name}" (${entry.label}) has no "ssh" target in ${tablePath}, so it cannot run remote agents`)
       continue
     }
-    byName.set(name.trim().toLowerCase(), { hostId: entry.hostId, label: entry.label, ssh: entry.ssh, ...(entry.providers ? { providers: entry.providers } : {}) })
+    byName.set(name.trim().toLowerCase(), { hostId: entry.hostId, label: entry.label, ssh: entry.ssh, ...(entry.providers ? { providers: entry.providers } : {}), ...(entry.sshCommand ? { sshCommand: entry.sshCommand } : {}) })
   }
   if (problems.length > 0) throw new MachineError(problems.join("; "))
   return new MachinePlan(byName)

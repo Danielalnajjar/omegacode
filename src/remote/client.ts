@@ -20,8 +20,14 @@ export function remoteCommandLine(command: RemoteCommand): string {
   return `${process.env.OMEGACODE_REMOTE_COMMAND || "omegacode"} remote ${command}`
 }
 
-export const sshTransport: RemoteTransport = (machine, command) =>
-  spawn("ssh", [...SSH_OPTIONS, machine.ssh, "--", remoteCommandLine(command)], { stdio: ["pipe", "pipe", "pipe"] })
+export const sshTransport: RemoteTransport = (machine, command) => {
+  // `tailscale ssh` hands every argument after the destination to ssh as the remote command, so it
+  // gets the command alone; Tailscale sets its own host-key and proxy options.
+  const [bin, ...args] = machine.sshCommand
+    ? [...machine.sshCommand, machine.ssh, remoteCommandLine(command)]
+    : ["ssh", ...SSH_OPTIONS, machine.ssh, "--", remoteCommandLine(command)]
+  return spawn(bin!, args, { stdio: ["pipe", "pipe", "pipe"] })
+}
 
 /** A remote call ended without a terminal line, or its framing was broken. */
 export class RemoteConnectionError extends Error {
@@ -170,7 +176,7 @@ export function remoteCall(o: RemoteCallOpts): Promise<unknown> {
     }
     child.stdin.write(JSON.stringify(o.request) + "\n")
     if (o.payload && o.payload.length > 0) child.stdin.write(o.payload)
-    // `run` and `prepare` keep stdin open: closing it is how the helper learns the run gave up.
-    if (o.command !== "run" && o.command !== "prepare") child.stdin.end()
+    // `run`, `prepare` and `signin` keep stdin open: closing it is how the helper learns the run gave up.
+    if (o.command !== "run" && o.command !== "prepare" && o.command !== "signin") child.stdin.end()
   })
 }

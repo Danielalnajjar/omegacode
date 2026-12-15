@@ -23,14 +23,15 @@ import {
   writeResult,
 } from "./journal.js"
 import { checkProviderModelPair, checkSpecEnum, Runtime, type StartCriticalAgent } from "./primitives.js"
-import { parseWorkflow } from "./sandbox.js"
+import { compileWorkflowBody, parseWorkflow } from "./sandbox.js"
 import { TerminalRenderer } from "./progress.js"
 import { runInSandbox } from "./sandbox.js"
 import { countAgentStates, isValidRunId, type AgentCounts } from "./run-store.js"
 import { resolveRunModes } from "./run-modes.js"
 import { planMachines } from "../remote/agent.js"
 import { sshTransport, type RemoteTransport } from "../remote/client.js"
-import type { MachinePlan, MachineSources } from "../remote/machines.js"
+import { defaultMachineSources, MachineError, type MachinePlan, type MachineSources } from "../remote/machines.js"
+import { instaboxNames, Instaboxes, isInstaboxName, type HolderRoute, type InstaboxOptions } from "../remote/instabox.js"
 
 export interface RunOverrides {
   provider?: ProviderId
@@ -78,6 +79,10 @@ export interface RunOptions {
   remoteTransport?: RemoteTransport
   /** Where machine names resolve (default: Crew's table and the live `bb machine list`). */
   machineSources?: MachineSources
+  /** Allows instabox-N machine names: thread VMs this run creates and deletes (CLI flags only). */
+  instabox?: InstaboxOptions
+  /** false: skip the per-route sign-in check, for embedders whose providers are scripted. */
+  signinChecks?: boolean
 }
 
 export interface RunOutcome {
@@ -99,13 +104,16 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   if (opts.runId && opts.resumeRunId) throw new Error("runId and resumeRunId are mutually exclusive")
   if (opts.runId && !isValidRunId(opts.runId)) throw new Error(`invalid runId: ${opts.runId}`)
   if (opts.resumeRunId && !isValidRunId(opts.resumeRunId)) throw new Error(`invalid resumeRunId: ${opts.resumeRunId}`)
-
+  const runId = opts.resumeRunId ?? opts.runId ?? newRunId()
+  const instaboxes = new Instaboxes(runId, opts.instabox ?? {})
   const filePath = resolve(opts.file)
   let source: string
   let fileHash: string
   let parsed: ReturnType<typeof parseWorkflow>
   let defaults: RunDefaults
   let machines: MachinePlan
+  let boxes: string[]
+  const sources = opts.machineSources ?? defaultMachineSources
   const remoteTransport = opts.remoteTransport ?? sshTransport
   try {
     source = readFileSync(filePath, "utf8")
@@ -121,13 +129,15 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     parsed = parseWorkflow(source)
     defaults = resolveDefaults(parsed.meta, opts)
     // Every declared machine is checked before any agent starts (ADR 0003), on resume as well.
-    machines = await planMachines(parsed.meta.machines ?? [], remoteTransport, opts.machineSources)
+    // Instabox names are refused here unless allowed; their VMs are created once the run has started.
+    const declared = parsed.meta.machines ?? []
+    boxes = instaboxNames(declared, opts.instabox)
+    machines = await planMachines(declared.filter((name) => !isInstaboxName(name)), remoteTransport, sources)
   } catch (err) {
     if (opts.runId && !opts.resumeRunId) await writePreflightFailure(opts.runId, filePath, err)
     throw err
   }
 
-  const runId = opts.resumeRunId ?? opts.runId ?? newRunId()
   let loaded: LoadedJournal = { results: new Map(), indexByKey: new Map() }
   if (opts.resumeRunId) {
     // A typo'd / unknown run id must fail loudly: silently starting a fresh run under the typo'd id
@@ -140,6 +150,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     throw new Error(`run "${runId}" already has a journal; use --resume ${runId} instead`)
   }
   const modes = resolveRunModes(opts, loaded.meta, opts.resumeRunId !== undefined)
+  if (boxes.length > 0 && modes.fake) throw new MachineError("a --fake run cannot create instabox machines")
   defaults.agentTimeoutMs = resolveAgentTimeoutMs(opts.overrides?.agentTimeoutMs, loaded.meta?.agentTimeoutMs)
   const seed = loaded.meta?.seed ?? randomSeed()
   const baseTimeMs = loaded.meta?.createdAt ?? Date.now()
@@ -160,6 +171,9 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   let sawProviderProgress = false
   let sawCriticalProgress = false
   let startupFailure: string | undefined
+  let signinFailure: string | undefined
+  let ttlExpired = false
+  let ttlTimer: ReturnType<typeof setTimeout> | undefined
   const failStartup = (message: string) => {
     if (ac.signal.aborted) return
     startupFailure = message
@@ -268,9 +282,30 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     },
     onProviderProgress: noteProviderProgress,
     machines,
+    signinChecks: !modes.fake && opts.signinChecks !== false,
+    onSigninFailure: (message) => {
+      if (ac.signal.aborted) return
+      signinFailure = message
+      ac.abort()
+    },
     remote: { transport: remoteTransport, fake: modes.fake, claudeModel: opts.overrides?.claudeModel ?? (defaults.provider === "claude-code" ? defaults.model : undefined) },
   })
   try {
+    if (boxes.length > 0) {
+      // Nothing is created for a body that cannot compile.
+      compileWorkflowBody(parsed.body, filePath)
+      const holder: HolderRoute = defaults.provider === "claude-code"
+        ? { provider: "claude-code", ...(defaults.model ? { model: defaults.model } : {}) }
+        : { provider: "codex", ...(defaults.provider === "codex" && defaults.model ? { model: defaults.model } : {}) }
+      // The TTL runs from the start of provisioning, so a slow VM cannot outlive it.
+      const deadline = Date.now() + opts.instabox!.ttlMs!
+      ttlTimer = setTimeout(() => {
+        ttlExpired = true
+        ac.abort()
+      }, deadline - Date.now())
+      const created = await instaboxes.provision(boxes, sources, holder, deadline, ac.signal)
+      machines.extend(await planMachines(boxes, remoteTransport, sources, created))
+    }
     // The abort signal MUST reach the sandbox (M13 wiring): the vm timeout bounds only synchronous
     // execution, so without it `await new Promise(() => {})` in a workflow body would hang this
     // await forever after Ctrl-C — the finally below (interrupted status, events.close) never runs.
@@ -297,7 +332,14 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     // A workflow rejection can race live siblings. Only a settled attempt
     // establishes that no fresh agent made progress.
     await runtime.settle()
-    if (runtime.hold && !ac.signal.aborted) {
+    if (signinFailure !== undefined) {
+      status = "failed"
+      result = undefined
+      error = signinFailure
+      errorCode = "signin_failed"
+    } else if (ttlExpired) {
+      error = `the instabox TTL (--instabox-ttl) ran out; the run was stopped and its thread VMs released`
+    } else if (runtime.hold && !ac.signal.aborted) {
       status = "failed"
       result = undefined
       error = runtime.hold.message
@@ -312,6 +354,11 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       result = undefined
     }
     clearInterval(heartbeat)
+    clearTimeout(ttlTimer)
+    for (const problem of await instaboxes.release()) {
+      process.stderr.write(`omegacode: ${problem}\n`)
+      events.emit({ type: "log", message: problem })
+    }
     process.removeListener("SIGINT", onSig)
     process.removeListener("SIGTERM", onSig)
     opts.signal?.removeEventListener("abort", onSig)

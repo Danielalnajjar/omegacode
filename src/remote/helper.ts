@@ -35,7 +35,9 @@ import {
   type ReplyLine,
   type RunReply,
   type RunRequest,
+  type SigninRequest,
 } from "./protocol.js"
+import { signinCall } from "../runtime/preflight.js"
 
 const exec = promisify(execFile)
 
@@ -454,8 +456,8 @@ async function cleanup(req: CleanupRequest): Promise<Record<string, never>> {
   return {}
 }
 
-/** Builds this machine's workers for one `run`. Tests substitute a scripted one. */
-export type RemoteFactory = (req: RunRequest) => WorkerFactory
+/** Builds this machine's workers for one `run` or `signin`. Tests substitute a scripted one. */
+export type RemoteFactory = (req: { fake: boolean; claudeModel?: string }) => WorkerFactory
 
 const defaultRemoteFactory: RemoteFactory = (req) => new DefaultWorkerFactory({
   fake: req.fake,
@@ -682,6 +684,22 @@ export async function remoteMain(command: string | undefined, opts: RemoteMainOp
       case "cleanup":
         value = await cleanup(request as CleanupRequest)
         break
+      case "signin": {
+        const req = request as SigninRequest
+        const unknownRoute = unknownKeys(req.route, AGENT_SPEC_KEYS)
+        if (unknownRoute.length > 0) throw notUnderstood(`agent option${unknownRoute.length > 1 ? "s" : ""} ${unknownRoute.join(", ")}`)
+        // A Crew hold on this machine stops the check before any provider call, as in `run`.
+        const gate = new ProviderGate(parseOrigin(req.origin), crewIds => send({ t: "progress", e: { kind: "origin", crewIds } }))
+        await gate.check(req.route, abort.signal, true)
+        const factory = (opts.factory ?? defaultRemoteFactory)(req)
+        try {
+          await signinCall(factory, req.route, abort.signal, gate)
+        } finally {
+          await factory.shutdownAll()
+        }
+        value = null
+        break
+      }
     }
     await finish({ t: "done", value })
   } catch (err) {

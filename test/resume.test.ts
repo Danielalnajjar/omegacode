@@ -636,7 +636,8 @@ test("profiled public resume replays through the default factory without resolve
     process.env.CHILD_CALLS = childCalls
     for (const key of conflicts) delete process.env[key]
     try {
-      const first = await runWorkflow({ file: workflow, quiet: true, overrides: { pathToClaudeCodeExecutable: claude } })
+      // Counts every resolver and SDK child call, so the sign-in check is off.
+      const first = await runWorkflow({ file: workflow, quiet: true, signinChecks: false, overrides: { pathToClaudeCodeExecutable: claude } })
       assert.equal(first.status, "completed", first.error)
       assert.equal(first.result, "profile-result")
       assert.equal(readFileSync(resolverCalls, "utf8").trim().split("\n").length, 1)

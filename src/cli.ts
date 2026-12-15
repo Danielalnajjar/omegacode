@@ -13,6 +13,7 @@ import { dataRoot, Journal, JournalNotFoundError, listRunIds, ResumePrecondition
 import { expectedLogPath, isValidRunId, listRuns, loadRunStatus, parseEvents, type AgentCounts, type RunStatusSnapshot } from "./runtime/run-store.js"
 import { WorkflowError } from "./runtime/primitives.js"
 import { MachineError } from "./remote/machines.js"
+import { parseTtl, type InstaboxOptions } from "./remote/instabox.js"
 import { startViewer } from "./server/serve.js"
 import { AgentError, AgentInterrupted } from "./worker/index.js"
 import { proveClaudeIsolation } from "./worker/claude-preflight.js"
@@ -206,6 +207,11 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       // Internal: the far end of a remote agent, started over SSH by a run on another machine.
       const { remoteMain } = await import("./remote/helper.js")
       return remoteMain((flags._ as string[])[1])
+    }
+    case "instabox-reap": {
+      // Internal: deletes a run's thread VMs once its process is gone or its TTL has passed.
+      const { reaperMain } = await import("./remote/instabox.js")
+      return reaperMain((flags._ as string[])[1], (flags._ as string[])[2])
     }
     case "capabilities":
       return cmdCapabilities(flags)
@@ -463,6 +469,19 @@ async function cmdRun(flags: Flags): Promise<void> {
   if (budget !== undefined) overrides.budget = budget
   const codexThreadStartConcurrency = positiveIntFlag(flags, "codex-thread-start-concurrency")
   if (codexThreadStartConcurrency !== undefined) overrides.codexThreadStartConcurrency = codexThreadStartConcurrency
+  const instabox: InstaboxOptions = {}
+  const instaboxMax = positiveIntFlag(flags, "instabox-max")
+  if (instaboxMax !== undefined) instabox.max = instaboxMax
+  const instaboxTtl = str(flags["instabox-ttl"])
+  if (instaboxTtl !== undefined) {
+    try {
+      instabox.ttlMs = parseTtl(instaboxTtl)
+    } catch (err) {
+      throw new UsageError((err as Error).message)
+    }
+  }
+  const instaboxProject = str(flags["instabox-project"])
+  if (instaboxProject) instabox.project = instaboxProject
 
   // --resume, if present, must carry a runId — a bare `--resume` used to silently start a fresh run.
   const resumeRunId = str(flags.resume)
@@ -502,7 +521,7 @@ async function cmdRun(flags: Flags): Promise<void> {
   // ensureViewer returns undefined when the viewer never came up — never claim a dead URL.
   const base = wantServe ? await ensureViewer(port).catch(() => undefined) : undefined
   if (flags.detach === true) {
-    await launchDetachedRun({ resolvedFile, flags, argsStr, argsFile, overrides, resumeRunId, base })
+    await launchDetachedRun({ resolvedFile, flags, argsStr, argsFile, overrides, instabox, resumeRunId, base })
     return
   }
   const startJson = flags["start-json"] === true
@@ -527,6 +546,7 @@ async function cmdRun(flags: Flags): Promise<void> {
     fake: typeof flags.fake === "boolean" ? flags.fake : undefined,
     quiet: flags.json === true,
     onStart,
+    instabox,
   })
 
   if (flags.json === true) {
@@ -556,6 +576,7 @@ async function launchDetachedRun(opts: {
   argsStr?: string
   argsFile?: string
   overrides: RunOverrides
+  instabox: InstaboxOptions
   resumeRunId?: string
   base?: string
 }): Promise<void> {
@@ -639,6 +660,7 @@ function buildDetachedChildArgs(
     argsStr?: string
     argsFile?: string
     overrides: RunOverrides
+    instabox: InstaboxOptions
     resumeRunId?: string
   },
 ): string[] {
@@ -658,6 +680,9 @@ function buildDetachedChildArgs(
   appendValue(out, "agent-timeout-ms", opts.overrides.agentTimeoutMs)
   appendValue(out, "budget", opts.overrides.budget)
   appendValue(out, "codex-thread-start-concurrency", opts.overrides.codexThreadStartConcurrency)
+  appendValue(out, "instabox-max", opts.instabox.max)
+  appendValue(out, "instabox-ttl", opts.instabox.ttlMs === undefined ? undefined : `${opts.instabox.ttlMs / 1000}s`)
+  appendValue(out, "instabox-project", opts.instabox.project)
   return out
 }
 
@@ -1070,6 +1095,9 @@ Usage:
       Codex workers start with MCP servers and plugins disabled. Enable per agent with
       codexMcpServers: ["server-name"] or codexPlugins: ["plugin-id@marketplace"].
       --codex-thread-start-concurrency <N> cap simultaneous thread initialization, not model turns (default 16)
+      --instabox-max <N> --instabox-ttl <30m|1h|3600s>   allow up to N instabox-N machines (thread VMs this
+                                           run creates and deletes); both required, TTL at most 24h
+      --instabox-project <id>              BB project for those VMs (default: \`bb status\` project)
       --resume <runId>                     replay unchanged prefix, re-run the rest
       --fake                               run with a fake worker (no real agents)
       --json                               print {runId,status,url,result,error} as JSON (viewer still starts)

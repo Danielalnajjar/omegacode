@@ -113,6 +113,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   let defaults: RunDefaults
   let machines: MachinePlan
   let boxes: string[]
+  let holder: HolderRoute | undefined
   const sources = opts.machineSources ?? defaultMachineSources
   const remoteTransport = opts.remoteTransport ?? sshTransport
   try {
@@ -132,6 +133,14 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     // Instabox names are refused here unless allowed; their VMs are created once the run has started.
     const declared = parsed.meta.machines ?? []
     boxes = instaboxNames(declared, opts.instabox)
+    if (boxes.length > 0) {
+      // BB needs a model for each VM's holder thread; a project may have none remembered for thread VMs.
+      const { provider, model } = defaults
+      if (!model || (provider !== "codex" && provider !== "claude-code")) {
+        throw new MachineError(`meta.machines declares ${boxes.join(", ")}; creating thread VMs needs the run's default provider (codex or claude-code) and model, from --provider and --model or meta, for each VM's holder thread`)
+      }
+      holder = { provider, model }
+    }
     machines = await planMachines(declared.filter((name) => !isInstaboxName(name)), remoteTransport, sources)
   } catch (err) {
     if (opts.runId && !opts.resumeRunId) await writePreflightFailure(opts.runId, filePath, err)
@@ -294,16 +303,13 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     if (boxes.length > 0) {
       // Nothing is created for a body that cannot compile.
       compileWorkflowBody(parsed.body, filePath)
-      const holder: HolderRoute = defaults.provider === "claude-code"
-        ? { provider: "claude-code", ...(defaults.model ? { model: defaults.model } : {}) }
-        : { provider: "codex", ...(defaults.provider === "codex" && defaults.model ? { model: defaults.model } : {}) }
       // The TTL runs from the start of provisioning, so a slow VM cannot outlive it.
       const deadline = Date.now() + opts.instabox!.ttlMs!
       ttlTimer = setTimeout(() => {
         ttlExpired = true
         ac.abort()
       }, deadline - Date.now())
-      const created = await instaboxes.provision(boxes, sources, holder, deadline, ac.signal)
+      const created = await instaboxes.provision(boxes, sources, holder!, deadline, ac.signal)
       machines.extend(await planMachines(boxes, remoteTransport, sources, created))
     }
     // The abort signal MUST reach the sandbox (M13 wiring): the vm timeout bounds only synchronous

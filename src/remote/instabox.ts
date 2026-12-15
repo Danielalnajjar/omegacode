@@ -40,10 +40,10 @@ export interface InstaboxOptions {
   project?: string
 }
 
-/** The holder thread's provider and model. Its turn only gives the thread work; per-route checks decide sign-in. */
+/** The holder thread's provider and model (BB needs a model for a thread VM). Its turn only gives the thread work; per-route checks decide sign-in. */
 export interface HolderRoute {
   provider: Extract<ProviderId, "codex" | "claude-code">
-  model?: string
+  model: string
 }
 
 interface InstaboxRecord {
@@ -127,7 +127,7 @@ export class Instaboxes {
       "thread", "spawn", "--project", record.project, "--environment-provider", "boat-thread-vm-worktree",
       "--title", record.prefix + name, "--visibility", "hidden", "--parent-notifications", "off",
       ...(record.parent ? ["--parent-self"] : []),
-      "--provider", holder.provider, ...(holder.model ? ["--model", holder.model] : []),
+      "--provider", holder.provider, "--model", holder.model,
       "--prompt", "Reply with the single word OK.", "--json",
     ], signal, 5 * 60_000)) as { id?: string }
     if (typeof spawned?.id !== "string") throw new Error("bb thread spawn returned no thread id")

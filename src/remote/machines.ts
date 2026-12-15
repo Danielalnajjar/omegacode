@@ -89,11 +89,12 @@ export const defaultMachineSources: MachineSources = {
   async liveMachines() {
     let value: unknown
     try {
-      value = await bbJson(["machine", "list"])
+      // Thread VMs (instabox) are ephemeral machines, which BB lists only with --all.
+      value = await bbJson(["machine", "list", "--all"])
     } catch (err) {
-      throw new MachineError(`cannot read the live BB machine list (\`${bbBin()} machine list --json\`): ${firstLine(err)}`)
+      throw new MachineError(`cannot read the live BB machine list (\`${bbBin()} machine list --all --json\`): ${firstLine(err)}`)
     }
-    if (!Array.isArray(value)) throw new MachineError(`\`${bbBin()} machine list --json\` did not return a list`)
+    if (!Array.isArray(value)) throw new MachineError(`\`${bbBin()} machine list --all --json\` did not return a list`)
     return value.filter((m): m is LiveMachine => typeof m?.id === "string" && typeof m?.name === "string")
   },
   async localHostId() {

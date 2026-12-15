@@ -167,10 +167,10 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   const ac = new AbortController()
   let sawProviderProgress = false
   let sawCriticalProgress = false
-  let startupFailure: string | undefined
-  const failStartup = (message: string) => {
+  let startupFailure: { message: string; code?: RunErrorCode } | undefined
+  const failStartup = (message: string, code?: RunErrorCode) => {
     if (ac.signal.aborted) return
-    startupFailure = message
+    startupFailure = { message, code }
     ac.abort()
   }
   const noteProviderProgress = (index: number) => {
@@ -248,7 +248,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     // A queued critical call does not displace the ordinary watchdog before dispatch.
     if (!criticalStartupActive && !sawProviderProgress && providerStartups.size > 0
       && [...providerStartups.values()].every(({ deadline }) => now >= deadline)) {
-      failStartup("No agent made provider progress before the active startup deadlines expired.")
+      failStartup("No agent made provider progress before the active startup deadlines expired.", "agent_start_stalled")
     }
   }
   beat()
@@ -267,7 +267,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       startCriticalAgents.add(agent)
       // A workflow can catch individual failures; the engine still owns required startup.
       if (agent.failed && !sawCriticalProgress && [...startCriticalAgents].every((member) => member.failed)) {
-        failStartup(CRITICAL_STARTUP_FAILURE)
+        failStartup(CRITICAL_STARTUP_FAILURE, "agent_start_stalled")
       }
     } : undefined,
     onProviderDispatch: (index, provider, expire) => {
@@ -322,8 +322,8 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     } else if (startupFailure !== undefined) {
       status = "failed"
       result = undefined
-      error = startupFailure
-      errorCode = "agent_start_stalled"
+      error = startupFailure.message
+      errorCode = startupFailure.code
     } else if (status === "failed" && !ac.signal.aborted && allFreshAgentsFailed()) {
       errorCode = "agent_restart_failed"
       result = undefined

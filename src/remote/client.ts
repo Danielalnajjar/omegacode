@@ -4,6 +4,7 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { createHash } from "node:crypto"
+import { Semaphore } from "../runtime/semaphore.js"
 import type { RemoteMachine } from "./machines.js"
 import { FrameReader, parseReplyLine, PROTOCOL_VERSION, type RemoteCommand, type ReplyLine } from "./protocol.js"
 import type { WorkerProgress } from "../worker/index.js"
@@ -69,8 +70,17 @@ export interface RemoteCallOpts {
 
 const STDERR_LIMIT = 8 * 1024
 
+const guestLocks = new WeakMap<RemoteMachine, Semaphore>()
+
 /** Run one remote call; resolves with the `done` value. */
 export function remoteCall(o: RemoteCallOpts): Promise<unknown> {
+  if (!o.machine.controller) return invoke(o)
+  let lock = guestLocks.get(o.machine)
+  if (!lock) guestLocks.set(o.machine, lock = new Semaphore(1))
+  return lock.run(() => invoke(o), o.signal)
+}
+
+function invoke(o: RemoteCallOpts): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const where = `${o.machine.label} (${o.machine.ssh ?? o.machine.hostId})`
     let child: ChildProcessWithoutNullStreams
@@ -80,6 +90,7 @@ export function remoteCall(o: RemoteCallOpts): Promise<unknown> {
       reject(new RemoteConnectionError(`cannot start ssh to ${where}: ${(err as Error).message}`))
       return
     }
+    let closed = false
     let settled = false
     let stderr = ""
     let segmentSha: string | undefined
@@ -95,6 +106,14 @@ export function remoteCall(o: RemoteCallOpts): Promise<unknown> {
       if (deadline) clearTimeout(deadline)
       o.signal?.removeEventListener("abort", onAbort)
       child.stdin.end()
+      // The terminal frame precedes controller lock release, even on provider errors.
+      if (o.machine.controller && !closed) {
+        child.once("close", () => err ? reject(err) : resolve(value))
+        if (err instanceof RemoteConnectionError) child.kill("SIGTERM")
+        killTimer ??= setTimeout(() => child.kill("SIGKILL"), 10_000)
+        killTimer.unref()
+        return
+      }
       if (err) {
         // A failed call must not leave its ssh behind.
         if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM")
@@ -142,6 +161,7 @@ export function remoteCall(o: RemoteCallOpts): Promise<unknown> {
     })
     child.on("error", (err) => finish(new RemoteConnectionError(`ssh to ${where} failed: ${err.message}`)))
     child.on("close", (code, signal) => {
+      closed = true
       if (killTimer) clearTimeout(killTimer)
       const truncated = reader.inSegment() ? " in the middle of a data transfer" : ""
       finish(new RemoteConnectionError(

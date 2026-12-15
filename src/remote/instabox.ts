@@ -2,6 +2,7 @@ import { execFile } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
 import { promisify } from "node:util"
 import { isThreadVm } from "../runtime/bb-origin.js"
 import { bbJson, MachineError, type RemoteMachine } from "./machines.js"
@@ -44,7 +45,7 @@ export class InstaBoxLeases {
       this.attempted.push(box)
       // Let an in-flight create settle before delete, even on Ctrl-C.
       const { stdout } = await exec(box.controller, ["omega", "create", box.hostId, "--ttl-seconds", String(ttl), "--project", project],
-        { timeout: 180_000, killSignal: "SIGKILL" })
+        { timeout: Math.min(ttl, 1200) * 1000, killSignal: "SIGKILL" })
       signal.throwIfAborted()
       const reply = JSON.parse(stdout)
       if (reply?.id !== box.hostId || Object.keys(reply).length !== 1) throw new MachineError(`invalid create reply for ${box.label}`)
@@ -52,9 +53,26 @@ export class InstaBoxLeases {
   }
 
   async deleteAll(): Promise<void> {
-    const results = await Promise.allSettled(this.attempted.map(box =>
-      exec(box.controller, ["omega", "delete", box.hostId], { timeout: 120_000, killSignal: "SIGKILL" })))
+    const results = await Promise.allSettled(this.attempted.map(deleteBox))
     const failed = this.attempted.filter((_, i) => results[i]!.status === "rejected")
     if (failed.length) throw new MachineError(`InstaBox delete failed for ${failed.map(box => box.hostId).join(", ")}; controller TTL still applies`)
+  }
+}
+
+async function deleteBox(box: InstaBox): Promise<void> {
+  const deadline = Date.now() + 120_000
+  for (;;) {
+    try {
+      await exec(box.controller, ["omega", "delete", box.hostId], {
+        timeout: Math.max(1, deadline - Date.now()), killSignal: "SIGKILL",
+      })
+      return
+    } catch (err) {
+      const { code, stderr } = err as { code?: number; stderr?: string }
+      const busy = (code === 75 && stderr?.startsWith("THREAD_VM_LOCK_HELD:")) ||
+        (code === 76 && stderr?.startsWith("THREAD_VM_LEASE_LIVE:"))
+      if (!busy || Date.now() + 1000 >= deadline) throw err
+      await delay(1000)
+    }
   }
 }

@@ -43,8 +43,32 @@ case "$2" in
     [ -f "$3/expiry" ]
     unset BB_THREAD_ID BB_PROJECT_ID
     export BB_CLI="$ROOT/no-guest-bb" OMEGACODE_HOME="$ROOT/$3"
-    exec node --import "$REGISTER" "$HELPER" "$7" ;;
-  delete) if [ -f "$3/expiry" ]; then mv "$3/expiry" "$3/deleted"; fi ;;
+    if ! mkdir "$3/lock"; then echo "THREAD_VM_LOCK_HELD: $3" >&2; exit 75; fi
+    trap 'rmdir "$3/lock"' EXIT
+    if [ "$7" = run ] && [ -f "$3/calls.log" ] && [ -n "\${SYNC_GUESTS:-}" ]; then
+      touch "$3/ready"
+      i=0
+      until [ "$(ls */ready | wc -l)" -ge 2 ]; do
+        i=$((i+1)); [ "$i" -lt 100 ] || exit 1
+        sleep 0.05
+      done
+    fi
+    node --import "$REGISTER" "$HELPER" "$7"
+    sleep 0.05 ;;
+  delete)
+    if [ -d "$3/lock" ]; then echo "THREAD_VM_LOCK_HELD: $3" >&2; exit 75; fi
+    if [ -n "\${BUSY_DELETE:-}" ]; then
+      if [ ! -f "$3/draining" ]; then
+        touch "$3/draining"
+        echo "THREAD_VM_LOCK_HELD: $3" >&2
+        exit "$BUSY_DELETE"
+      elif [ ! -f "$3/settled" ]; then
+        touch "$3/settled"
+        echo "THREAD_VM_LEASE_LIVE: $3" >&2
+        exit 76
+      fi
+    fi
+    if [ -f "$3/expiry" ]; then mv "$3/expiry" "$3/deleted"; fi ;;
   *) exit 1 ;;
 esac
 `, { mode: 0o700 })
@@ -89,6 +113,32 @@ test("CLI leases declared machines, probes once each, collects both branches bef
   for (const id of f.ids()) assert.match(f.read(id + "/calls.log"), /^Reply only OK.*\n(commit:a|dirty:b)\n$/)
 })
 
+test("same-guest execs wait for exit while different guests can run together", async t => {
+  const f = fixture(t)
+  const result = await f.launch({ machines: ["instabox-1", "instabox-2"] }, `return await parallel([
+    () => agent("first", {machine:"instabox-1"}),
+    () => agent("second", {machine:"instabox-1"}),
+    () => agent("third", {machine:"instabox-2"})
+  ])`, flags, { SYNC_GUESTS: "1" }).done
+  assert.equal(result.code, 0, result.output)
+  f.deleted(2)
+  const [a, b] = f.ids()
+  assert.deepEqual(f.read(a + "/calls.log").trim().split("\n").slice(1).sort(), ["first", "second"])
+  assert.match(f.read(b + "/calls.log"), /^Reply only OK.*\nthird\n$/)
+})
+
+test("delete retries only matching controller contention codes and diagnostics", async t => {
+  for (const code of [75, 76]) {
+    const f = fixture(t)
+    const result = await f.launch(one, "return 1", flags, { BUSY_DELETE: String(code) }).done
+    const retries = code === 75
+    assert.equal(result.code, retries ? 0 : 1, result.output)
+    assert.equal(f.read("log").match(/^omega delete /gm)?.length, retries ? 3 : 1)
+    if (retries) f.deleted(1)
+    else assert.match(result.output, /InstaBox delete failed/)
+  }
+})
+
 test("expired second declared provider stops the entire workflow before fanout", async t => {
   const f = fixture(t)
   const route = { machine: "instabox-1" }
@@ -96,6 +146,8 @@ test("expired second declared provider stops the entire workflow before fanout",
   const result = await f.launch(meta, 'return await agent("dirty:x", { machine:"instabox-1" })', flags, { FIXTURE_EXPIRED: "claude-code" }).done
   assert.equal(result.code, 1, result.output)
   assert.match(result.output, /preflight claude-code.*login expired/)
+  assert.match(result.output, /"status": "failed"/)
+  assert.doesNotMatch(result.output, /agent_start_stalled|"errorCode"/)
   f.deleted(1)
   assert.match(f.read(f.ids()[0] + "/calls.log"), /^(Reply only OK.*\n){2}$/)
 })
@@ -133,6 +185,8 @@ test("a dynamic sibling's expired login blocks the whole fanout, including the d
   `, flags, { FIXTURE_EXPIRED: "claude-code" }).done
   assert.equal(result.code, 1)
   assert.match(result.output, /preflight claude-code.*login expired/)
+  assert.match(result.output, /"status": "failed"/)
+  assert.doesNotMatch(result.output, /agent_start_stalled|"errorCode"/)
   f.deleted(1)
   assert.match(f.read(f.ids()[0] + "/calls.log"), /^(Reply only OK.*\n){2}$/)
 })

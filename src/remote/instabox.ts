@@ -35,7 +35,8 @@ export class InstaBoxLeases {
 
   async create(boxes: InstaBox[], ttl: number, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted()
-    const status = await bbJson(["status"]) as { project?: { id?: string } }
+    const status = await bbJson(["status"]) as { project?: { id?: string }; thread?: { parentThreadId?: string | null } }
+    if (status?.thread?.parentThreadId) throw new MachineError("a child BB thread cannot request InstaBox machines")
     const project = status?.project?.id
     if (typeof project !== "string" || !/^proj_[\w-]+$/.test(project)) throw new MachineError("missing project id from bb status --json")
     for (const box of boxes) {

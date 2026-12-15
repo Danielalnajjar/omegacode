@@ -40,10 +40,17 @@ seconds (or an integer with s/m/h), 60 through 86400 seconds. No automatic
 placement, expansion on retry, nested allocation, detached launch or `--fake`
 allocation. Resume needs explicit limits again; no lease is stored in the journal.
 
-**Provider check.** Before the workflow body, probe the run's default provider
-on each named machine. For dynamic choices, mixed providers, pinned Claude
-profiles or a local step, replace that implicit list with a complete
-`meta.preflight` list, for example:
+**Provider checks apply to all live runs.** Before the first uncached agent
+queues, check the default provider on every declared machine (including
+ordinary SSH machines such as WSL) and the actual routes used by that fanout.
+Local calls need no machine declaration. Further dynamic routes are checked
+at first use. Concurrent callers wait for the same checks. A failed login
+fails the whole run, even if the workflow catches the rejection. No automatic
+provider calls for agent-free workflows, fully cached replays or `--fake`.
+
+When choices depend on earlier results, use a complete `meta.preflight` list
+to check them all **before the workflow body** instead of waiting for first
+use. This replaces the inferred defaults and rejects unlisted routes:
 
 ```js
 preflight: [
@@ -54,13 +61,13 @@ preflight: [
 ```
 
 Use the same provider/model pair and optional `claudeProfile` as the call.
-The check is one real, short read-only worker turn per machine/provider/login,
-not a model availability test for every model. It uses normal provider gates
-and remote checkout, without agent retries, branch publication or journal replay.
-A failed check (including an expired login or unsupported read-only mode) stops
-the run before fanout. A later undeclared combination cannot dispatch. The
-workflow is never evaluated for discovery. Without temporary machines, existing
-workflows do not acquire new provider calls unless they declare `preflight`.
+The check is one short worker turn per machine/provider/login, not a test of
+every model. It uses normal provider gates and checkout without agent retries,
+branch publication or replay. Probes are read-only except for pi and OpenCode,
+which require explicitly granted full access. The workflow never runs twice
+for discovery. Managed runs carry BB origin to the guest: ordinary Codex and
+Claude calls need no guest BB enrollment; governed routes still fail closed
+if Crew eligibility cannot be verified.
 
 **Transport and lifetime.** The executable `OMEGACODE_THREAD_VM_COMMAND` defaults
 to `~/Code/environment-configuration/scripts/thread-vm.sh` (`~/code` on Linux).

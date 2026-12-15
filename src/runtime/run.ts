@@ -276,6 +276,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       providerStartups.set(index, { deadline: Date.now() + limit, expire })
     },
     onProviderProgress: noteProviderProgress,
+    preflight: modes.fake && !parsed.meta.preflight ? undefined : { machines: parsed.meta.machines ?? [], explicit: !!parsed.meta.preflight, fail: failStartup },
     machines,
     remote: { transport: remoteTransport, fake: modes.fake, claudeModel: opts.overrides?.claudeModel ?? (defaults.provider === "claude-code" ? defaults.model : undefined) },
   })
@@ -286,8 +287,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       await leases.create(boxes, limits.ttlSeconds, ac.signal)
       await verifyMachines(boxes, remoteTransport, ac.signal)
     }
-    const routes = parsed.meta.preflight ?? (limits ? parsed.meta.machines?.map(machine => ({ machine })) : undefined)
-    if (routes) await runtime.preflight(routes)
+    if (parsed.meta.preflight) await runtime.preflight(parsed.meta.preflight)
     // The abort signal MUST reach the sandbox (M13 wiring): the vm timeout bounds only synchronous
     // execution, so without it `await new Promise(() => {})` in a workflow body would hang this
     // await forever after Ctrl-C — the finally below (interrupted status, events.close) never runs.

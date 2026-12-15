@@ -232,6 +232,22 @@ test("a machine refuses an agent option it does not understand rather than run w
   })
 })
 
+test("expired WSL default login stops all 369 agents without limits or explicit routes", async t => {
+  setTestEnv(t, { PATH: process.env.PATH, FIXTURE_EXPIRED: "codex" })
+  await withFixture(async f => {
+    process.env.HOME = f.root
+    const file = workflow(f, `
+      return await parallel(Array.from({length: 369}, () => () => agent("work", {machine:"WSL"}).catch(() => null)))
+    `, '["WSL"]')
+    const machineSources = { ...f.sources, liveMachines: async () => [{ id: "host_far", name: "WSL", status: "connected" }] }
+    const out = await runWorkflow({ file, quiet: true, overrides: { cwd: f.repo }, machineSources, remoteTransport: f.transport })
+    assert.equal(out.status, "failed")
+    assert.match(out.error ?? "", /preflight codex on Far Machine.*login expired/)
+    assert.deepEqual(calls(f), ["Reply only OK. Do not use tools."])
+    assert.equal(events(out.runId).some(event => event.type === "agent"), false)
+  })
+})
+
 test("a run naming a bad machine fails before any agent starts", async () => {
   await withFixture(async (f) => {
     const file = workflow(f, `return await agent("commit:x.txt", { machine: "Off" })`, `["Off"]`)
@@ -347,7 +363,7 @@ test("a second agent on the same machine transfers only the missing history", as
     const repoDir = readdirSync(join(f.farHome, "remote", "repos"))[0]!
     execFileSync("git", ["cat-file", "-e", `${head}^{commit}`], { cwd: join(f.farHome, "remote", "repos", repoDir) })
     // A thin bundle: the new commit only, so close to a one-commit bundle and under a full one.
-    assert.equal(sizes.length, 1)
+    assert.deepEqual(sizes.slice(1), [0], "the probe already sent the new commit")
     const thin = execFileSync("git", ["bundle", "create", "-", "HEAD", "^HEAD~1"], { cwd: f.repo }).length
     const full = execFileSync("git", ["bundle", "create", "-", "--branches"], { cwd: f.repo }).length
     assert.ok(sizes[0]! < full && sizes[0]! <= thin + 200, `prepare sent ${sizes[0]} bytes; a one-commit bundle is ${thin}, a full one ${full}`)
@@ -485,7 +501,7 @@ test("a prepare whose reply is lost leaves no worktree behind", async () => {
       child.stdout!.on = ((event: string, fn: (...args: unknown[]) => void) => on(event, event === "data" ? () => {} : fn)) as typeof child.stdout.on
     })
     const file = workflow(f, `return await parallel([() => agent("commit:x.txt", { machine: "Far" })])`)
-    const out = await runWorkflow({ file, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: transport })
+    const out = await runWorkflow({ file, fake: true, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: transport })
     assert.deepEqual(out.result, [null])
     const failed = events(out.runId).find((e) => e.type === "agent" && e.state === "failed")
     assert.match(String(failed?.error), /could not prepare a checkout on Far Machine/)
@@ -514,7 +530,7 @@ test("a connection lost mid-turn fails the agent with a clear error and keeps no
       if (command === "run") cutReply(child, firstLine)
     })
     const file = workflow(f, `return await parallel([() => agent("hang", { machine: "Far" })])`)
-    const out = await runWorkflow({ file, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: transport })
+    const out = await runWorkflow({ file, fake: true, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: transport })
     assert.equal(out.status, "completed")
     assert.deepEqual(out.result, [null])
     const failed = events(out.runId).find((e) => e.type === "agent" && e.state === "failed")
@@ -605,12 +621,12 @@ test("resume replays a completed remote agent without contacting the machine's w
       return [a, b]`)
     const first = await runWorkflow({ file, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: f.transport })
     assert.equal(first.status, "completed", first.error)
-    assert.deepEqual(calls(f), ["commit:r.txt", "after"])
+    assert.deepEqual(calls(f), ["Reply only OK. Do not use tools.", "commit:r.txt", "after"])
     const resumed = await runWorkflow({ file, resumeRunId: first.runId, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: f.transport })
     assert.equal(resumed.status, "completed", resumed.error)
     // Workflow results are sandbox-realm values; compare their JSON.
     assert.equal(JSON.stringify(resumed.result), JSON.stringify(["did commit:r.txt", "did after"]))
-    assert.deepEqual(calls(f), ["commit:r.txt", "after"])
+    assert.deepEqual(calls(f), ["Reply only OK. Do not use tools.", "commit:r.txt", "after"])
     const cached = events(first.runId).filter((e) => e.type === "agent" && e.cached === true)
     assert.equal(cached.length, 2)
     assert.ok(cached.every((e) => e.machine === "Far Machine"))
@@ -623,9 +639,9 @@ test("resume re-runs a remote agent whose connection was lost", async () => {
       if (command === "run") cutReply(child, firstLine)
     })
     const file = workflow(f, `return await parallel([() => agent("commit:again.txt", { machine: "Far", worktree: "feat/again" })])`)
-    const first = await runWorkflow({ file, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: dropping })
+    const first = await runWorkflow({ file, fake: true, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: dropping })
     assert.deepEqual(first.result, [null])
-    const resumed = await runWorkflow({ file, resumeRunId: first.runId, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: f.transport })
+    const resumed = await runWorkflow({ file, fake: true, resumeRunId: first.runId, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: f.transport })
     assert.equal(resumed.status, "completed", resumed.error)
     assert.deepEqual(resumed.result, ["did commit:again.txt"])
     assert.equal(git(f.repo, ["show", "feat/again:again.txt"]), "commit:again.txt")
@@ -637,9 +653,9 @@ test("remote runner rechecks carried scope after transfer and returns new crew I
   await withFixture(async f => {
     const crew = crewFixture(f.root)
     crew.set("far")
-    setTestEnv(t, { PATH: process.env.PATH, HOME: f.root, OMEGACODE_HOME: process.env.OMEGACODE_HOME, ...crew.env })
+    setTestEnv(t, { PATH: `${dirname(process.execPath)}:${process.env.PATH}`, HOME: f.root, OMEGACODE_HOME: process.env.OMEGACODE_HOME, ...crew.env })
     const file = workflow(f, 'return await agent("remote", { machine:"Far", provider:"codex", model:"gemini-4-carbon" })')
-    const run = (resumeRunId?: string) => runWorkflow({ file, quiet: true, resumeRunId, overrides: { cwd: f.repo }, remoteTransport: f.transport, machineSources: f.sources })
+    const run = (resumeRunId?: string) => runWorkflow({ file, fake: true, quiet: true, resumeRunId, overrides: { cwd: f.repo }, remoteTransport: f.transport, machineSources: f.sources })
     const held = await run()
     assert.equal(held.errorCode, "provider_held", held.error)
     assert.deepEqual(calls(f), [])

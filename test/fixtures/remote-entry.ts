@@ -22,6 +22,9 @@ const worker: Worker = {
   async runAgent(spec: AgentSpec, ctx) {
     appendFileSync(join(process.env.OMEGACODE_HOME!, "calls.log"), `${spec.prompt}\n`)
     ctx.onProgress({ kind: "text", text: `working on ${spec.prompt} in ${spec.cwd}` })
+    if (process.env.EXPECT_ORIGIN && ctx.gate?.origin?.threadIds[0] !== process.env.EXPECT_ORIGIN) {
+      throw new Error("missing managed origin in guest")
+    }
     if (process.env.FIXTURE_EXPIRED === spec.provider) {
       throw new AgentError({ provider: spec.provider, code: "auth", message: "login expired" })
     }

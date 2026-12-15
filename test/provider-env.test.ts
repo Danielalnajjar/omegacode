@@ -212,7 +212,7 @@ const record = ${JSON.stringify(record)};
 const prompts = fs.existsSync(record) ? JSON.parse(fs.readFileSync(record, 'utf8')) : [];
 const path = process.argv[process.argv.indexOf('--prompt-file') + 1];
 prompts.push({path, text:fs.readFileSync(path,'utf8')}); fs.writeFileSync(record,JSON.stringify(prompts));
-const text = prompts.length === 1 ? '{"ok":"wrong type"}' : '{"ok":true}';
+const text = prompts.length === 2 ? '{"ok":"wrong type"}' : '{"ok":true}';
 console.log(JSON.stringify({payload_type:'run.terminal.completed',payload:{terminal:'completed',text}}));
 `)
     chmodSync(bin, 0o755)
@@ -225,6 +225,7 @@ console.log(JSON.stringify({payload_type:'run.terminal.completed',payload:{termi
     assert.equal(outcome.status, "completed", outcome.error)
     assert.deepEqual(outcome.result, { ok: true })
     const prompts = JSON.parse(readFileSync(record, "utf8"))
+    assert.match(prompts.shift().text, /Reply only OK/)
     assert.equal(prompts.length, 2)
     assert.notEqual(prompts[0].path, prompts[1].path)
     assert.match(prompts[1].text, /Earlier you produced this answer/)

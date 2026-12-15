@@ -21,7 +21,11 @@ function fixture(t: TestContext) {
   const bb = join(root, "bb")
   writeFileSync(bb, `#!/bin/sh
 [ "$*" = 'status --json' ] || exit 1
-echo '{"project":{"id":"proj_fixture"}}'
+if [ -n "$BB_PARENT" ]; then
+  echo '{"project":{"id":"proj_fixture"},"thread":{"parentThreadId":"thr_parent"}}'
+else
+  echo '{"project":{"id":"proj_fixture"},"thread":{"parentThreadId":null}}'
+fi
 `, { mode: 0o700 })
   writeFileSync(controller, `#!/bin/sh
 set -eu
@@ -37,7 +41,8 @@ case "$2" in
   exec)
     [ "$4 $5 $6" = "-- omegacode remote" ]
     [ -f "$3/expiry" ]
-    export OMEGACODE_HOME="$ROOT/$3"
+    unset BB_THREAD_ID BB_PROJECT_ID
+    export BB_CLI="$ROOT/no-guest-bb" OMEGACODE_HOME="$ROOT/$3"
     exec node --import "$REGISTER" "$HELPER" "$7" ;;
   delete) if [ -f "$3/expiry" ]; then mv "$3/expiry" "$3/deleted"; fi ;;
   *) exit 1 ;;
@@ -76,7 +81,7 @@ test("CLI leases declared machines, probes once each, collects both branches bef
   const result = await f.launch({ machines }, `return await parallel([
     () => agent("commit:a", {machine:"instabox-1", worktree:"one"}),
     () => agent("dirty:b", {machine:"instabox-2", worktree:"two"})
-  ])`).done
+  ])`, flags, { BB_THREAD_ID: "thr_origin", BB_PROJECT_ID: "proj_fixture", EXPECT_ORIGIN: "thr_origin" }).done
   assert.equal(result.code, 0, result.output)
   assert.equal(f.git("show", "one:a"), "commit:a")
   assert.equal(f.git("show", "two:b"), "dirty:b")
@@ -102,7 +107,9 @@ test("ordinary runs, missing limits, over-cap requests and children never create
     assert.equal((await f.launch(one, "return 1", args).done).code, 1)
   }
   assert.equal((await f.launch({ machines: ["instabox-1","instabox-2"] }, "return 1", ["--instabox-max","1",...flags.slice(2)]).done).code, 1)
-  assert.equal((await f.launch(one, "return 1", flags, { OMEGACODE_CHILD: "1" }).done).code, 1)
+  for (const child of [{ OMEGACODE_CHILD: "1" }, { OMEGACODE_BB_ORIGIN: '{"threadIds":["thr_origin"],"crewIds":[]}' }, { BB_PARENT: "1" }]) {
+    assert.equal((await f.launch(one, "return 1", flags, child).done).code, 1)
+  }
   assert.equal((await f.launch(one, "return 1", [...flags, "--detach"]).done).code, 1)
   assert.equal((await f.launch(one, "return 1", [...flags, "--fake"]).done).code, 1)
   assert.equal(f.read("log"), "")
@@ -115,9 +122,24 @@ test("an ambiguous create reply is cleaned up by the original id", async t => {
   f.deleted(1)
 })
 
+test("a dynamic sibling's expired login blocks the whole fanout, including the default route", async t => {
+  const f = fixture(t)
+  const result = await f.launch(one, `
+    const provider = "claude-code"
+    return await parallel([
+      () => agent("dirty:default", {machine:"instabox-1"}),
+      () => agent("dirty:other", {machine:"instabox-1", provider, model:"test"})
+    ])
+  `, flags, { FIXTURE_EXPIRED: "claude-code" }).done
+  assert.equal(result.code, 1)
+  assert.match(result.output, /preflight claude-code.*login expired/)
+  f.deleted(1)
+  assert.match(f.read(f.ids()[0] + "/calls.log"), /^(Reply only OK.*\n){2}$/)
+})
+
 test("dynamic routes outside the declaration are never dispatched", async t => {
   const f = fixture(t)
-  const result = await f.launch(one, 'const provider = "claude-code"; return await agent("dirty:x", {machine:"instabox-1", provider, model:"test"})').done
+  const result = await f.launch({ ...one, preflight: [{ machine: "instabox-1" }] }, 'const provider = "claude-code"; return await agent("dirty:x", {machine:"instabox-1", provider, model:"test"})').done
   assert.match(result.output, /declare claude-code on instabox-1 in meta.preflight/)
   f.deleted(1)
   assert.match(f.read(f.ids()[0] + "/calls.log"), /^Reply only OK.*\n$/)

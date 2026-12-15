@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test, type TestContext } from "node:test"
@@ -44,7 +44,14 @@ if (process.argv.includes("mcp") && process.argv.includes("list")) {
     else if (method === "turn/start") {
       reply({ turn: { id: "turn-" + id, status: "inProgress" } });
       const prompt = params.input[0].text;
-      if (prompt === "cached" || (mode === "progress" && prompt === "fresh")
+      if (prompt.startsWith("Reply only OK")) {
+        fs.appendFileSync(${JSON.stringify(join(home, "probes"))}, "probe\\n");
+        if (mode === "expired") {
+          notify("error", { error: { message: "login expired", codexErrorInfo: "usageLimitExceeded" } });
+          return;
+        }
+      }
+      if (prompt.startsWith("Reply only OK") || prompt === "cached" || (mode === "progress" && prompt === "fresh")
         || (mode === "serial" && prompt === "quiet")) {
         notify("item/agentMessage/delta", { delta: "actual model work" });
         notify("turn/completed", { turn: { status: "completed" } });
@@ -89,6 +96,18 @@ if (process.argv.includes("mcp") && process.argv.includes("list")) {
   mode("fail")
   return { file, home, mode }
 }
+
+test("one expired local login stops the run even if every caller catches it", { skip: process.platform === "win32", timeout: 10_000 }, async t => {
+  const { home, file, mode } = setup(t)
+  mode("expired")
+  writeFileSync(file, `export const meta = { name: "expired", description: "test" }
+    return await parallel(Array.from({length: 30}, () => () => agent("cached").catch(() => null)))`)
+  const out = await runWorkflow({ file, quiet: true })
+  assert.equal(out.status, "failed")
+  assert.match(out.error ?? "", /preflight codex on local.*login expired/)
+  assert.equal(readFileSync(join(home, "probes"), "utf8"), "probe\n")
+  assert.deepEqual(out.agentCounts, { done: 0, failed: 0, skipped: 0, unfinished: 0 })
+})
 
 function startupCohort(t: TestContext) {
   const fixture = setup(t)
@@ -333,7 +352,9 @@ test("a silent Codex lane does not shorten a sibling Muse startup window", { ski
   const muse = join(home, "muse-fake")
   writeFileSync(muse, `#!${process.execPath}
 if (process.argv.includes("--version")) console.log("1.3.0");
-else setInterval(() => {}, 1000);
+else if (require("node:fs").readFileSync(process.argv[process.argv.indexOf("--prompt-file") + 1], "utf8").startsWith("Reply only OK")) {
+  console.log(JSON.stringify({ payload_type: "run.terminal.completed", payload: { terminal: "completed", text: "OK" } }));
+} else setInterval(() => {}, 1000);
 `, { mode: 0o700 })
   process.env.MUSE_BIN = muse
   process.env.XDG_CONFIG_HOME = home

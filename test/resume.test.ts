@@ -640,8 +640,8 @@ test("profiled public resume replays through the default factory without resolve
       assert.equal(first.status, "completed", first.error)
       assert.equal(first.result, "profile-result")
       assert.equal(readFileSync(resolverCalls, "utf8").trim().split("\n").length, 1)
-      const firstChild = JSON.parse(readFileSync(childCalls, "utf8").trim())
-      assert.equal(firstChild.configDir, "/profiles/a")
+      const children = readFileSync(childCalls, "utf8").trim().split("\n")
+      assert.deepEqual(children.map(line => JSON.parse(line).configDir), ["/profiles/a", "/profiles/a"])
 
       writeFileSync(bb, `#!${process.execPath}\nthrow new Error('resolver must not run during cached resume')\n`, { mode: 0o700 })
       writeFileSync(claude, `#!${process.execPath}\nthrow new Error('SDK child must not run during cached resume')\n`, { mode: 0o700 })
@@ -649,7 +649,7 @@ test("profiled public resume replays through the default factory without resolve
       assert.equal(resumed.status, "completed", resumed.error)
       assert.equal(resumed.result, "profile-result")
       assert.equal(readFileSync(resolverCalls, "utf8").trim().split("\n").length, 1)
-      assert.equal(readFileSync(childCalls, "utf8").trim().split("\n").length, 1)
+      assert.equal(readFileSync(childCalls, "utf8").trim().split("\n").length, 2)
     } finally {
       for (const [key, value] of Object.entries(saved)) {
         if (value === undefined) delete process.env[key]

@@ -26,11 +26,11 @@ export function signinRoute(spec: AgentSpec): SigninRoute {
 }
 
 /** Worker codes that mean the login itself is missing or rejected. */
-const SIGNIN_CODES = new Set(["auth_required", "provider_auth"])
-const SIGNIN_MESSAGE = /\b(?:not|no longer) (?:logged|signed) in\b|\b(?:log|sign) ?in again\b|refresh token|\bunauthori[sz]ed\b|\bunauthenticated\b|\b401\b|\b(?:login|token|session|credentials?)\b[^.]{0,40}\b(?:expired|missing)\b|\b(?:expired|missing|no) (?:login|credentials?|access token|oauth token)\b/i
+const SIGNIN_CODES = new Set(["auth_required", "provider_auth", "authentication_failed", "claude_profile_unavailable", "claude_profile_auth_conflict"])
+const SIGNIN_MESSAGE = /\b(?:not|no longer) (?:logged|signed) in\b|\b(?:log|sign) ?in again\b|refresh token|\bunauthori[sz]ed\b|\bunauthenticated\b|\b401\b|\b(?:login|token|session|credentials?)\b[^.]{0,40}\b(?:expired|missing)\b|\b(?:expired|missing|no) (?:login|credentials?|access token|oauth token)\b|\bsign in first\b|\/login\b|\binvalid api key\b|\bnot available or signed in\b/i
 
 /** A sign-in-class failure; quota, rate limits, overload, 402 and anything unrecognised are not. */
-function signinFailure(err: unknown): boolean {
+export function signinFailure(err: unknown): boolean {
   if (err instanceof AgentError && SIGNIN_CODES.has(err.code)) return true
   return SIGNIN_MESSAGE.test(err instanceof Error ? err.message : String(err))
 }

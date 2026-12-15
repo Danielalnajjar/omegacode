@@ -7,7 +7,7 @@
 // VM as having no provider login for OmegaCode's own calls; $FAKE_BB_SPAWN_FAIL=<suffix> fails the
 // spawn of a title ending in it.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs"
 import { randomBytes } from "node:crypto"
 import { join } from "node:path"
 
@@ -32,7 +32,11 @@ for (;;) {
 }
 const statePath = join(dir, "state.json")
 const state = existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : { threads: [], terminals: [] }
-const save = () => writeFileSync(statePath, JSON.stringify(state, null, 2))
+// Write and rename: tests read state.json without the lock.
+const save = () => {
+  writeFileSync(statePath + ".tmp", JSON.stringify(state, null, 2))
+  renameSync(statePath + ".tmp", statePath)
+}
 const liveVms = () => state.threads.filter((t) => t.vm && !t.archivedAt).map((t) => t.vm)
 let failure
 const [noun, verb] = args

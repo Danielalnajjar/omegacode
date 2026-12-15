@@ -12,6 +12,8 @@ import { fileURLToPath } from "node:url"
 import { runWorkflow } from "../src/runtime/run.ts"
 import { instaboxNames, parseTtl } from "../src/remote/instabox.ts"
 import { setTestEnv } from "./test-env.ts"
+import { signinFailure } from "../src/runtime/preflight.ts"
+import { AgentError } from "../src/worker/index.ts"
 
 const here = dirname(fileURLToPath(import.meta.url))
 const register = join(here, "register.mjs")
@@ -229,4 +231,23 @@ test("the reaper archives a killed run's holder threads", { timeout: 120_000 }, 
   // The reaper keeps rescanning for 10 minutes; stop it with the test.
   const runId = readdirSync(join(f.home, "runs"))[0]!
   execFileSync("pkill", ["-f", `instabox-reap ${runId}`])
+})
+
+test("sign-in failures are told apart from quota, rate and overload failures", () => {
+  const err = (code: string, message: string) => new AgentError({ provider: "claude-code", code, message })
+  for (const e of [
+    err("authentication_failed", "Claude Code authentication failed"),
+    err("claude_profile_unavailable", "Selected Claude profile is unavailable: missing token"),
+    err("claude_profile_auth_conflict", "profile conflict"),
+    err("provider_error", "Invalid API key · Please run /login"),
+    err("provider_error", "Please sign in first"),
+    err("invalid_config", "Requested Antigravity profile work is not available or signed in"),
+    err("provider_error", "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again."),
+  ]) assert.equal(signinFailure(e), true, e.message)
+  for (const e of [
+    err("quota_exceeded", "You have exhausted your quota"),
+    err("rate_limited", "429 Too Many Requests"),
+    err("overloaded", "529 overloaded"),
+    err("provider_error", "402 Payment Required"),
+  ]) assert.equal(signinFailure(e), false, e.message)
 })

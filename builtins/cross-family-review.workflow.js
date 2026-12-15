@@ -1,6 +1,7 @@
 // Built-in: blind multi-family code review with synthesis across a complete panel.
-// Defaults follow shared/routes/routes.json review/second-opinion ordering (Codex, Gemini, Muse,
-// Claude, Grok). Callers can exclude author/prior reviewer families or override reviewers/count.
+// Defaults follow shared/routes/routes.json review/second-opinion ordering (Gemini Neon high,
+// Claude Opus high, Codex Astra medium, then Muse Ember xhigh and Cursor Grok high; no Sol
+// auto-selection). Callers can exclude author/prior reviewer families or override reviewers/count.
 // Run with: omegacode run cross-family-review [--args '{"target": "<ref range|commit|path>", "authorFamily": "codex", "count": 2}']
 //
 // The change under review is resolved by the host (gitDiff) and handed to every reviewer: inline when it
@@ -26,15 +27,15 @@ const DEFAULT_TARGET =
   "the most recent commit plus any uncommitted changes"
 
 const PROVIDER_DEFAULTS = {
-  codex: { family: "codex", name: "Codex", model: models.sol, effort: "high" },
   "acp-antigravity": { family: "gemini", name: "Gemini", model: models.geminiNeon, effort: "high" },
-  muse: { family: "muse", name: "Muse", model: models.museEmber, effort: "xhigh" },
   "claude-code": { family: "claude", name: "Claude", model: models.opus, effort: "high" },
+  codex: { family: "codex", name: "Codex", model: models.astra, effort: "medium" },
+  muse: { family: "muse", name: "Muse", model: models.museEmber, effort: "xhigh" },
   "acp-cursor": { family: "grok", name: "Grok", model: models.grok, effort: "high" },
   grok: { family: "grok", name: "Grok", model: models.grokBuildFast, effort: "high" },
 }
 
-const DEFAULT_PANEL = ["codex", "acp-antigravity", "muse", "claude-code", "acp-cursor"].map((provider) => ({
+const DEFAULT_PANEL = ["acp-antigravity", "claude-code", "codex", "muse", "acp-cursor"].map((provider) => ({
   provider,
   ...PROVIDER_DEFAULTS[provider],
 }))
@@ -52,6 +53,11 @@ const normalizeFamily = (raw) => {
 const resolveModelRef = (raw) => {
   const trimmed = raw.trim()
   return Object.prototype.hasOwnProperty.call(models, trimmed) ? models[trimmed] : trimmed
+}
+
+const isRetiredSolModel = (model) => {
+  const base = model.trim().toLowerCase().split("/").pop() ?? ""
+  return base === models.sol.toLowerCase() || /^gpt-\d+(?:\.\d+)*-sol(?:$|[-:])/.test(base)
 }
 
 const cleanProfile = (value) => (typeof value === "string" && value.trim() ? value.trim() : undefined)
@@ -75,6 +81,11 @@ const resolveSpec = (input, topClaudeProfile, defaultEffort, fallbackLabel) => {
     model = defaults.model
   } else {
     throw new Error(`cross-family-review: ${fallbackLabel}.model is required for provider "${provider}"`)
+  }
+  if (isRetiredSolModel(model)) {
+    throw new Error(
+      `cross-family-review: ${fallbackLabel}.model "${model}" is retired (Sol); omit model for default (${models.astra}) or pass a current model`,
+    )
   }
   const effort =
     input.effort !== undefined

@@ -36,9 +36,10 @@ import type { EventSink } from "./events.js"
 import { AgentTranscript } from "./transcript.js"
 import { Semaphore } from "./semaphore.js"
 import { createWorktree, findGitRoot, teardownWorktree, type Worktree } from "./worktree.js"
-import { RemoteCheckout, RemoteWorker, type CollectResult } from "../remote/agent.js"
+import { RemoteCheckout, remoteSignin, RemoteWorker, type CollectResult } from "../remote/agent.js"
 import type { RemoteTransport } from "../remote/client.js"
 import { MachineError, MachinePlan, providerUnavailable, type RemoteMachine } from "../remote/machines.js"
+import { checkSignin, signinCall, SigninError } from "./preflight.js"
 
 /** How long a failed or interrupted remote agent may take to hand back its commits. */
 const REMOTE_SALVAGE_TIMEOUT_MS = 2 * 60_000
@@ -118,6 +119,10 @@ export interface RuntimeOpts {
   /** The machines validated from meta.machines (ADR 0003). Absent: every agent is local. */
   machines?: MachinePlan
   remote?: { transport: RemoteTransport; fake: boolean; claudeModel?: string }
+  /** Check each route's sign-in before its first agent (off for --fake: the fake worker has no login). */
+  signinChecks?: boolean
+  /** A route's sign-in check failed; the run stops. */
+  onSigninFailure?: (message: string) => void
 }
 
 /**
@@ -172,6 +177,8 @@ export class Runtime {
   // In-flight agent() promises so the run loop can await settlement and a fire-and-forget agent()
   // (launched without `await`) can't turn into an unhandledRejection crash after "completed".
   private readonly inFlight = new Set<Promise<unknown>>()
+  /** One sign-in check per route, shared by every agent on it (see signedIn). */
+  private readonly signins = new Map<string, Promise<void>>()
   hold?: AgentError
   totalUsage = emptyUsage()
 
@@ -707,6 +714,8 @@ export class Runtime {
           code: "agent_start_stalled",
           message: "Start-critical agent did not reach authenticated provider work before its startup deadline.",
         })))
+        // The route's sign-in check counts against this agent's startup window.
+        await withinDeadline(this.signedIn(runSpec, machine))
         const prepared = runSpec.claudeProfile !== undefined && worker.prepareAgentCall
           ? await withinDeadline(worker.prepareAgentCall(runSpec, workerCtx))
           : undefined
@@ -919,6 +928,32 @@ export class Runtime {
       return normalized
     }
     throw new WorkflowError(`agent({schema}) returned no structured output; ${structuredOutputTextDiagnostic(result.text)}`)
+  }
+
+  /**
+   * The route's sign-in check (provider, model, Claude profile, machine): the first agent of a
+   * route runs it, the rest wait on the same check. A failure stops the whole run.
+   */
+  private signedIn(spec: AgentSpec, machine: RemoteMachine | undefined): Promise<void> {
+    if (!this.o.signinChecks) return Promise.resolve()
+    const { prompt: _prompt, cwd: _cwd, instructions: _instructions, schema: _schema, maxTurns: _maxTurns, ...route } = spec as AgentSpec
+    const key = [route.provider, route.model ?? "", route.claudeProfile ?? "", machine?.hostId ?? ""].join("\0")
+    let check = this.signins.get(key)
+    if (!check) {
+      const remote = this.o.remote
+      check = checkSignin(
+        machine && remote
+          ? (signal) => remoteSignin({ machine, transport: remote.transport, route, fake: remote.fake, claudeModel: remote.claudeModel, signal })
+          : (signal) => signinCall(this.o.factory, route, signal),
+        route, machine?.label ?? "this machine", this.o.signal,
+        this.o.gate?.origin ? () => this.o.gate!.check(spec, this.o.signal, true) : undefined,
+      )
+      check.catch((err) => {
+        if (err instanceof SigninError) this.o.onSigninFailure?.(err.message)
+      })
+      this.signins.set(key, check)
+    }
+    return check
   }
 
   /** `writable`: an explicit `worktree` makes it `workspace-write`; one implied by `machine` keeps the sandbox. */

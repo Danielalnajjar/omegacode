@@ -221,7 +221,8 @@ console.log(JSON.stringify({payload_type:'run.terminal.completed',payload:{termi
     process.env.OMEGACODE_HOME = join(dir, "home")
     process.env.XDG_CONFIG_HOME = dir
     process.env.MUSE_BIN = bin
-    const outcome = await runWorkflow({ file: wf, quiet: true })
+    // The fake records every Muse call in order, so the sign-in check is off.
+    const outcome = await runWorkflow({ file: wf, quiet: true, signinChecks: false })
     assert.equal(outcome.status, "completed", outcome.error)
     assert.deepEqual(outcome.result, { ok: true })
     const prompts = JSON.parse(readFileSync(record, "utf8"))

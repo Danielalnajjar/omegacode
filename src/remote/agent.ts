@@ -13,7 +13,8 @@ import type { AgentResult, AgentSpec, ProviderId } from "../dsl/types.js"
 import { AgentError, AgentInterrupted, type PreparedAgentCall, type Worker, type WorkerContext } from "../worker/index.js"
 import { RemoteConnectionError, RemoteReplyError, remoteCall, remoteCommandLine, type RemoteTransport } from "./client.js"
 import { buildId } from "./build.js"
-import { defaultMachineSources, MachineError, resolveMachines, type MachinePlan, type MachineSources, type RemoteMachine } from "./machines.js"
+import { defaultMachineSources, MachineError, resolveMachines, type MachineEntry, type MachinePlan, type MachineSources, type RemoteMachine } from "./machines.js"
+import type { SigninRoute } from "../runtime/preflight.js"
 import { PROTOCOL_VERSION, type CollectReply, type HaveReply, type HelloReply, type PrepareReply, type RunReply } from "./protocol.js"
 
 const exec = promisify(execFile)
@@ -38,8 +39,8 @@ function nextGeneration(): number {
  * protocol version, this build, and the host id it was chosen as. Runs before the first agent starts; every
  * problem is reported at once.
  */
-export async function planMachines(names: string[], transport: RemoteTransport, sources: MachineSources = defaultMachineSources): Promise<MachinePlan> {
-  const plan = await resolveMachines(names, sources)
+export async function planMachines(names: string[], transport: RemoteTransport, sources: MachineSources = defaultMachineSources, extra: MachineEntry[] = []): Promise<MachinePlan> {
+  const plan = await resolveMachines(names, sources, extra)
   const problems: string[] = []
   await Promise.all(plan.remotes().map(async (machine) => {
     let hello: HelloReply
@@ -259,6 +260,35 @@ export interface RemoteWorkerOpts {
   deadlineAt?: number
 }
 
+/** The run's view of a failed remote call: the helper's AgentError, an interruption, or a lost connection. */
+function remoteAgentError(err: unknown, provider: ProviderId, machine: RemoteMachine, signal: AbortSignal): unknown {
+  if (err instanceof RemoteReplyError) {
+    if (err.interrupted) return new AgentInterrupted(err.message)
+    return new AgentError({ provider, code: err.code, message: `${err.message} (on ${machine.label})`, retryable: err.retryable, usage: err.usage })
+  }
+  if (signal.aborted) return new AgentInterrupted()
+  if (err instanceof RemoteConnectionError) {
+    return new AgentError({ provider, code: "remote_connection_lost", message: err.message, retryable: false })
+  }
+  return err
+}
+
+/** A route's sign-in check on the machine (`remote signin`); needs no checkout there. */
+export async function remoteSignin(o: { machine: RemoteMachine; transport: RemoteTransport; route: SigninRoute; fake: boolean; claudeModel?: string; signal: AbortSignal }): Promise<void> {
+  try {
+    await remoteCall({
+      machine: o.machine,
+      transport: o.transport,
+      command: "signin",
+      request: { route: o.route, fake: o.fake, ...(o.claudeModel ? { claudeModel: o.claudeModel } : {}) },
+      signal: o.signal,
+      abortGraceMs: RUN_ABORT_GRACE_MS,
+    })
+  } catch (err) {
+    throw remoteAgentError(err, o.route.provider, o.machine, o.signal)
+  }
+}
+
 /** Runs each attempt as one `remote run` call on the machine. */
 export class RemoteWorker implements Worker {
   readonly id: ProviderId
@@ -294,15 +324,7 @@ export class RemoteWorker implements Worker {
       }
       return reply.result
     } catch (err) {
-      if (err instanceof RemoteReplyError) {
-        if (err.interrupted) throw new AgentInterrupted(err.message)
-        throw new AgentError({ provider: this.id, code: err.code, message: `${err.message} (on ${this.o.machine.label})`, retryable: err.retryable, usage: err.usage })
-      }
-      if (ctx.signal.aborted) throw new AgentInterrupted()
-      if (err instanceof RemoteConnectionError) {
-        throw new AgentError({ provider: this.id, code: "remote_connection_lost", message: err.message, retryable: false })
-      }
-      throw err
+      throw remoteAgentError(err, this.id, this.o.machine, ctx.signal)
     }
   }
 

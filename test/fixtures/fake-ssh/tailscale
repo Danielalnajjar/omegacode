@@ -1,0 +1,5 @@
+#!/bin/sh
+# Fake `tailscale`: only `tailscale ssh ...` is supported.
+[ "$1" = ssh ] || { echo "fake tailscale supports only ssh" >&2; exit 2; }
+shift
+exec node "$(dirname "$0")/../fake-ssh.mjs" "$@"

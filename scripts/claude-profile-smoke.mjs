@@ -85,6 +85,8 @@ export async function runClaudeProfileSmoke(options) {
       signal: controller.signal,
       overrides: { pathToClaudeCodeExecutable: wrapper },
       quiet: true,
+      // Every Claude child must be one of the smoke's lanes; a sign-in check child is not.
+      signinChecks: false,
     }))
     const arrivalsPromise = waitForArrivals(trace, nonce, controller.signal)
     const first = await Promise.race([

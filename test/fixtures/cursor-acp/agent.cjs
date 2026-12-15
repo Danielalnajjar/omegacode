@@ -11,6 +11,8 @@ const path = require("node:path")
 const bareHome = process.argv[2] === "--thread-vm-bare-home"
 assert.deepEqual(process.argv.slice(bareHome ? 3 : 2), ["--disable-auto-update", "--disable-project-configs", "acp"])
 const cwd = process.cwd()
+// OmegaCode's sign-in check runs in a scratch directory without a scenario.
+if (!fs.existsSync(path.join(cwd, "scenario"))) return require("./signin-peer.cjs")
 const scenario = fs.readFileSync(path.join(cwd, "scenario"), "utf8")
 // The workspace Cursor is given can be a view of the caller's directory; records go to the real one.
 const recordDir = path.dirname(fs.realpathSync(path.join(cwd, "scenario")))
@@ -107,6 +109,11 @@ readline.createInterface({ input: process.stdin }).on("line", line => {
       else if (params.configId === "reasoning") effort = params.value
       return reply({ configOptions: configOptions() })
     case "session/prompt":
+      // OmegaCode's sign-in check before the route's first agent.
+      if (params.prompt[0].text.startsWith("Reply with OK")) {
+        message("agent_message_chunk", `OK\n${params.prompt[0].text.split("\n").at(-1)}`)
+        return reply({ stopReason: "end_turn" })
+      }
       assert.equal(params.sessionId, sessionId)
       assert.deepEqual([mode, model, effort], ["ask", "grok-4.7", "medium"])
       assert.ok(Array.isArray(params.prompt) && params.prompt.length === 1)

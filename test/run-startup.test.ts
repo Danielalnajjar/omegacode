@@ -44,7 +44,11 @@ if (process.argv.includes("mcp") && process.argv.includes("list")) {
     else if (method === "turn/start") {
       reply({ turn: { id: "turn-" + id, status: "inProgress" } });
       const prompt = params.input[0].text;
-      if (prompt === "cached" || (mode === "progress" && prompt === "fresh")
+      if (prompt === "Reply with OK") {
+        // The sign-in check before each route's first agent.
+        notify("item/agentMessage/delta", { delta: "OK" });
+        notify("turn/completed", { turn: { status: "completed" } });
+      } else if (prompt === "cached" || (mode === "progress" && prompt === "fresh")
         || (mode === "serial" && prompt === "quiet")) {
         notify("item/agentMessage/delta", { delta: "actual model work" });
         notify("turn/completed", { turn: { status: "completed" } });

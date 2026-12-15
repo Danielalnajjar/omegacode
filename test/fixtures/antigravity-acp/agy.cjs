@@ -245,8 +245,13 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       return
 
     case "session/prompt": {
-      promptCount += 1
       const promptText = params.prompt?.[0]?.text ?? ""
+      // OmegaCode's sign-in check before the route's first agent.
+      if (promptText.startsWith("Reply with OK")) {
+        textChunk("OK")
+        return reply({ stopReason: "end_turn" })
+      }
+      promptCount += 1
       if (process.env.FAKE_AGY_EDIT_PROFILE === profileToken) {
         update({
           sessionUpdate: "tool_call",

@@ -1,0 +1,199 @@
+// Instabox machines end to end against a fake `bb` (BB_CLI) and a fake `tailscale ssh` on PATH
+// whose "VMs" are local directories: holder threads, the keep-awake terminal, commits back,
+// release, refusals, sign-in failures, the TTL, and the reaper after the run is killed.
+
+import { test, type TestContext } from "node:test"
+import assert from "node:assert/strict"
+import { execFileSync, spawn } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { runWorkflow } from "../src/runtime/run.ts"
+import { instaboxNames, parseTtl } from "../src/remote/instabox.ts"
+import { setTestEnv } from "./test-env.ts"
+
+const here = dirname(fileURLToPath(import.meta.url))
+const register = join(here, "register.mjs")
+const cli = join(here, "..", "src", "cli.ts")
+
+interface Fixture {
+  root: string
+  repo: string
+  home: string
+  bbDir: string
+}
+
+interface FakeThread {
+  id: string
+  title: string
+  archivedAt: number | null
+  vm: { hostId: string; home: string }
+}
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t.t", "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8" }).trim()
+}
+
+function setup(t: TestContext, env: Record<string, string> = {}): Fixture {
+  const root = mkdtempSync(join(tmpdir(), "omega-instabox-"))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const repo = join(root, "repo")
+  mkdirSync(repo)
+  git(repo, ["init", "-q", "-b", "main"])
+  writeFileSync(join(repo, "a.txt"), "a\n")
+  git(repo, ["add", "."])
+  git(repo, ["commit", "-q", "-m", "init"])
+  const bbDir = join(root, "bb")
+  mkdirSync(bbDir)
+  const table = join(root, "machines.json")
+  writeFileSync(table, JSON.stringify({ machines: [{ hostId: "thread-vm", label: "thread VM", providers: ["codex", "claude-code"] }] }))
+  const home = join(root, "home")
+  setTestEnv(t, {
+    ...process.env,
+    OMEGACODE_HOME: home,
+    OMEGACODE_MACHINE_TABLE: table,
+    OMEGACODE_REMOTE_COMMAND: `${process.execPath} --import ${register} ${join(here, "fixtures", "remote-entry.ts")}`,
+    BB_CLI: join(here, "fixtures", "fake-bb.mjs"),
+    FAKE_BB_DIR: bbDir,
+    PATH: `${join(here, "fixtures", "fake-ssh")}:${process.env.PATH}`,
+    ...env,
+  })
+  return { root, repo, home, bbDir }
+}
+
+function workflow(f: Fixture, body: string, machines = `["instabox-1", "instabox-2"]`): string {
+  const file = join(f.root, `w-${Math.random().toString(36).slice(2)}.workflow.js`)
+  writeFileSync(file, `export const meta = { name: "instabox-test", description: "test", machines: ${machines} };\n${body}`)
+  return file
+}
+
+function bbCalls(f: Fixture): string[][] {
+  const log = join(f.bbDir, "calls.log")
+  return existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]) : []
+}
+
+function threads(f: Fixture): FakeThread[] {
+  const path = join(f.bbDir, "state.json")
+  return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as { threads: FakeThread[] }).threads : []
+}
+
+function vmLog(thread: FakeThread, name: "calls.log" | "signin.log"): string[] {
+  const log = join(thread.vm.home, ".omegacode", name)
+  return existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []
+}
+
+const spawns = (f: Fixture) => bbCalls(f).filter((c) => c[0] === "thread" && c[1] === "spawn")
+const allowed = { max: 2, ttlMs: 600_000 }
+
+test("instabox names are refused unless both flags allow them, and count once per name", () => {
+  assert.deepEqual(instaboxNames(["Far", "Pro"]), [])
+  assert.throws(() => instaboxNames(["instabox-1"]), /needs both --instabox-max and --instabox-ttl/)
+  assert.throws(() => instaboxNames(["instabox-1"], { max: 1 }), /needs both/)
+  assert.throws(() => instaboxNames(["instabox-1", "instabox-2"], { max: 1, ttlMs: 60_000 }), /more than --instabox-max 1/)
+  assert.deepEqual(instaboxNames(["instabox-1", "INSTABOX-1 "], { max: 1, ttlMs: 60_000 }), ["instabox-1"])
+  assert.equal(parseTtl("30m"), 1_800_000)
+  assert.equal(parseTtl("3600s"), 3_600_000)
+  assert.throws(() => parseTtl("25h"), /over the 24h limit/)
+  assert.throws(() => parseTtl("10"), /duration like/)
+})
+
+test("a run without the flags, or with too low a max, fails before any thread is spawned", async (t) => {
+  const f = setup(t)
+  const file = workflow(f, `return await agent("commit:one.txt", { machine: "instabox-1" })`)
+  await assert.rejects(runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo } }), /needs both --instabox-max and --instabox-ttl/)
+  await assert.rejects(runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: { max: 1, ttlMs: 600_000 } }), /more than --instabox-max 1/)
+  assert.equal(spawns(f).length, 0)
+})
+
+test("each declared instabox gets one holder VM, agents' commits come back, and every VM is released", async (t) => {
+  const f = setup(t)
+  const file = workflow(f, `return await parallel([
+    () => agent("commit:one.txt", { machine: "instabox-1" }),
+    () => agent("commit:three.txt", { machine: "instabox-1" }),
+    () => agent("commit:two.txt", { machine: "instabox-2" }),
+  ])`)
+  const outcome = await runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed })
+  assert.equal(outcome.status, "completed", outcome.error)
+  assert.equal(spawns(f).length, 2)
+  for (const call of spawns(f)) {
+    assert.deepEqual(call.slice(call.indexOf("--environment-provider"), call.indexOf("--environment-provider") + 2), ["--environment-provider", "boat-thread-vm-worktree"])
+    assert.ok(call.includes("hidden"))
+  }
+  const held = threads(f)
+  assert.deepEqual(held.map((h) => h.title.replace(/^omegacode-wf_[0-9a-f]+-[0-9a-f]+-/, "")).sort(), ["instabox-1", "instabox-2"])
+  assert.ok(held.every((h) => h.title.startsWith(`omegacode-${outcome.runId}-`)))
+  assert.ok(held.every((h) => h.archivedAt !== null), "every holder thread is archived")
+  const keepAwake = bbCalls(f).filter((c) => c[0] === "terminal" && c[1] === "create")
+  assert.equal(keepAwake.length, 2)
+  assert.ok(keepAwake.every((c) => /^sleep \d+$/.test(c[c.indexOf("--command") + 1]!)))
+  assert.equal(bbCalls(f).filter((c) => c[0] === "terminal" && c[1] === "close").length, 2)
+  // Three agents, three branches, each with its own commit; the agents ran on the VMs.
+  const branches = git(f.repo, ["for-each-ref", "--format=%(refname:short)", "refs/heads/aw/"]).split("\n")
+  assert.equal(branches.length, 3)
+  const files = branches.map((b) => git(f.repo, ["diff", "--name-only", "main", b])).sort()
+  assert.deepEqual(files, ["one.txt", "three.txt", "two.txt"])
+  const vm1 = held.find((h) => h.title.endsWith("instabox-1"))!
+  assert.deepEqual(vmLog(vm1, "calls.log").sort(), ["commit:one.txt", "commit:three.txt"])
+  // Two agents on one route share a single sign-in check.
+  assert.deepEqual(vmLog(vm1, "signin.log"), ["codex Reply with OK"])
+  const ssh = readFileSync(join(f.bbDir, "ssh.log"), "utf8")
+  assert.match(ssh, /BatchMode=yes/)
+})
+
+test("a VM without a provider login fails the run once, before any agent's turn, and is released", async (t) => {
+  const f = setup(t, { FAKE_BB_NO_LOGIN: "1" })
+  const file = workflow(f, `return await parallel([
+    () => agent("commit:one.txt", { machine: "instabox-1" }),
+    () => agent("commit:two.txt", { machine: "instabox-1" }),
+  ])`, `["instabox-1"]`)
+  const outcome = await runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed })
+  assert.equal(outcome.status, "failed")
+  assert.equal(outcome.errorCode, "signin_failed")
+  assert.match(outcome.error!, /sign-in check failed for codex on instabox-1: Not logged in/)
+  const [vm] = threads(f)
+  assert.deepEqual(vmLog(vm!, "calls.log"), [])
+  assert.deepEqual(vmLog(vm!, "signin.log"), ["codex Reply with OK"])
+  assert.ok(vm!.archivedAt !== null)
+})
+
+test("a holder thread whose turn fails fails the run before any agent, and is archived", async (t) => {
+  const f = setup(t, { FAKE_BB_HOLDER_FAIL: "1" })
+  const file = workflow(f, `return await agent("commit:one.txt", { machine: "instabox-1" })`, `["instabox-1"]`)
+  const seen: string[] = []
+  const outcome = await runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed, onEvent: (e) => { if (e.type === "agent") seen.push(e.state) } })
+  assert.equal(outcome.status, "failed")
+  assert.equal(outcome.errorCode, "signin_failed")
+  assert.match(outcome.error!, /instabox-1.*refresh token has expired/)
+  assert.deepEqual(seen, [])
+  assert.ok(threads(f).every((h) => h.archivedAt !== null))
+})
+
+test("the TTL stops the run and releases its VMs", async (t) => {
+  const f = setup(t)
+  const file = workflow(f, `return await agent("hang", { machine: "instabox-1" })`, `["instabox-1"]`)
+  const outcome = await runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: { max: 1, ttlMs: 4_000 } })
+  assert.equal(outcome.status, "interrupted")
+  assert.match(outcome.error!, /instabox TTL/)
+  assert.ok(threads(f).every((h) => h.archivedAt !== null))
+})
+
+test("the reaper archives a killed run's holder threads", { timeout: 120_000 }, async (t) => {
+  const f = setup(t)
+  const file = workflow(f, `return await parallel([
+    () => agent("hang", { machine: "instabox-1" }),
+    () => agent("hang", { machine: "instabox-2" }),
+  ])`)
+  const child = spawn(process.execPath, ["--import", register, cli, "run", file, "--fake", "--json", "--no-serve", "--cwd", f.repo, "--instabox-max", "2", "--instabox-ttl", "10m"], { stdio: "ignore" })
+  t.after(() => child.kill("SIGKILL"))
+  // Both agents running on their VMs.
+  for (let i = 0; i < 600 && threads(f).filter((h) => vmLog(h, "calls.log").includes("hang")).length < 2; i++) await new Promise((r) => setTimeout(r, 100))
+  assert.equal(threads(f).filter((h) => vmLog(h, "calls.log").includes("hang")).length, 2)
+  child.kill("SIGKILL")
+  const killedAt = Date.now()
+  while (Date.now() - killedAt < 20_000 && threads(f).some((h) => h.archivedAt === null)) await new Promise((r) => setTimeout(r, 200))
+  assert.ok(threads(f).every((h) => h.archivedAt !== null), "the reaper archived both holder threads")
+  // The reaper keeps rescanning for 10 minutes; stop it with the test.
+  const runId = readdirSync(join(f.home, "runs"))[0]!
+  execFileSync("pkill", ["-f", `instabox-reap ${runId}`])
+})

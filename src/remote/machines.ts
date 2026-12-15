@@ -23,12 +23,11 @@ export interface MachineEntry {
 }
 
 /** A validated machine other than the run's own. */
-export interface RemoteMachine {
+export type RemoteMachine = {
   hostId: string
   label: string
-  ssh: string
   providers?: string[]
-}
+} & ({ ssh: string; controller?: never } | { controller: string; ssh?: never })
 
 export interface LiveMachine {
   id: string
@@ -76,7 +75,7 @@ function bbBin(): string {
   return process.env.BB_CLI || "bb"
 }
 
-async function bbJson(args: string[]): Promise<unknown> {
+export async function bbJson(args: string[]): Promise<unknown> {
   const { stdout } = await exec(bbBin(), [...args, "--json"], { timeout: 20_000, maxBuffer: 8 * 1024 * 1024 })
   return JSON.parse(stdout)
 }
@@ -146,6 +145,10 @@ export class MachinePlan {
       )
     }
     return found
+  }
+
+  add(machine: RemoteMachine): void {
+    this.byName.set(machine.label.toLowerCase(), machine)
   }
 
   remotes(): RemoteMachine[] {

@@ -452,6 +452,15 @@ async function cmdRun(flags: Flags): Promise<void> {
   if (sandbox) overrides.sandbox = sandbox
   const cwd = str(flags.cwd)
   if (cwd) overrides.cwd = resolve(cwd)
+  const max = positiveIntFlag(flags, "instabox-max")
+  const ttl = str(flags["instabox-ttl"])
+  if (max !== undefined || ttl !== undefined) {
+    const duration = /^(\d+)([smh]?)$/.exec(ttl ?? "")
+    if (!max || !duration) throw new UsageError("set --instabox-max N and --instabox-ttl together (e.g. 1h)")
+    const ttlSeconds = Number(duration[1]) * (duration[2] === "h" ? 3600 : duration[2] === "m" ? 60 : 1)
+    overrides.instabox = { max, ttlSeconds }
+    if (flags.detach || flags["run-id"]) throw new UsageError("InstaBox requires a foreground run")
+  }
   const concurrency = positiveIntFlag(flags, "concurrency")
   if (concurrency !== undefined) overrides.concurrency = concurrency
   const agentTimeoutMs = intFlag(flags, "agent-timeout-ms")
@@ -1064,6 +1073,7 @@ Usage:
       --provider ${PROVIDER_IDS.join("|")}   default provider (per-agent opts override)
       --model <m>                          default model (id or models.<family>) — set together with --provider (both or neither)
       --effort <e>  --sandbox read-only|workspace-write|danger-full-access
+      --instabox-max <N> --instabox-ttl <1h>  allow up to N declared instabox-N machines (60s..24h)
       --cwd <dir>  --concurrency <N>       working dir; max concurrent agents (default ${DEFAULTS.concurrency})
       --agent-timeout-ms <N>               per-agent wall-clock limit (default ${DEFAULTS.agentTimeoutMs}; 0 disables)
       --budget <N>                         output-token ceiling (enables budget.*)

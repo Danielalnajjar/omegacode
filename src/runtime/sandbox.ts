@@ -100,6 +100,13 @@ function validateMeta(v: unknown): asserts v is Meta {
   if (o.machines !== undefined && (!Array.isArray(o.machines) || o.machines.some((m) => typeof m !== "string" || m.trim().length === 0))) {
     throw new WorkflowSyntaxError("meta.machines must be an array of non-empty machine names")
   }
+  if (o.preflight !== undefined && (!Array.isArray(o.preflight) || !o.preflight.length ||
+      o.preflight.some(route => !route || typeof route !== "object" || Array.isArray(route) ||
+        Object.keys(route).some(key => !["machine", "provider", "model", "claudeProfile"].includes(key)) ||
+        Object.values(route).some(value => typeof value !== "string" || !value.trim()) ||
+        (route.provider === undefined) !== (route.model === undefined)))) {
+    throw new WorkflowSyntaxError("meta.preflight must list routes with optional machine, provider/model pair and claudeProfile")
+  }
   // Both-or-neither (see ProviderModelPair): a lone defaultModel would pair with a provider chosen
   // elsewhere — a model meant for a different provider. Failing here means `omegacode validate`
   // catches it without a run, before resolveDefaults re-checks at run time.

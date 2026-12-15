@@ -28,11 +28,13 @@ import { TerminalRenderer } from "./progress.js"
 import { runInSandbox } from "./sandbox.js"
 import { countAgentStates, isValidRunId, type AgentCounts } from "./run-store.js"
 import { resolveRunModes } from "./run-modes.js"
-import { planMachines } from "../remote/agent.js"
+import { InstaBoxLeases, planInstaBoxes, type InstaBoxLimits } from "../remote/instabox.js"
+import { planMachines, verifyMachines } from "../remote/agent.js"
 import { sshTransport, type RemoteTransport } from "../remote/client.js"
 import type { MachinePlan, MachineSources } from "../remote/machines.js"
 
 export interface RunOverrides {
+  instabox?: InstaBoxLimits
   provider?: ProviderId
   model?: string
   effort?: Effort
@@ -106,6 +108,8 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   let parsed: ReturnType<typeof parseWorkflow>
   let defaults: RunDefaults
   let machines: MachinePlan
+  let boxes: ReturnType<typeof planInstaBoxes>
+  const limits = opts.overrides?.instabox
   const remoteTransport = opts.remoteTransport ?? sshTransport
   try {
     source = readFileSync(filePath, "utf8")
@@ -121,7 +125,11 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     parsed = parseWorkflow(source)
     defaults = resolveDefaults(parsed.meta, opts)
     // Every declared machine is checked before any agent starts (ADR 0003), on resume as well.
-    machines = await planMachines(parsed.meta.machines ?? [], remoteTransport, opts.machineSources)
+    const names = parsed.meta.machines ?? []
+    boxes = planInstaBoxes(names, limits)
+    const existing = names.filter(name => !boxes.some(box => box.label === name.trim().toLowerCase()))
+    machines = await planMachines(existing, remoteTransport, opts.machineSources)
+    for (const box of boxes) machines.add(box)
   } catch (err) {
     if (opts.runId && !opts.resumeRunId) await writePreflightFailure(opts.runId, filePath, err)
     throw err
@@ -199,6 +207,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   })
 
   const onSig = () => ac.abort()
+  if (limits) process.on("SIGHUP", onSig)
   process.once("SIGINT", onSig)
   process.once("SIGTERM", onSig)
   // An embedder-provided signal aborts exactly the way Ctrl-C does.
@@ -270,7 +279,15 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     machines,
     remote: { transport: remoteTransport, fake: modes.fake, claudeModel: opts.overrides?.claudeModel ?? (defaults.provider === "claude-code" ? defaults.model : undefined) },
   })
+  const leases = new InstaBoxLeases()
   try {
+    if (limits) {
+      if (modes.fake || opts.runId) throw new Error("InstaBox requires a live foreground run")
+      await leases.create(boxes, limits.ttlSeconds, ac.signal)
+      await verifyMachines(boxes, remoteTransport, ac.signal)
+    }
+    const routes = parsed.meta.preflight ?? (limits ? parsed.meta.machines?.map(machine => ({ machine })) : undefined)
+    if (routes) await runtime.preflight(routes)
     // The abort signal MUST reach the sandbox (M13 wiring): the vm timeout bounds only synchronous
     // execution, so without it `await new Promise(() => {})` in a workflow body would hang this
     // await forever after Ctrl-C — the finally below (interrupted status, events.close) never runs.
@@ -311,7 +328,15 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       errorCode = "agent_restart_failed"
       result = undefined
     }
+    try {
+      await leases.deleteAll()
+    } catch (err) {
+      status = "failed"
+      result = undefined
+      error = [error, (err as Error).message].filter(Boolean).join("; ")
+    }
     clearInterval(heartbeat)
+    process.removeListener("SIGHUP", onSig)
     process.removeListener("SIGINT", onSig)
     process.removeListener("SIGTERM", onSig)
     opts.signal?.removeEventListener("abort", onSig)

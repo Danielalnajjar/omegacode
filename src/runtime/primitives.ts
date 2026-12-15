@@ -15,6 +15,7 @@ import type {
   AgentResult,
   AgentSpec,
   AgentUsage,
+  Meta,
   PipelineStage,
   RunDefaults,
   WorkflowGlobals,
@@ -165,6 +166,7 @@ export class Runtime {
   private readonly sem: Semaphore
   private readonly worktreeMutex = new Semaphore(1)
   private readonly explicitKeys = new Set<string>()
+  private checkedRoutes?: Set<string>
   /** Local branches that in-flight remote agents will publish to; two may not share one. */
   private readonly remoteBranches = new Set<string>()
   private readonly ctxStore = new AsyncLocalStorage<KeyContext>()
@@ -396,6 +398,58 @@ export class Runtime {
     return spec
   }
 
+  private routeKey(spec: AgentSpec, machine?: RemoteMachine): string {
+    return JSON.stringify([machine?.hostId, spec.provider, spec.claudeProfile])
+  }
+
+  /** No journal, fanout or retry: one ordinary worker call per declared login. */
+  async preflight(routes: NonNullable<Meta["preflight"]>): Promise<void> {
+    const checks = new Map<string, { spec: AgentSpec; machine?: RemoteMachine }>()
+    for (const route of routes) {
+      const spec = this.resolveSpec("Reply only OK. Do not use tools.", { ...route, sandbox: "read-only", approval: "never" })
+      const machine = this.resolveMachine(route, spec)
+      checks.set(this.routeKey(spec, machine), { spec, machine })
+    }
+    for (const machine of this.o.machines?.remotes() ?? []) {
+      if (![...checks.values()].some(check => check.machine?.hostId === machine.hostId)) {
+        throw new WorkflowError(`meta.preflight is missing a provider for ${machine.label}`)
+      }
+    }
+    for (const { spec, machine } of checks.values()) {
+      const { gate } = this.o
+      const timeoutMs = Math.min(90_000, this.o.defaults.agentTimeoutMs || Infinity)
+      const deadlineAt = Date.now() + timeoutMs
+      const signal = AbortSignal.any([this.o.signal, AbortSignal.timeout(timeoutMs)])
+      const ctx = { gate, signal, onProgress() {} }
+      let checkout: RemoteCheckout | undefined
+      try {
+        await gate?.check(spec, signal, true)
+        if (machine) checkout = await this.setupRemote(spec, machine, undefined, 0, signal)
+        const worker = this.workerFor(spec, machine, checkout, deadlineAt)
+        const prepared = spec.claudeProfile ? await worker.prepareAgentCall?.(spec, ctx) : undefined
+        if (spec.claudeProfile && !prepared) throw new WorkflowError("cannot prepare Claude profile")
+        const result = await (prepared ? prepared(spec, ctx) : worker.runAgent(spec, ctx))
+        signal.throwIfAborted()
+        if (result.status !== "completed" || !result.text.trim()) throw new WorkflowError("no completed provider reply")
+      } catch (err) {
+        if (providerHeld(err)) throw err
+        throw new WorkflowError(`preflight ${spec.provider} on ${machine?.label ?? "local"} failed: ${(err as Error).message}`)
+      } finally {
+        if (checkout) {
+          this.remoteBranches.delete(checkout.branch)
+          await checkout.cleanup()
+        }
+      }
+    }
+    this.checkedRoutes = new Set(checks.keys())
+  }
+
+  private workerFor(spec: AgentSpec, machine?: RemoteMachine, checkout?: RemoteCheckout, deadlineAt?: number) {
+    return machine && checkout
+      ? new RemoteWorker({ ...this.o.remote!, machine, provider: spec.provider, name: checkout.name, deadlineAt })
+      : this.o.factory.get(spec.provider, spec.serviceTier, spec.codexExecutionProfile)
+  }
+
   private agent<T = string>(prompt: string, opts?: AgentOpts): Promise<T> {
     const observeStartup = this.o.observeStartCriticalAgent
     const startup: StartCriticalAgent | undefined = opts?.startCritical === true && observeStartup
@@ -434,6 +488,9 @@ export class Runtime {
     const promptStr = String(prompt)
     const spec = this.resolveSpec(promptStr, opts)
     const machine = this.resolveMachine(opts, spec)
+    if (this.checkedRoutes && !this.checkedRoutes.has(this.routeKey(spec, machine))) {
+      throw new WorkflowError(`declare ${spec.provider} on ${machine?.label ?? "local"} in meta.preflight`)
+    }
     const where = machine ? { machine: machine.label } : {}
     // Key off the RESOLVED spec (not raw opts) so defaults/CLI overrides invalidate the cache (H8).
     // An agent that names a machine always gets an isolated checkout, even when the machine is
@@ -614,17 +671,8 @@ export class Runtime {
             throw err
           }
         }
-        const worker = remote && machine
-          ? new RemoteWorker({
-            machine,
-            transport: this.o.remote!.transport,
-            provider: runSpec.provider,
-            name: remote.name,
-            fake: this.o.remote!.fake,
-            claudeModel: this.o.remote!.claudeModel,
-            ...(this.o.defaults.agentTimeoutMs > 0 ? { deadlineAt: startedAt + this.o.defaults.agentTimeoutMs } : {}),
-          })
-          : this.o.factory.get(runSpec.provider, runSpec.serviceTier, runSpec.codexExecutionProfile)
+        const worker = this.workerFor(runSpec, machine, remote,
+          this.o.defaults.agentTimeoutMs > 0 ? startedAt + this.o.defaults.agentTimeoutMs : undefined)
         let sawProviderProgress = false
         const noteProviderProgress = () => {
           if (sawProviderProgress) return
@@ -855,7 +903,8 @@ export class Runtime {
           // is preserved; if that fails, the remote worktree stays for inspection.
           if (!collected) {
             collected = await this.collectRemote(remote, spec.provider, AbortSignal.timeout(REMOTE_SALVAGE_TIMEOUT_MS)).catch((err: Error) => {
-              this.log(`[${label}] could not collect from ${remote!.where}; its worktree is kept there: ${err.message}`)
+              const recovery = machine?.controller ? "the temporary machine will be deleted" : "its worktree is kept there"
+              this.log(`[${label}] could not collect from ${remote!.where}; ${recovery}: ${err.message}`)
               return undefined
             })
           }

@@ -21,7 +21,9 @@ export function remoteCommandLine(command: RemoteCommand): string {
 }
 
 export const sshTransport: RemoteTransport = (machine, command) =>
-  spawn("ssh", [...SSH_OPTIONS, machine.ssh, "--", remoteCommandLine(command)], { stdio: ["pipe", "pipe", "pipe"] })
+  machine.controller !== undefined
+    ? spawn(machine.controller, ["omega", "exec", machine.hostId, "--", process.env.OMEGACODE_REMOTE_COMMAND || "omegacode", "remote", command])
+    : spawn("ssh", [...SSH_OPTIONS, machine.ssh, "--", remoteCommandLine(command)], { stdio: ["pipe", "pipe", "pipe"] })
 
 /** A remote call ended without a terminal line, or its framing was broken. */
 export class RemoteConnectionError extends Error {
@@ -70,7 +72,7 @@ const STDERR_LIMIT = 8 * 1024
 /** Run one remote call; resolves with the `done` value. */
 export function remoteCall(o: RemoteCallOpts): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const where = `${o.machine.label} (${o.machine.ssh})`
+    const where = `${o.machine.label} (${o.machine.ssh ?? o.machine.hostId})`
     let child: ChildProcessWithoutNullStreams
     try {
       child = o.transport(o.machine, o.command)

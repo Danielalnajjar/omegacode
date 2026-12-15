@@ -165,6 +165,8 @@ interface MetaBase {
   whenToUse?: string
   /** Every machine an agent({ machine }) may name; all are checked before the first agent starts. */
   machines?: string[]
+  /** Complete set of provider routes to probe before running the workflow body. */
+  preflight?: Array<ProviderModelPair & { machine?: string; claudeProfile?: string }>
 }
 
 export type Meta = MetaBase &

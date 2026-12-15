@@ -22,6 +22,9 @@ const worker: Worker = {
   async runAgent(spec: AgentSpec, ctx) {
     appendFileSync(join(process.env.OMEGACODE_HOME!, "calls.log"), `${spec.prompt}\n`)
     ctx.onProgress({ kind: "text", text: `working on ${spec.prompt} in ${spec.cwd}` })
+    if (process.env.FIXTURE_EXPIRED === spec.provider) {
+      throw new AgentError({ provider: spec.provider, code: "auth", message: "login expired" })
+    }
     const [verb, arg] = spec.prompt.split(":")
     const git = (args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t.t", "-c", "commit.gpgsign=false", ...args], { cwd: spec.cwd })
     if (verb === "commit") {
@@ -31,6 +34,7 @@ const worker: Worker = {
     } else if (verb === "dirty") {
       writeFileSync(join(spec.cwd, arg!), `${spec.prompt}\n`)
     } else if (verb === "hang") {
+      if (arg) writeFileSync(join(spec.cwd, arg), "interrupted edit\n")
       await new Promise<void>((resolve) => ctx.signal.addEventListener("abort", () => resolve(), { once: true }))
       throw new AgentInterrupted()
     } else if (verb === "fail-retryable") {

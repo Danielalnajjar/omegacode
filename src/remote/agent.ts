@@ -40,25 +40,29 @@ function nextGeneration(): number {
  */
 export async function planMachines(names: string[], transport: RemoteTransport, sources: MachineSources = defaultMachineSources): Promise<MachinePlan> {
   const plan = await resolveMachines(names, sources)
+  await verifyMachines(plan.remotes(), transport)
+  return plan
+}
+
+export async function verifyMachines(machines: RemoteMachine[], transport: RemoteTransport, signal?: AbortSignal): Promise<void> {
   const problems: string[] = []
-  await Promise.all(plan.remotes().map(async (machine) => {
+  await Promise.all(machines.map(async (machine) => {
     let hello: HelloReply
     try {
-      hello = (await remoteCall({ machine, transport, command: "hello", request: {}, timeoutMs: HELLO_TIMEOUT_MS, abortGraceMs: 0, anyProtocol: true })) as HelloReply
+      hello = (await remoteCall({ machine, transport, command: "hello", signal, request: {}, timeoutMs: HELLO_TIMEOUT_MS, abortGraceMs: 0, anyProtocol: true })) as HelloReply
     } catch (err) {
-      problems.push(`machine ${machine.label} is unreachable as \`ssh ${machine.ssh}\` running \`${remoteCommandLine("hello")}\`: ${(err as Error).message}`)
+      problems.push(`machine ${machine.label} is unreachable via ${machine.controller ?? machine.ssh} running \`${remoteCommandLine("hello")}\`: ${(err as Error).message}`)
       return
     }
     if (hello?.protocol !== PROTOCOL_VERSION) {
       problems.push(`machine ${machine.label} runs OmegaCode ${hello?.version ?? "unknown"} with remote protocol ${hello?.protocol}; this run needs protocol ${PROTOCOL_VERSION} — update OmegaCode there`)
-    } else if (hello.hostId !== machine.hostId) {
+    } else if (!machine.controller && hello.hostId !== machine.hostId) {
       problems.push(`\`ssh ${machine.ssh}\` reaches BB machine ${hello.hostId ?? "(unknown host id)"}, not ${machine.label} (${machine.hostId}) — fix its "ssh" entry in the machine table`)
     } else if (hello.build !== buildId()) {
       problems.push(`machine ${machine.label} runs a different OmegaCode build (${hello.version} build ${hello.build ?? "unknown"}; this run is build ${buildId()}) — install this run's build there`)
     }
   }))
   if (problems.length > 0) throw new MachineError(problems.join("; "))
-  return plan
 }
 
 async function git(cwd: string, args: string[], input?: string): Promise<string> {

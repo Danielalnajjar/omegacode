@@ -17,3 +17,65 @@ When the agent finishes, after its retries and any corrective schema retry, `col
 **Journal key.** `machine` is not part of the resume key: placement is capacity, not meaning, and the commits of a completed remote agent are already in the local repository. Moving an agent to another machine on resume replays it. The implied worktree does change the key, because the call's result changes from in-place edits to a branch. The `started` entry and the agent events carry `machine`.
 
 **Not supported.** Machines without an `ssh` entry; a `cwd` outside a Git repository; uncommitted or untracked local files (a remote checkout starts from `HEAD`, like a local worktree), tags and remote-tracking refs; files Git ignores, in either direction (an agent's ignored output, such as build products or `.context/`, stays on the machine and is deleted with its checkout; only commits and the snapshot of tracked and untracked, not ignored, files return); submodules and Git LFS content; reattaching to a remote turn after the run's process dies (the agent re-runs on resume, as locally); and different protocol versions on the two ends. A machine's providers are whatever that machine has logged in, as seen from a non-interactive SSH session; nothing is copied between machines. Measured on 2026-10-31: Codex worked on WSL and the Pro. Claude Code did not: the Pro keeps its OAuth login in the login Keychain, which an SSH session cannot read ("OAuth session expired and could not be refreshed"), and WSL's default Claude home is not logged in. A pinned `claudeProfile` resolves through `bb subscription resolve-omega`, which needs that machine's `bb` to reach the BB server, and outside a BB thread on WSL it cannot.
+
+## Run-scoped InstaBox machines
+
+A foreground run can request temporary machines by name. For example,
+`omegacode run split.workflow.js --instabox-max 2 --instabox-ttl 1h` permits this workflow:
+
+```js
+export const meta = {
+  name: "split", description: "Two isolated edits",
+  machines: ["instabox-1", "instabox-2"],
+}
+return await parallel([
+  () => agent("Update the README", { machine: "instabox-1", worktree: "docs-edit" }),
+  () => agent("Add a regression test", { machine: "instabox-2", worktree: "test-edit" }),
+])
+```
+
+Each distinct `instabox-<positive integer>` requests one guest at startup. The maximum
+is a ceiling, not a pool size. Both flags are required; TTL is a whole number of
+seconds (or an integer with s/m/h), 60 through 86400 seconds. No automatic
+placement, expansion on retry, nested allocation, detached launch or `--fake`
+allocation. Resume needs explicit limits again; no lease is stored in the journal.
+
+**Provider check.** Before the workflow body, probe the run's default provider
+on each named machine. For dynamic choices, mixed providers, pinned Claude
+profiles or a local step, replace that implicit list with a complete
+`meta.preflight` list, for example:
+
+```js
+preflight: [
+  { machine: "instabox-1" },
+  { machine: "instabox-2", provider: "claude-code", model: "sonnet" },
+  {}, // local default
+]
+```
+
+Use the same provider/model pair and optional `claudeProfile` as the call.
+The check is one real, short read-only worker turn per machine/provider/login,
+not a model availability test for every model. It uses normal provider gates
+and remote checkout, without agent retries, branch publication or journal replay.
+A failed check (including an expired login or unsupported read-only mode) stops
+the run before fanout. A later undeclared combination cannot dispatch. The
+workflow is never evaluated for discovery. Without temporary machines, existing
+workflows do not acquire new provider calls unless they declare `preflight`.
+
+**Transport and lifetime.** The executable `OMEGACODE_THREAD_VM_COMMAND` defaults
+to `~/Code/environment-configuration/scripts/thread-vm.sh` (`~/code` on Linux).
+The run reads `project.id` from `bb status --json`, generates a fresh 24-hex id
+before each `omega create <id> --ttl-seconds <seconds> --project <proj_…>` and
+requires a matching JSON object containing only `id`. For these guests only,
+`omega exec <id> -- omegacode remote <command>` uses the controller's pinned
+guest identity instead of BB enrollment. Hello must still match protocol and
+build. The guest needs the same installed helper and its own working provider
+access. OmegaCode neither provisions credentials nor substitutes launcher auth.
+
+After agents settle, including interrupted or failed work's normal salvage
+attempt, the run issues idempotent `omega delete <id>` for every attempted
+creation, even if the create reply was lost. A delete failure fails the run.
+The controller enforces expiry independently of OmegaCode, including after
+SIGKILL. Allow enough TTL for setup, probes, work and collection: unlike a
+persistent SSH machine, the guest cannot retain uncollected work after deletion
+or expiry.

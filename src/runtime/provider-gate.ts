@@ -64,7 +64,7 @@ export class ProviderGate {
   constructor(readonly origin: DispatchOrigin, private readonly onChange: (crewIds: string[]) => void) {}
 
   environment(): NodeJS.ProcessEnv {
-    return this.origin ? { OMEGACODE_BB_ORIGIN: JSON.stringify(this.origin) } : {}
+    return this.origin ? { OMEGACODE_BB_ORIGIN: JSON.stringify(this.origin) } : { OMEGACODE_CHILD: "1" }
   }
 
   carry(crewIds: string[]): void {

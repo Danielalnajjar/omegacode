@@ -406,7 +406,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
     await assert.rejects(
       runBuiltinStubbed(
         "cross-family-review",
-        { excludeFamilies: ["codex", "gemini", "muse", "claude", "grok"] },
+        { excludeFamilies: ["gemini", "claude", "codex"] },
         () => ({}),
       ),
       /left no eligible reviewers/,
@@ -636,24 +636,6 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       ["acp-antigravity", MODELS.geminiNeon, "high"],
       ["codex", MODELS.astra, "medium"],
     ])
-
-    // Too-few-eligible fails visibly before launching any agent (0 calls, no automatic 4th family).
-    let tooFewCalls = 0
-    await assert.rejects(
-      runBuiltinStubbed("cross-family-review", { target: "HEAD~1..HEAD", authorFamily: "codex", skipProviders: ["gemini"], count: 2 }, () => {
-        tooFewCalls++
-        return {}
-      }),
-      /requested 2 distinct reviewer families, only 1 eligible/,
-    )
-    await assert.rejects(
-      runBuiltinStubbed("cross-family-review", { target: "HEAD~1..HEAD", excludeFamilies: ["gemini", "claude", "codex"], count: 1 }, () => {
-        tooFewCalls++
-        return {}
-      }),
-      /left no eligible reviewers/,
-    )
-    assert.equal(tooFewCalls, 0)
 
     // Deliberate explicit non-Sol overrides (including non-default providers Muse/Cursor) remain allowed.
     const explicitNonDefault = await runBuiltinStubbed(

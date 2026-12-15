@@ -1,7 +1,7 @@
 // Built-in: blind multi-family code review with synthesis across a complete panel.
 // Defaults follow shared/routes/routes.json review/second-opinion ordering (Gemini Neon high,
-// Claude Opus high, Codex Astra medium, then Muse Ember xhigh and Cursor Grok high; no Sol
-// auto-selection). Callers can exclude author/prior reviewer families or override reviewers/count.
+// Claude Opus high, Codex Astra medium; no automatic fourth choice and no Sol auto-selection).
+// Callers can exclude author/prior reviewer families or override reviewers/count.
 // Run with: omegacode run cross-family-review [--args '{"target": "<ref range|commit|path>", "authorFamily": "codex", "count": 2}']
 //
 // The change under review is resolved by the host (gitDiff) and handed to every reviewer: inline when it
@@ -35,7 +35,7 @@ const PROVIDER_DEFAULTS = {
   grok: { family: "grok", name: "Grok", model: models.grokBuildFast, effort: "high" },
 }
 
-const DEFAULT_PANEL = ["acp-antigravity", "claude-code", "codex", "muse", "acp-cursor"].map((provider) => ({
+const DEFAULT_PANEL = ["acp-antigravity", "claude-code", "codex"].map((provider) => ({
   provider,
   ...PROVIDER_DEFAULTS[provider],
 }))

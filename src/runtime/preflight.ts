@@ -8,7 +8,7 @@ import { join } from "node:path"
 import type { AgentSpec } from "../dsl/types.js"
 import { withRetry } from "../worker/errors.js"
 import { AgentError, AgentInterrupted, type WorkerFactory } from "../worker/index.js"
-import { providerHeld } from "./provider-gate.js"
+import { providerHeld, type ProviderGate } from "./provider-gate.js"
 
 /** Per attempt; a cold Codex app-server has taken 75 s to its first provider event. */
 const TIMEOUT_MS = 3 * 60_000
@@ -44,12 +44,13 @@ export class SigninError extends Error {
 }
 
 /** The tiny call itself, through this machine's worker for the route, in a scratch directory. */
-export async function signinCall(factory: WorkerFactory, route: SigninRoute, signal: AbortSignal): Promise<void> {
+export async function signinCall(factory: WorkerFactory, route: SigninRoute, signal: AbortSignal, gate?: ProviderGate): Promise<void> {
   const cwd = mkdtempSync(join(tmpdir(), "omegacode-signin-"))
   try {
     const spec: AgentSpec = { ...route, prompt: "Reply with OK", cwd }
     const worker = factory.get(spec.provider, spec.serviceTier, spec.codexExecutionProfile)
-    const ctx = { signal, onProgress: () => {} }
+    // The gate keeps the worker's own dispatch-time Crew hold checks, as for an agent.
+    const ctx = { signal, onProgress: () => {}, ...(gate ? { gate } : {}) }
     const call = spec.claudeProfile !== undefined && worker.prepareAgentCall
       ? await worker.prepareAgentCall(spec, ctx)
       : worker.runAgent.bind(worker)

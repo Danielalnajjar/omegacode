@@ -963,7 +963,7 @@ export class Runtime {
       check = checkSignin(
         machine && remote
           ? (signal) => remoteSignin({ machine, transport: remote.transport, route, gate: this.o.gate, fake: remote.fake, claudeModel: remote.claudeModel, signal })
-          : (signal) => signinCall(this.o.factory, route, signal),
+          : (signal) => signinCall(this.o.factory, route, signal, this.o.gate),
         route, machine?.label ?? "this machine", this.o.signal,
         this.o.gate?.origin ? () => this.o.gate!.check(spec, this.o.signal, true) : undefined,
       )

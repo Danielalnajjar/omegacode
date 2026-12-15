@@ -106,15 +106,6 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   if (opts.resumeRunId && !isValidRunId(opts.resumeRunId)) throw new Error(`invalid resumeRunId: ${opts.resumeRunId}`)
   const runId = opts.resumeRunId ?? opts.runId ?? newRunId()
   const instaboxes = new Instaboxes(runId, opts.instabox ?? {})
-  try {
-    return await runOnce(opts, runId, instaboxes)
-  } finally {
-    // A normal end released them before its final event; this covers a failure before that.
-    for (const problem of await instaboxes.release()) process.stderr.write(`omegacode: ${problem}\n`)
-  }
-}
-
-async function runOnce(opts: RunOptions, runId: string, instaboxes: Instaboxes): Promise<RunOutcome> {
   const filePath = resolve(opts.file)
   let source: string
   let fileHash: string

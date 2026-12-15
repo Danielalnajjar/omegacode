@@ -11,11 +11,12 @@ const path = require("node:path")
 const bareHome = process.argv[2] === "--thread-vm-bare-home"
 assert.deepEqual(process.argv.slice(bareHome ? 3 : 2), ["--disable-auto-update", "--disable-project-configs", "acp"])
 const cwd = process.cwd()
-// OmegaCode's sign-in check runs in a scratch directory without a scenario.
-if (!fs.existsSync(path.join(cwd, "scenario"))) return require("./signin-peer.cjs")
-const scenario = fs.readFileSync(path.join(cwd, "scenario"), "utf8")
+// OmegaCode's sign-in check runs in a scratch directory without a scenario, and records there.
+const scenarioFile = path.join(cwd, "scenario")
+const hasScenario = fs.existsSync(scenarioFile)
+const scenario = hasScenario ? fs.readFileSync(scenarioFile, "utf8") : ""
 // The workspace Cursor is given can be a view of the caller's directory; records go to the real one.
-const recordDir = path.dirname(fs.realpathSync(path.join(cwd, "scenario")))
+const recordDir = hasScenario ? path.dirname(fs.realpathSync(scenarioFile)) : cwd
 const sessionId = `fixture-${process.pid}`
 const record = path.join(recordDir, `${sessionId}.jsonl`)
 const config = process.env.CURSOR_CONFIG_DIR

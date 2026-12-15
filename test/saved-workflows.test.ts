@@ -299,7 +299,7 @@ describe("Phase 3 saved builtins", () => {
       challengers.map((d) => [d.provider, d.model]),
       [
         ["muse", MODELS.museEmber],
-        ["codex", MODELS.sol],
+        ["codex", MODELS.astra],
       ],
     )
     const synth = two.dispatched.filter((d) => d.phaseTitle === "Synthesize")
@@ -700,8 +700,8 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
     let retiredCalls = 0
     for (const args of [
       { target: "HEAD~1..HEAD", count: 1, reviewers: [{ provider: "codex", model: "sol" }] },
-      { target: "HEAD~1..HEAD", count: 1, reviewers: [{ provider: "codex", model: MODELS.sol }] },
-      { target: "HEAD~1..HEAD", count: 1, reviewers: [{ provider: "opencode", model: `openai/${MODELS.sol}` }] },
+      { target: "HEAD~1..HEAD", count: 1, reviewers: [{ provider: "codex", model: "gpt-6.2-sol" }] },
+      { target: "HEAD~1..HEAD", count: 1, reviewers: [{ provider: "opencode", model: "openai/gpt-6.2-sol" }] },
       { target: "HEAD~1..HEAD", count: 1, reviewers: [{ provider: "codex", model: "gpt-6.1-sol" }] },
       { target: "HEAD~1..HEAD", count: 2, synthesizer: { provider: "codex", model: "sol" } },
     ]) {

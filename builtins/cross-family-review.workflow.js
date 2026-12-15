@@ -57,7 +57,7 @@ const resolveModelRef = (raw) => {
 
 const isRetiredSolModel = (model) => {
   const base = model.trim().toLowerCase().split("/").pop() ?? ""
-  return base === models.sol.toLowerCase() || /^gpt-\d+(?:\.\d+)*-sol(?:$|[-:])/.test(base)
+  return base === "sol" || /^gpt-\d+(?:\.\d+)*-sol(?:$|[-:])/.test(base)
 }
 
 const cleanProfile = (value) => (typeof value === "string" && value.trim() ? value.trim() : undefined)

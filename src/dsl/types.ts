@@ -234,7 +234,7 @@ export interface WorkflowGlobals {
    */
   gitDiff?: (opts?: GitDiffOptions) => Promise<GitDiffResult>
   /**
-   * Current model id per family (src/dsl/models.ts); pin with `{ provider: "codex", model: models.sol }`.
+   * Current model id per family (src/dsl/models.ts); pin with `{ provider: "codex", model: models.astra }`.
    * Optional for embedders: `runInSandbox` supplies the canonical `MODELS` when it is omitted.
    */
   models?: Models

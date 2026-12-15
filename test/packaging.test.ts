@@ -175,7 +175,7 @@ describe("ambient d.ts is self-contained (M31)", () => {
           '  const xs = await parallel([() => agent("a"), () => agent("b")])',
           '  await pipeline(xs, (prev, item, i) => String(prev) + String(item) + i)',
           '  phase("p")',
-          '  await agent("hi", { provider: "codex", model: models.sol })',
+          '  await agent("hi", { provider: "codex", model: models.astra })',
           "  // @ts-expect-error — the injected model ids are read-only",
           '  models.fable = "other"',
           "  return now() + random() + budget.remaining() + Number(budget.total) + xs.length",

@@ -17,7 +17,7 @@ export const meta = {
 const MAX_FINDINGS_PER_REVIEW = 15
 
 const REVIEWERS = [
-  { provider: "codex", model: models.sol, name: "Codex" },
+  { provider: "codex", model: models.astra, name: "Codex" },
   { provider: "claude-code", model: models.fable, name: "Claude" },
 ]
 

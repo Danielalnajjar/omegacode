@@ -1,6 +1,6 @@
 // Built-in: read-only skeptical premise check for plans, proposals, and architecture changes.
 // Default challenger order mirrors shared/routes/routes.json second-opinion ordering (Gemini Neon,
-// Gemini Carbon, Cursor Grok 4.7, Muse Ember 1.1, Muse Wonder Full, Codex Sol, Claude Opus).
+// Gemini Carbon, Cursor Grok 4.7, Muse Ember 1.1, Muse Wonder Full, Codex Astra, Claude Opus).
 // Run with: omegacode run premise-check --args '{"plan": "<plan text or workspace path>", "count": 1}'
 
 export const meta = {
@@ -15,7 +15,7 @@ export const meta = {
 }
 
 const PROVIDER_DEFAULTS = {
-  codex: { family: "codex", name: "Codex", model: models.sol, effort: "high" },
+  codex: { family: "codex", name: "Codex", model: models.astra, effort: "medium" },
   "acp-antigravity": { family: "gemini", name: "Gemini Neon", model: models.geminiNeon, effort: "high" },
   muse: { family: "muse", name: "Muse Ember", model: models.museEmber, effort: "xhigh" },
   "claude-code": { family: "claude", name: "Claude", model: models.opus, effort: "high" },

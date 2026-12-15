@@ -14,7 +14,7 @@ export const meta = {
 }
 
 const PROVIDER_DEFAULTS = {
-  codex: { model: models.sol, effort: "medium" },
+  codex: { model: models.astra, effort: "medium" },
   "acp-antigravity": { model: models.geminiNeon, effort: "medium" },
   muse: { model: models.museEmber, effort: "medium" },
   "claude-code": { model: models.sonnet, effort: "medium" },

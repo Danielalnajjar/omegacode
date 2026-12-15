@@ -2666,10 +2666,10 @@ test("CodexWorker forwards every catalog Codex model family to thread/start", as
     { onServerReq: (_child, req) => { if (req.method === "thread/start") seenModels.push(req.params.model) } },
   )
   try {
-    for (const model of [MODELS.sol, MODELS.astra, MODELS.terra, MODELS.luna]) {
+    for (const model of [MODELS.astra, MODELS.terra, MODELS.luna]) {
       const res = await worker.runAgent(spec({ model }), ctx())
       assert.equal(res.status, "completed")
     }
-    assert.deepEqual(seenModels, [MODELS.sol, MODELS.astra, MODELS.terra, MODELS.luna])
+    assert.deepEqual(seenModels, [MODELS.astra, MODELS.terra, MODELS.luna])
   } finally { await worker.shutdown() }
 })

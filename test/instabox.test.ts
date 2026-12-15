@@ -149,6 +149,41 @@ test("each declared instabox gets one holder VM, agents' commits come back, and 
   assert.ok(ssh.length > 0 && ssh.every((argv) => argv.length === 2 && / remote [a-z]+$/.test(argv[1]!)), JSON.stringify(ssh))
 })
 
+test("a resume creates a VM only for an instabox whose agents are not replayed from the journal", async (t) => {
+  const f = setup(t)
+  const file = workflow(f, `return await parallel([
+    () => agent("commit:one.txt", { machine: "instabox-1" }),
+    () => agent("commit:two.txt", { machine: "instabox-2" }),
+  ])`)
+  const run = (resumeRunId?: string) => runWorkflow({ file, fake: false, quiet: true, resumeRunId, overrides: { cwd: f.repo }, instabox: allowed })
+  const spawned = (before: number) => spawns(f).slice(before).map((c) => c[c.indexOf("--title") + 1]!.replace(/^omegacode-wf_[0-9a-f]+-[0-9a-f]+-/, ""))
+
+  const fresh = await run()
+  assert.equal(fresh.status, "completed", fresh.error)
+  assert.deepEqual(spawned(0).sort(), ["instabox-1", "instabox-2"])
+
+  // Fully cached: both agents replay, and no VM is created.
+  let before = spawns(f).length
+  const cached = await run(fresh.runId)
+  assert.equal(cached.status, "completed", cached.error)
+  assert.equal(JSON.stringify(cached.result), JSON.stringify(["did commit:one.txt", "did commit:two.txt"]))
+  assert.deepEqual(spawned(before), [])
+
+  // Mixed: instabox-2's agent has no journaled result, so only instabox-2 gets a VM.
+  const journalPath = join(f.home, "runs", fresh.runId, "journal.jsonl")
+  const kept = readFileSync(journalPath, "utf8").trim().split("\n").filter((line) => {
+    const entry = JSON.parse(line) as { type: string; result?: unknown }
+    return !(entry.type === "result" && entry.result === "did commit:two.txt")
+  })
+  writeFileSync(journalPath, kept.join("\n") + "\n")
+  before = spawns(f).length
+  const mixed = await run(fresh.runId)
+  assert.equal(mixed.status, "completed", mixed.error)
+  assert.equal(JSON.stringify(mixed.result), JSON.stringify(["did commit:one.txt", "did commit:two.txt"]))
+  assert.deepEqual(spawned(before), ["instabox-2"])
+  assert.ok(threads(f).every((h) => h.archivedAt !== null), "every holder thread is archived")
+})
+
 test("a 369-agent fan-out on a route without a login fails after one check, with no agent started", async (t) => {
   const f = setup(t, { FAKE_BB_NO_LOGIN: "1" })
   const file = workflow(f, `return await parallel(Array.from({ length: 369 }, (_, i) => () => agent("commit:f" + i + ".txt", { machine: "instabox-1" })))`, `["instabox-1"]`)

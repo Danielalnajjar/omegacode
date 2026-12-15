@@ -98,27 +98,38 @@ export function instaboxNames(machines: string[], o: InstaboxOptions = {}): stri
 export class Instaboxes {
   private readonly nonce = randomBytes(3).toString("hex")
   private record?: InstaboxRecord
+  private started?: Promise<string[] | undefined>
 
   constructor(private readonly runId: string, private readonly o: InstaboxOptions) {}
 
   /**
    * Create, wake-lock and reach one thread VM per name by `deadline` (the run's TTL, armed by the
-   * caller before this starts); returns machine-table entries labelled with the names.
+   * caller before this starts); returns machine-table entries labelled with the names. A resume
+   * calls this once per name as agents need them; every call adds to the attempt's one record.
    */
   async provision(names: string[], sources: MachineSources, holder: HolderRoute, deadline: number, signal: AbortSignal): Promise<MachineEntry[]> {
+    this.started ??= this.start(sources, deadline, signal)
+    const providers = await this.started
+    this.record!.names.push(...names)
+    writeRecord(this.runId, this.nonce, this.record!)
+    const settled = await Promise.allSettled(names.map((name) => this.create(name, holder, providers, signal)))
+    const problems = settled.flatMap((r, i) => r.status === "fulfilled" ? [] : [`instabox ${names[i]}: ${(r.reason as Error).message}`])
+    if (problems.length > 0) throw new MachineError(problems.join("; "))
+    return settled.map((r) => (r as PromiseFulfilledResult<MachineEntry>).value)
+  }
+
+  /** Write the attempt's record and start its reaper; returns the providers the VMs get. */
+  private async start(sources: MachineSources, deadline: number, signal: AbortSignal): Promise<string[] | undefined> {
     const project = this.o.project ?? ((await bb(["status", "--json"], signal)) as { project?: { id?: string } })?.project?.id
     if (!project) throw new MachineError("instabox machines need a BB project: pass --instabox-project or run inside a BB project")
     // The VMs get the providers the machine table lists for thread VMs.
     const providers = loadMachineTable(sources.tablePath()).find((e) => e.hostId === "thread-vm")?.providers
     ensureRunDir(this.runId)
     const parent = process.env.BB_THREAD_ID || undefined
-    this.record = { pid: process.pid, deadline, project, prefix: `omegacode-${this.runId}-${this.nonce}-`, ...(parent ? { parent } : {}), names, threads: {}, terminals: {}, archived: [] }
+    this.record = { pid: process.pid, deadline, project, prefix: `omegacode-${this.runId}-${this.nonce}-`, ...(parent ? { parent } : {}), names: [], threads: {}, terminals: {}, archived: [] }
     writeRecord(this.runId, this.nonce, this.record)
     await startReaper(this.runId, this.nonce)
-    const settled = await Promise.allSettled(names.map((name) => this.create(name, holder, providers, signal)))
-    const problems = settled.flatMap((r, i) => r.status === "fulfilled" ? [] : [`instabox ${names[i]}: ${(r.reason as Error).message}`])
-    if (problems.length > 0) throw new MachineError(problems.join("; "))
-    return settled.map((r) => (r as PromiseFulfilledResult<MachineEntry>).value)
+    return providers
   }
 
   private async create(name: string, holder: HolderRoute, providers: string[] | undefined, signal: AbortSignal): Promise<MachineEntry> {

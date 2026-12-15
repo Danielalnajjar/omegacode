@@ -51,6 +51,7 @@ export interface RunReply { result: AgentResult }
 
 /** A route's sign-in check, run in a scratch directory with the machine's own logins (no worktree). */
 export interface SigninRequest {
+  origin: DispatchOrigin
   route: SigninRoute
   fake: boolean
   claudeModel?: string
@@ -82,7 +83,7 @@ export const REQUEST_KEYS: Record<RemoteCommand, readonly string[]> = {
   run: ["origin", "spec", "name", "fake", "claudeModel", "timeoutMs"],
   collect: ["repoKey", "name", "base", "index"],
   cleanup: ["repoKey", "name"],
-  signin: ["route", "fake", "claudeModel"],
+  signin: ["origin", "route", "fake", "claudeModel"],
 } satisfies { [C in RemoteCommand]: readonly (keyof RequestOf<C> & string)[] }
 
 type RequestOf<C extends RemoteCommand> = {

@@ -748,7 +748,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
     assert.equal(last.effort, variant.effort)
   })
 
-  test("cross-family-review CLI fails loudly on a route that cannot run (Cursor refusal, unknown Grok pin), recovers an empty ACP review, and wait rejects a partial panel",
+  test("cross-family-review CLI recovers denied/empty ACP, Cursor refusal and an unknown native Grok pin; wait rejects a partial panel",
     { skip: process.platform === "win32" }, (t) => {
       const cwd = seedRepo(t)
       const home = setupEnv(t)
@@ -762,11 +762,6 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
           process.exit(2)
         }
         const prompt = require("node:fs").readFileSync(flag("--prompt-file"), "utf8")
-        if (prompt.startsWith("Reply with OK")) {
-          console.log(JSON.stringify({ type: "text", data: "OK" }))
-          console.log(JSON.stringify({ type: "end", stopReason: "end_turn" }))
-          process.exit(0)
-        }
         if (flag("--sandbox") !== "read-only" || !prompt.includes("+export const c = 3")) process.exit(3)
         const review = { verdict: "comment", assessment: "reviewed", findings: [], diffRead: "read", filesRead: ["a.ts", "c.ts"] }
         console.log(JSON.stringify({ type: "text", data: JSON.stringify(review) }))
@@ -791,22 +786,15 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       }
 
       const gemini = { provider: "acp-antigravity" }
-      // A seat whose route cannot run at all fails its sign-in check and stops the whole run,
-      // instead of the panel falling back past it.
-      for (const seat of [{ provider: "acp-cursor" }, { provider: "grok", model: "grok" }]) {
-        const stopped = JSON.parse(run(1, [seat, { provider: "grok" }]).stdout)
-        assert.equal(stopped.status, "failed")
-        assert.equal(stopped.errorCode, "signin_failed")
-        assert.match(stopped.error, seat.provider === "acp-cursor" ? /sign-in check failed for acp-cursor.*private-inference/ : new RegExp(`sign-in check failed for grok \\(${MODELS.grok}\\).*exited \\(code 2\\)`))
-      }
-      // A route that signs in but returns an empty review still falls back to the next family.
-      const recovered = run(1, [gemini, { provider: "grok" }])
+      const recovered = run(1, [gemini, { provider: "acp-cursor" }, { provider: "grok", model: "grok" }, { provider: "grok" }])
       assert.equal(recovered.status, 0, recovered.stdout + recovered.stderr)
       const done = JSON.parse(recovered.stdout)
       assert.equal(done.status, "completed")
-      assert.deepEqual(done.agentCounts, { done: 1, failed: 1, unfinished: 0, skipped: 0 })
+      assert.deepEqual(done.agentCounts, { done: 1, failed: 3, unfinished: 0, skipped: 0 })
       assert.match(readFileSync(log, "utf8"), /"optionId":"do-not-run"/)
       assert.match(done.agents[0].error, /without assistant text/)
+      assert.match(done.agents[1].error, /private-inference/)
+      assert.ok(done.agents[2].error.includes("unknown model id " + MODELS.grok))
       assert.equal(done.result.reviewers[0].model, MODELS.grokBuildFast)
 
       const partial = run(2, [gemini, { provider: "grok", model: "grokBuildFast" }])

@@ -4,7 +4,8 @@
 // its own BB host id; archiving the thread destroys it. Every call is appended to
 // $FAKE_BB_DIR/calls.log. With $FAKE_BB_VM_HOST set (by the fake ssh), `status` answers as that
 // VM. $FAKE_BB_HOLDER_FAIL=1 makes each holder's turn fail; $FAKE_BB_NO_LOGIN=1 marks each new
-// VM as having no provider login for OmegaCode's own calls.
+// VM as having no provider login for OmegaCode's own calls; $FAKE_BB_SPAWN_FAIL=<suffix> fails the
+// spawn of a title ending in it.
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs"
 import { randomBytes } from "node:crypto"
@@ -41,6 +42,8 @@ if (noun === "status") {
     : { project: { id: "proj_fake" }, thread: { environment: { hostId: "host_local" } } })
 } else if (noun === "machine" && verb === "list") {
   out([{ id: "host_local", name: "Local", status: "connected" }, ...liveVms().map((vm) => ({ id: vm.hostId, name: vm.hostId, status: "connected" }))])
+} else if (noun === "thread" && verb === "spawn" && process.env.FAKE_BB_SPAWN_FAIL && flag("--title")?.endsWith(process.env.FAKE_BB_SPAWN_FAIL)) {
+  failure = "spawn failed"
 } else if (noun === "thread" && verb === "spawn") {
   const id = `thr_${randomBytes(5).toString("hex")}`
   const home = join(dir, "vms", id)

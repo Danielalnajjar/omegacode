@@ -39,7 +39,7 @@ import { createWorktree, findGitRoot, teardownWorktree, type Worktree } from "./
 import { RemoteCheckout, remoteSignin, RemoteWorker, type CollectResult } from "../remote/agent.js"
 import type { RemoteTransport } from "../remote/client.js"
 import { MachineError, MachinePlan, providerUnavailable, type RemoteMachine } from "../remote/machines.js"
-import { checkSignin, signinCall, SigninError } from "./preflight.js"
+import { checkSignin, signinCall, SigninError, signinRoute } from "./preflight.js"
 
 /** How long a failed or interrupted remote agent may take to hand back its commits. */
 const REMOTE_SALVAGE_TIMEOUT_MS = 2 * 60_000
@@ -936,14 +936,14 @@ export class Runtime {
    */
   private signedIn(spec: AgentSpec, machine: RemoteMachine | undefined): Promise<void> {
     if (!this.o.signinChecks) return Promise.resolve()
-    const { prompt: _prompt, cwd: _cwd, instructions: _instructions, schema: _schema, maxTurns: _maxTurns, ...route } = spec as AgentSpec
+    const route = signinRoute(spec)
     const key = [route.provider, route.model ?? "", route.claudeProfile ?? "", machine?.hostId ?? ""].join("\0")
     let check = this.signins.get(key)
     if (!check) {
       const remote = this.o.remote
       check = checkSignin(
         machine && remote
-          ? (signal) => remoteSignin({ machine, transport: remote.transport, route, fake: remote.fake, claudeModel: remote.claudeModel, signal })
+          ? (signal) => remoteSignin({ machine, transport: remote.transport, route, gate: this.o.gate, fake: remote.fake, claudeModel: remote.claudeModel, signal })
           : (signal) => signinCall(this.o.factory, route, signal),
         route, machine?.label ?? "this machine", this.o.signal,
         this.o.gate?.origin ? () => this.o.gate!.check(spec, this.o.signal, true) : undefined,

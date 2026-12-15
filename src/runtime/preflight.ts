@@ -7,17 +7,33 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { AgentSpec } from "../dsl/types.js"
 import { withRetry } from "../worker/errors.js"
-import type { WorkerFactory } from "../worker/index.js"
+import { AgentError, type WorkerFactory } from "../worker/index.js"
 import { providerHeld } from "./provider-gate.js"
 
 /** Per attempt; a cold Codex app-server has taken 75 s to its first provider event. */
 const TIMEOUT_MS = 3 * 60_000
 
 /**
- * The agent's options without its task: the check runs the route as the agent would (a worker
- * that refuses read-only or needs an effort sees the agent's own choice), only with a tiny prompt.
+ * Only what a login and a launch need: the route itself plus the agent's effort, sandbox and
+ * approval (pi and opencode refuse read-only; Cursor needs an effort). Child roles, MCP servers,
+ * plugins, agent names and the like stay out: a tiny call in a scratch directory cannot honour them.
  */
-export type SigninRoute = Omit<AgentSpec, "prompt" | "cwd" | "instructions" | "schema" | "maxTurns">
+export type SigninRoute = Pick<AgentSpec, "provider" | "model" | "effort" | "claudeProfile" | "sandbox" | "approval">
+
+export function signinRoute(spec: AgentSpec): SigninRoute {
+  const { provider, model, effort, claudeProfile, sandbox, approval } = spec
+  return { provider, ...(model !== undefined ? { model } : {}), ...(effort !== undefined ? { effort } : {}), ...(claudeProfile !== undefined ? { claudeProfile } : {}), sandbox, approval }
+}
+
+/** Worker codes that mean the login itself is missing or rejected. */
+const SIGNIN_CODES = new Set(["auth_required", "provider_auth"])
+const SIGNIN_MESSAGE = /\b(?:not|no longer) (?:logged|signed) in\b|\b(?:log|sign) ?in again\b|refresh token|\bunauthori[sz]ed\b|\bunauthenticated\b|\b401\b|\b(?:login|token|session|credentials?)\b[^.]{0,40}\b(?:expired|missing)\b|\b(?:expired|missing|no) (?:login|credentials?|access token|oauth token)\b/i
+
+/** A sign-in-class failure; quota, rate limits, overload, 402 and anything unrecognised are not. */
+function signinFailure(err: unknown): boolean {
+  if (err instanceof AgentError && SIGNIN_CODES.has(err.code)) return true
+  return SIGNIN_MESSAGE.test(err instanceof Error ? err.message : String(err))
+}
 
 /** A route's login is missing, expired or unusable. */
 export class SigninError extends Error {
@@ -45,8 +61,9 @@ export async function signinCall(factory: WorkerFactory, route: SigninRoute, sig
 
 /**
  * Run a route's check with a time limit, retrying once on a retryable provider error
- * (`beforeRetry` rechecks a Crew hold first). Throws SigninError naming the route, the machine
- * and the provider's first error line; a run abort or a Crew hold rethrows as it came.
+ * (`beforeRetry` rechecks a Crew hold first). A sign-in-class failure throws SigninError naming
+ * the route, the machine and the provider's first error line; a run abort or a Crew hold rethrows
+ * as it came; any other failure resolves, and the agents meet it under their own error handling.
  */
 export async function checkSignin(check: (signal: AbortSignal) => Promise<void>, route: SigninRoute, where: string, signal: AbortSignal, beforeRetry?: () => Promise<void>): Promise<void> {
   let attempt = 0
@@ -59,6 +76,7 @@ export async function checkSignin(check: (signal: AbortSignal) => Promise<void>,
     }, signal, { attempts: 2 })
   } catch (err) {
     if (signal.aborted || providerHeld(err)) throw err
+    if (!signinFailure(err)) return
     const message = (err instanceof Error ? err.message : String(err)).trim().split("\n")[0]
     const named = [route.model, route.claudeProfile !== undefined ? `profile ${route.claudeProfile}` : undefined].filter(Boolean).join(", ")
     throw new SigninError(`sign-in check failed for ${route.provider}${named ? ` (${named})` : ""} on ${where}: ${message}`)

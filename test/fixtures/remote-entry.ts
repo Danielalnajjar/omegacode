@@ -7,7 +7,8 @@
 //   hang               wait until aborted
 //   fail-retryable     fail with a retryable provider error
 //   (anything else)    answer with text; structured output when a schema is given
-// On a fake bb VM marked no-login ($HOME/no-login), every call fails as a missing login.
+// On a fake bb VM marked no-login ($HOME/no-login), every call fails as a missing login; with
+// $FIXTURE_QUOTA=1, every call fails as an exhausted usage limit.
 // Each run appends its prompt to $OMEGACODE_HOME/calls.log, a sign-in check "<provider> Reply with
 // OK" to signin.log. `hello` reports $FIXTURE_HOST_ID.
 
@@ -27,6 +28,9 @@ const worker: Worker = {
     appendFileSync(join(process.env.OMEGACODE_HOME!, log), `${spec.prompt === "Reply with OK" ? `${spec.provider} ` : ""}${spec.prompt}\n`)
     if (existsSync(join(process.env.HOME!, "no-login"))) {
       throw new AgentError({ provider: spec.provider, code: "auth_failed", message: "Not logged in. Run `codex login` first." })
+    }
+    if (process.env.FIXTURE_QUOTA === "1") {
+      throw new AgentError({ provider: spec.provider, code: "usageLimitExceeded", message: "You've hit your usage limit. Try again later.", retryable: false })
     }
     ctx.onProgress({ kind: "text", text: `working on ${spec.prompt} in ${spec.cwd}` })
     const [verb, arg] = spec.prompt.split(":")

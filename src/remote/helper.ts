@@ -688,6 +688,9 @@ export async function remoteMain(command: string | undefined, opts: RemoteMainOp
         const req = request as SigninRequest
         const unknownRoute = unknownKeys(req.route, AGENT_SPEC_KEYS)
         if (unknownRoute.length > 0) throw notUnderstood(`agent option${unknownRoute.length > 1 ? "s" : ""} ${unknownRoute.join(", ")}`)
+        // A Crew hold on this machine stops the check before any provider call, as in `run`.
+        await new ProviderGate(parseOrigin(req.origin), crewIds => send({ t: "progress", e: { kind: "origin", crewIds } }))
+          .check(req.route, abort.signal, true)
         const factory = (opts.factory ?? defaultRemoteFactory)(req)
         try {
           await signinCall(factory, req.route, abort.signal)

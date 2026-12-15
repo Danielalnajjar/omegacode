@@ -15,7 +15,6 @@ import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import type { ProviderId } from "../dsl/types.js"
 import { FileEventSink } from "../runtime/event-sink.js"
-import { SigninError } from "../runtime/preflight.js"
 import { ensureRunDir, runDir } from "../runtime/journal.js"
 import { loadMachineTable, MachineError, type MachineEntry, type MachineSources } from "./machines.js"
 
@@ -40,7 +39,7 @@ export interface InstaboxOptions {
   project?: string
 }
 
-/** The holder thread's provider and model; its one turn is the VM's first sign-in check. */
+/** The holder thread's provider and model. Its turn only gives the thread work; per-route checks decide sign-in. */
 export interface HolderRoute {
   provider: Extract<ProviderId, "codex" | "claude-code">
   model?: string
@@ -54,6 +53,8 @@ interface InstaboxRecord {
   prefix: string
   /** Thread a holder is parented to, when the run is inside one. */
   parent?: string
+  /** Every declared name; the attempt is released only when each has an archived holder. */
+  names: string[]
   /** Declared name -> holder thread id, written as soon as each spawn returns. */
   threads: Record<string, string>
   /** Declared name -> keep-awake terminal id. */
@@ -95,29 +96,23 @@ export class Instaboxes {
 
   constructor(private readonly runId: string, private readonly o: InstaboxOptions) {}
 
-  /** When the run must stop (absent until something is provisioned). */
-  get deadline(): number | undefined {
-    return this.record?.deadline
-  }
-
-  /** Create, wake-lock and reach one thread VM per name; returns machine-table entries labelled with the names. */
-  async provision(names: string[], sources: MachineSources, holder: HolderRoute, signal: AbortSignal): Promise<MachineEntry[]> {
-    const project = this.o.project ?? ((await bb(["status", "--json"])) as { project?: { id?: string } })?.project?.id
+  /**
+   * Create, wake-lock and reach one thread VM per name by `deadline` (the run's TTL, armed by the
+   * caller before this starts); returns machine-table entries labelled with the names.
+   */
+  async provision(names: string[], sources: MachineSources, holder: HolderRoute, deadline: number, signal: AbortSignal): Promise<MachineEntry[]> {
+    const project = this.o.project ?? ((await bb(["status", "--json"], signal)) as { project?: { id?: string } })?.project?.id
     if (!project) throw new MachineError("instabox machines need a BB project: pass --instabox-project or run inside a BB project")
     // The VMs get the providers the machine table lists for thread VMs.
     const providers = loadMachineTable(sources.tablePath()).find((e) => e.hostId === "thread-vm")?.providers
     ensureRunDir(this.runId)
     const parent = process.env.BB_THREAD_ID || undefined
-    this.record = { pid: process.pid, deadline: Date.now() + this.o.ttlMs!, project, prefix: `omegacode-${this.runId}-${this.nonce}-`, ...(parent ? { parent } : {}), threads: {}, terminals: {}, archived: [] }
+    this.record = { pid: process.pid, deadline, project, prefix: `omegacode-${this.runId}-${this.nonce}-`, ...(parent ? { parent } : {}), names, threads: {}, terminals: {}, archived: [] }
     writeRecord(this.runId, this.nonce, this.record)
     await startReaper(this.runId, this.nonce)
     const settled = await Promise.allSettled(names.map((name) => this.create(name, holder, providers, signal)))
-    const problems = settled.flatMap((r, i) => r.status === "fulfilled" ? []
-      : [r.reason instanceof SigninError ? r.reason.message : `instabox ${names[i]}: ${(r.reason as Error).message}`])
-    if (problems.length > 0) {
-      const signin = settled.some((r) => r.status === "rejected" && r.reason instanceof SigninError)
-      throw signin ? new SigninError(problems.join("; ")) : new MachineError(problems.join("; "))
-    }
+    const problems = settled.flatMap((r, i) => r.status === "fulfilled" ? [] : [`instabox ${names[i]}: ${(r.reason as Error).message}`])
+    if (problems.length > 0) throw new MachineError(problems.join("; "))
     return settled.map((r) => (r as PromiseFulfilledResult<MachineEntry>).value)
   }
 
@@ -126,41 +121,45 @@ export class Instaboxes {
     const spawned = (await bb([
       "thread", "spawn", "--project", record.project, "--environment-provider", "boat-thread-vm-worktree",
       "--title", record.prefix + name, "--visibility", "hidden", "--parent-notifications", "off",
-      ...(record.parent ? ["--parent-self", "--lifecycle-owner-thread", record.parent] : []),
+      ...(record.parent ? ["--parent-self"] : []),
       "--provider", holder.provider, ...(holder.model ? ["--model", holder.model] : []),
       "--prompt", "Reply with the single word OK.", "--json",
-    ], 5 * 60_000)) as { id?: string }
+    ], signal, 5 * 60_000)) as { id?: string }
     if (typeof spawned?.id !== "string") throw new Error("bb thread spawn returned no thread id")
     const threadId = spawned.id
     record.threads[name] = threadId
     writeRecord(this.runId, this.nonce, record)
-    // Ready: the VM's environment is up and the holder's turn (the VM's sign-in check) has finished.
+    signal.throwIfAborted()
+    // Ready: the VM's environment is up. The holder's turn is not a sign-in verdict; the per-route
+    // checks on the VM decide that, so a failed turn is only reported.
     const until = Date.now() + READY_TIMEOUT_MS
     let hostId: string | undefined
     for (;;) {
-      const shown = (await bb(["thread", "show", threadId, "--json"])) as ThreadShow
+      const shown = (await bb(["thread", "show", threadId, "--json"], signal)) as ThreadShow
       const env = shown.environment
       if (shown.thread?.archivedAt) throw new Error(`holder thread ${threadId} was archived`)
       if (env?.status === "error" || env?.status === "destroyed") throw new Error(`thread VM of ${threadId} is ${env.status}${env.statusMessage ? `: ${env.statusMessage}` : ""}`)
-      if (shown.thread?.status === "error") {
-        throw new SigninError(`sign-in check failed for ${holder.provider} on ${name}: the holder thread's turn failed: ${failureText(shown)}`)
-      }
-      if (env?.status === "ready" && env.hostId && shown.thread?.status === "idle") {
+      if (!env && shown.thread?.status === "error") throw new Error(`thread VM of ${threadId} was not created: ${failureText(shown)}`)
+      if (env?.status === "ready" && env.hostId) {
+        if (shown.thread?.status === "error") process.stderr.write(`omegacode: instabox ${name}: the holder thread's ${holder.provider} turn failed (${failureText(shown)}); the per-route sign-in checks decide whether agents can run there\n`)
         hostId = env.hostId
         break
       }
       if (Date.now() > until) throw new Error(`thread VM of ${threadId} was not ready within ${READY_TIMEOUT_MS / 60_000} minutes`)
       await sleep(POLL_MS, undefined, { signal })
     }
-    // A live machine terminal keeps the VM's idle sweep from suspending it; it ends at the TTL.
-    const ttlSeconds = Math.ceil((record.deadline - Date.now()) / 1000)
-    const terminal = (await bb(["terminal", "create", "--machine", hostId, "--title", `omegacode ${this.runId} keep-awake`, "--command", `sleep ${ttlSeconds}`, "--json"])) as { id?: string; terminalId?: string }
+    signal.throwIfAborted()
+    // A live machine terminal keeps the VM's idle sweep from suspending it, until the reaper's
+    // grace after the TTL so salvage after a TTL stop runs on an awake VM.
+    const ttlSeconds = Math.max(1, Math.ceil((record.deadline + REAP_GRACE_MS - Date.now()) / 1000))
+    const terminal = (await bb(["terminal", "create", "--machine", hostId, "--title", `omegacode ${this.runId} keep-awake`, "--command", `sleep ${ttlSeconds}`, "--json"], signal)) as { id?: string; terminalId?: string }
     const terminalId = terminal?.terminalId ?? terminal?.id
     if (!terminalId) throw new Error(`bb terminal create on ${hostId} returned no terminal id`)
     record.terminals[name] = terminalId
     writeRecord(this.runId, this.nonce, record)
+    signal.throwIfAborted()
     // Tailscale SSH reaches the guest's login user at its tailnet DNS name.
-    const term = (await bb(["terminal", "run", "--machine", hostId, "--json", "--", "sh", "-c", "id -un && tailscale status --json --peers=false"])) as { exitCode?: number; output?: string | null }
+    const term = (await bb(["terminal", "run", "--machine", hostId, "--json", "--", "sh", "-c", "id -un && tailscale status --json --peers=false"], signal)) as { exitCode?: number; output?: string | null }
     const output = String(term.output ?? "").replace(/\r/g, "").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").trim()
     const [user, ...rest] = output.split("\n")
     let dns: string | undefined
@@ -198,10 +197,12 @@ function recordPath(runId: string, nonce: string): string {
 }
 
 function writeRecord(runId: string, nonce: string, record: InstaboxRecord): void {
-  // Write and rename: the reaper polls this file and must never read half of it.
+  // Write and rename: the reaper polls this file and must never read half of it. The run and the
+  // reaper can both write it, so each process has its own temp file.
   const path = recordPath(runId, nonce)
-  writeFileSync(path + ".tmp", JSON.stringify(record, null, 2))
-  renameSync(path + ".tmp", path)
+  const tmp = `${path}.${process.pid}.tmp`
+  writeFileSync(tmp, JSON.stringify(record, null, 2))
+  renameSync(tmp, path)
 }
 
 /**
@@ -223,13 +224,16 @@ async function reap(runId: string, nonce: string): Promise<string[]> {
   for (const id of ids) {
     if (record.archived.includes(id)) continue
     try {
-      await bb(["thread", "archive", id, "--json"], 2 * 60_000)
+      await bb(["thread", "archive", id, "--json"], undefined, 2 * 60_000)
       record.archived.push(id)
     } catch (err) {
       problems.push(`could not archive instabox holder thread ${id} (its VM stays up until BB's idle sweep): ${(err as Error).message}`)
     }
   }
-  if (problems.length === 0) record.released = true
+  // A name with no recorded holder may still have a spawn in flight that BB has not listed yet:
+  // stay unreleased so the reaper keeps rescanning after the run exits.
+  const complete = record.names.every((name) => record.threads[name] !== undefined && record.archived.includes(record.threads[name]!))
+  if (problems.length === 0 && complete) record.released = true
   writeRecord(runId, nonce, record)
   return problems
 }
@@ -246,10 +250,10 @@ async function prefixedThreads(record: InstaboxRecord): Promise<string[]> {
   throw new Error(`more than ${MAX_PAGES * PAGE} threads to search`)
 }
 
-async function bb(args: string[], timeoutMs = 60_000): Promise<unknown> {
+async function bb(args: string[], signal?: AbortSignal, timeoutMs = 60_000): Promise<unknown> {
   let stdout: string
   try {
-    ;({ stdout } = await exec(process.env.BB_CLI || "bb", args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }))
+    ;({ stdout } = await exec(process.env.BB_CLI || "bb", args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, signal }))
   } catch (err) {
     const e = err as { stdout?: string; stderr?: string; message: string }
     throw new Error(`\`bb ${args.slice(0, 2).join(" ")}\` failed: ${bbError(e.stdout) ?? (e.stderr?.trim() || e.message).split("\n")[0]}`)

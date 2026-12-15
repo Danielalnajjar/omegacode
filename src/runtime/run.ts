@@ -23,7 +23,6 @@ import {
   writeResult,
 } from "./journal.js"
 import { checkProviderModelPair, checkSpecEnum, Runtime, type StartCriticalAgent } from "./primitives.js"
-import { SigninError } from "./preflight.js"
 import { compileWorkflowBody, parseWorkflow } from "./sandbox.js"
 import { TerminalRenderer } from "./progress.js"
 import { runInSandbox } from "./sandbox.js"
@@ -306,12 +305,14 @@ async function runOnce(opts: RunOptions, runId: string, instaboxes: Instaboxes):
       const holder: HolderRoute = defaults.provider === "claude-code"
         ? { provider: "claude-code", ...(defaults.model ? { model: defaults.model } : {}) }
         : { provider: "codex", ...(defaults.provider === "codex" && defaults.model ? { model: defaults.model } : {}) }
-      const created = await instaboxes.provision(boxes, sources, holder, ac.signal)
-      machines.extend(await planMachines(boxes, remoteTransport, sources, created))
+      // The TTL runs from the start of provisioning, so a slow VM cannot outlive it.
+      const deadline = Date.now() + opts.instabox!.ttlMs!
       ttlTimer = setTimeout(() => {
         ttlExpired = true
         ac.abort()
-      }, Math.max(0, instaboxes.deadline! - Date.now()))
+      }, deadline - Date.now())
+      const created = await instaboxes.provision(boxes, sources, holder, deadline, ac.signal)
+      machines.extend(await planMachines(boxes, remoteTransport, sources, created))
     }
     // The abort signal MUST reach the sandbox (M13 wiring): the vm timeout bounds only synchronous
     // execution, so without it `await new Promise(() => {})` in a workflow body would hang this
@@ -332,8 +333,6 @@ async function runOnce(opts: RunOptions, runId: string, instaboxes: Instaboxes):
     writeResult(runId, result ?? null)
   } catch (err) {
     if (providerHeld(err)) runtime.hold = err
-    // An instabox holder's turn is that VM's sign-in check.
-    if (err instanceof SigninError) signinFailure ??= err.message
     status = ac.signal.aborted ? "interrupted" : "failed"
     if (status === "interrupted") result = undefined
     error = err instanceof Error ? err.message : String(err)

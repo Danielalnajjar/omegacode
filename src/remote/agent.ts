@@ -15,6 +15,7 @@ import { RemoteConnectionError, RemoteReplyError, remoteCall, remoteCommandLine,
 import { buildId } from "./build.js"
 import { defaultMachineSources, MachineError, resolveMachines, type MachineEntry, type MachinePlan, type MachineSources, type RemoteMachine } from "./machines.js"
 import type { SigninRoute } from "../runtime/preflight.js"
+import type { ProviderGate } from "../runtime/provider-gate.js"
 import { PROTOCOL_VERSION, type CollectReply, type HaveReply, type HelloReply, type PrepareReply, type RunReply } from "./protocol.js"
 
 const exec = promisify(execFile)
@@ -274,15 +275,18 @@ function remoteAgentError(err: unknown, provider: ProviderId, machine: RemoteMac
 }
 
 /** A route's sign-in check on the machine (`remote signin`); needs no checkout there. */
-export async function remoteSignin(o: { machine: RemoteMachine; transport: RemoteTransport; route: SigninRoute; fake: boolean; claudeModel?: string; signal: AbortSignal }): Promise<void> {
+export async function remoteSignin(o: { machine: RemoteMachine; transport: RemoteTransport; route: SigninRoute; gate?: ProviderGate; fake: boolean; claudeModel?: string; signal: AbortSignal }): Promise<void> {
   try {
     await remoteCall({
       machine: o.machine,
       transport: o.transport,
       command: "signin",
-      request: { route: o.route, fake: o.fake, ...(o.claudeModel ? { claudeModel: o.claudeModel } : {}) },
+      request: { origin: o.gate?.origin ?? null, route: o.route, fake: o.fake, ...(o.claudeModel ? { claudeModel: o.claudeModel } : {}) },
       signal: o.signal,
       abortGraceMs: RUN_ABORT_GRACE_MS,
+      onProgress: e => {
+        if (e.kind === "origin") o.gate?.carry(e.crewIds)
+      },
     })
   } catch (err) {
     throw remoteAgentError(err, o.route.provider, o.machine, o.signal)

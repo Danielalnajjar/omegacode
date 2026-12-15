@@ -29,7 +29,7 @@ const DEFAULT_ANGLES = [
 ]
 
 const PROVIDER_DEFAULTS = {
-  codex: { model: models.sol, effort: "high" },
+  codex: { model: models.astra, effort: "medium" },
   "acp-antigravity": { model: models.geminiNeon, effort: "high" },
   muse: { model: models.museEmber, effort: "xhigh" },
   "claude-code": { model: models.opus, effort: "high" },

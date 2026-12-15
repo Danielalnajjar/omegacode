@@ -18,7 +18,7 @@ export const meta = {
 }
 
 const PROVIDERS = {
-  codex: { provider: "codex", model: models.sol, name: "Codex" },
+  codex: { provider: "codex", model: models.astra, name: "Codex" },
   "claude-code": { provider: "claude-code", model: models.fable, name: "Claude" },
 }
 

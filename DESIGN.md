@@ -256,7 +256,7 @@ and typechecking. Schemas are **JSON Schema** (the portable default that maps st
 | `now` | `() => number` | Journal-seeded clock (deterministic across resume, unlike `Date.now()`). |
 | `random` | `() => number` | Journal-seeded RNG (deterministic across resume, unlike `Math.random()`). |
 | `budget` | `{ total, spent(), remaining() }` | The run's output-token ceiling (`--budget`, §8); `total` is `null` when no ceiling is set. |
-| `models` | `{ sol, fable, opus }` (frozen) | The current model id per family, owned by `src/dsl/models.ts`; built-ins pin with `model: models.sol` so a model move edits only that file. |
+| `models` | `{ astra, fable, opus, … }` (frozen) | The current model id per family, owned by `src/dsl/models.ts`; built-ins pin with `model: models.astra` so a model move edits only that file. |
 
 **`AgentOpts`:** `{ provider?: "codex" | "claude-code" | "opencode" | "pi" | "grok" | "muse", label?, phase?, model?, effort?:
 "none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max" (the shared provider union; each worker maps

@@ -1,9 +1,8 @@
 // The current model id of each family OmegaCode's shipped workflows, skill, and probes name. Workflow
-// bodies read them through the injected `models` global (`{ provider: "codex", model: models.sol }`),
+// bodies read them through the injected `models` global (`{ provider: "codex", model: models.astra }`),
 // so moving a family to a new model edits this file and its guard in test/model-pins.test.ts only.
 
 export type ModelFamily =
-  | "sol"
   | "astra"
   | "terra"
   | "luna"
@@ -27,8 +26,6 @@ export type Models = Readonly<Record<ModelFamily, string>>
 // Null prototype as well as frozen: this one object is shared into every workflow sandbox in the
 // process, so no workflow can plant an inherited property another run would then read.
 export const MODELS: Models = Object.freeze(Object.assign(Object.create(null), {
-  /** Codex (OpenAI) Sol. */
-  sol: "gpt-6.2-sol",
   /** Codex (OpenAI) Astra. */
   astra: "gpt-6.3-astra",
   /** Codex (OpenAI) Terra. */

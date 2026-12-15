@@ -85,7 +85,7 @@ Workflow files read pinned model IDs through the injected `models` global (owned
 
 | Provider | Constants | Notes |
 | --- | --- | --- |
-| `codex` | `models.sol`, `models.astra`, `models.terra`, `models.luna` | Codex CLI (`gpt-*`) |
+| `codex` | `models.astra`, `models.terra`, `models.luna` | Codex CLI (`gpt-*`) |
 | `claude-code` | `models.opus`, `models.fable`, `models.sonnet`, `models.haiku` | Combine with `claudeProfile` for Subscription Picker profiles |
 | `grok` | `models.grok`, `models.grokBuildFast` | Grok CLI (`grok`) |
 | `acp-cursor` | `models.grok` | Cursor ACP (`cursor-agent acp`) |

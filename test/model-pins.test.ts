@@ -28,7 +28,6 @@ test("MODELS pins every supported OmegaCode routing family id", () => {
   assert.deepEqual(
     { ...MODELS },
     {
-      sol: "gpt-6.2-sol",
       astra: "gpt-6.3-astra",
       terra: "gpt-6.1-terra",
       luna: "gpt-6-luna",
@@ -124,10 +123,10 @@ test("runInSandbox supplies the canonical models when an embedder's globals omit
 test("a workflow body reads the injected models and cannot change them", async () => {
   const body = parseWorkflow(
     `export const meta = { name: "n", description: "d" }\n` +
-      `let threw = false\ntry { models.sol = "other" } catch { threw = true }\nreturn { sol: models.sol, threw }\n`,
+      `let threw = false\ntry { models.astra = "other" } catch { threw = true }\nreturn { astra: models.astra, threw }\n`,
   ).body
   const globals = { models: MODELS } as WorkflowGlobals
-  const out = (await runInSandbox({ body, filename: "wf.js", globals })) as { sol: string; threw: boolean }
-  assert.equal(out.sol, MODELS.sol)
+  const out = (await runInSandbox({ body, filename: "wf.js", globals })) as { astra: string; threw: boolean }
+  assert.equal(out.astra, MODELS.astra)
   assert.equal(out.threw, true)
 })

@@ -138,9 +138,8 @@ declare global {
   /** The CLI-supplied input (--args '<json>'); undefined if not passed. */
   const args: unknown
 
-  /** Current model id per family; pin with `{ provider: "codex", model: models.sol }`. */
+  /** Current model id per family; pin with `{ provider: "codex", model: models.astra }`. */
   const models: {
-    readonly sol: string
     readonly astra: string
     readonly terra: string
     readonly luna: string

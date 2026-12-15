@@ -14,6 +14,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import type { ProviderId } from "../dsl/types.js"
+import { isThreadVm } from "../runtime/bb-origin.js"
 import { FileEventSink } from "../runtime/event-sink.js"
 import { ensureRunDir, runDir } from "../runtime/journal.js"
 import { loadMachineTable, MachineError, type MachineEntry, type MachineSources } from "./machines.js"
@@ -80,6 +81,10 @@ export function parseTtl(raw: string): number {
 export function instaboxNames(machines: string[], o: InstaboxOptions = {}): string[] {
   const names = [...new Set(machines.filter(isInstaboxName).map((n) => n.trim().toLowerCase()))]
   if (names.length === 0) return names
+  // Only a top-level run creates VMs: not an agent's nested run, a remote turn, or a run inside a thread VM.
+  if (isThreadVm() || process.env.OMEGACODE_BB_ORIGIN !== undefined || process.env.OMEGACODE_REMOTE_RUNNER || process.env.OMEGACODE_CHILD) {
+    throw new MachineError(`meta.machines declares ${names.join(", ")}; only a top-level run can create thread VMs, not a nested run or one inside a thread VM`)
+  }
   if (o.max === undefined || o.ttlMs === undefined) {
     throw new MachineError(`meta.machines declares ${names.join(", ")}; creating thread VMs needs both --instabox-max and --instabox-ttl`)
   }
@@ -315,7 +320,7 @@ export async function reaperMain(runId: string | undefined, nonce: string | unde
   let problems: string[] = []
   for (;;) {
     problems = await reap(runId, nonce).catch((err: Error) => [err.message])
-    if (Date.now() >= until) break
+    if ((problems.length === 0 && read().released) || Date.now() >= until) break
     await sleep(RESCAN_EVERY_MS)
   }
   if (problems.length === 0) return

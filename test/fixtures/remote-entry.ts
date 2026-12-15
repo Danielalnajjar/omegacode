@@ -13,7 +13,7 @@
 // OK" to signin.log. `hello` reports $FIXTURE_HOST_ID.
 
 import { execFileSync } from "node:child_process"
-import { appendFileSync, existsSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { remoteMain } from "../../src/remote/helper.ts"
 import { AgentError, AgentInterrupted, type Worker, type WorkerFactory } from "../../src/worker/index.ts"
@@ -25,6 +25,8 @@ const worker: Worker = {
   async runAgent(spec: AgentSpec, ctx) {
     // Sign-in checks are logged apart, so calls.log stays the agents' own calls.
     const log = spec.prompt === "Reply with OK" ? "signin.log" : "calls.log"
+    // A sign-in check can be a fresh VM's first call, before anything made its OmegaCode home.
+    mkdirSync(process.env.OMEGACODE_HOME!, { recursive: true })
     appendFileSync(join(process.env.OMEGACODE_HOME!, log), `${spec.prompt === "Reply with OK" ? `${spec.provider} ` : ""}${spec.prompt}\n`)
     if (existsSync(join(process.env.HOME!, "no-login"))) {
       throw new AgentError({ provider: spec.provider, code: "auth_failed", message: "Not logged in. Run `codex login` first." })

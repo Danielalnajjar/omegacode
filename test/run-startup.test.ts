@@ -353,7 +353,8 @@ else setInterval(() => {}, 1000);
   t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() })
   let museFailure: string | undefined
   const outcome = await runWorkflow({
-    file, quiet: true, signal: abort.signal,
+    // The Muse fake never answers, so its sign-in check would hold the Codex lane before dispatch.
+    file, quiet: true, signal: abort.signal, signinChecks: false,
     onEvent(event) {
       if (event.type === "agent" && event.provider === "muse" && event.state === "failed") {
         museFailure = event.error

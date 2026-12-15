@@ -5,7 +5,7 @@
 import { test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -141,16 +141,14 @@ test("each declared instabox gets one holder VM, agents' commits come back, and 
   assert.deepEqual(vmLog(vm1, "calls.log").sort(), ["commit:one.txt", "commit:three.txt"])
   // Two agents on one route share a single sign-in check.
   assert.deepEqual(vmLog(vm1, "signin.log"), ["codex Reply with OK"])
-  const ssh = readFileSync(join(f.bbDir, "ssh.log"), "utf8")
-  assert.match(ssh, /BatchMode=yes/)
+  // Real `tailscale ssh` takes the destination and the remote command, nothing else.
+  const ssh = readFileSync(join(f.bbDir, "ssh.log"), "utf8").trim().split("\n").map((line) => (JSON.parse(line) as { argv: string[] }).argv)
+  assert.ok(ssh.length > 0 && ssh.every((argv) => argv.length === 2 && / remote [a-z]+$/.test(argv[1]!)), JSON.stringify(ssh))
 })
 
-test("a VM without a provider login fails the run once, before any agent's turn, and is released", async (t) => {
+test("a 369-agent fan-out on a route without a login fails after one check, with no agent started", async (t) => {
   const f = setup(t, { FAKE_BB_NO_LOGIN: "1" })
-  const file = workflow(f, `return await parallel([
-    () => agent("commit:one.txt", { machine: "instabox-1" }),
-    () => agent("commit:two.txt", { machine: "instabox-1" }),
-  ])`, `["instabox-1"]`)
+  const file = workflow(f, `return await parallel(Array.from({ length: 369 }, (_, i) => () => agent("commit:f" + i + ".txt", { machine: "instabox-1" })))`, `["instabox-1"]`)
   const outcome = await runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed })
   assert.equal(outcome.status, "failed")
   assert.equal(outcome.errorCode, "signin_failed")
@@ -158,6 +156,9 @@ test("a VM without a provider login fails the run once, before any agent's turn,
   const [vm] = threads(f)
   assert.deepEqual(vmLog(vm!, "calls.log"), [])
   assert.deepEqual(vmLog(vm!, "signin.log"), ["codex Reply with OK"])
+  const journal = readFileSync(join(f.home, "runs", outcome.runId, "journal.jsonl"), "utf8")
+  assert.doesNotMatch(journal, /"type":"started"/)
+  assert.equal(spawns(f).length, 1)
   assert.ok(vm!.archivedAt !== null)
 })
 
@@ -219,7 +220,7 @@ test("the reaper archives a killed run's holder threads", { timeout: 120_000 }, 
     () => agent("hang", { machine: "instabox-1" }),
     () => agent("hang", { machine: "instabox-2" }),
   ])`)
-  const child = spawn(process.execPath, ["--import", register, cli, "run", file, "--fake", "--json", "--no-serve", "--cwd", f.repo, "--instabox-max", "2", "--instabox-ttl", "10m"], { stdio: "ignore" })
+  const child = spawn(process.execPath, ["--import", register, cli, "run", file, "--json", "--no-serve", "--cwd", f.repo, "--instabox-max", "2", "--instabox-ttl", "10m"], { stdio: "ignore" })
   t.after(() => child.kill("SIGKILL"))
   // Both agents running on their VMs.
   for (let i = 0; i < 600 && threads(f).filter((h) => vmLog(h, "calls.log").includes("hang")).length < 2; i++) await new Promise((r) => setTimeout(r, 100))
@@ -228,9 +229,33 @@ test("the reaper archives a killed run's holder threads", { timeout: 120_000 }, 
   const killedAt = Date.now()
   while (Date.now() - killedAt < 20_000 && threads(f).some((h) => h.archivedAt === null)) await new Promise((r) => setTimeout(r, 200))
   assert.ok(threads(f).every((h) => h.archivedAt !== null), "the reaper archived both holder threads")
-  // The reaper keeps rescanning for 10 minutes; stop it with the test.
+  // With every name archived, the reaper exits instead of rescanning for 10 minutes.
   const runId = readdirSync(join(f.home, "runs"))[0]!
-  execFileSync("pkill", ["-f", `instabox-reap ${runId}`])
+  const reaperRunning = () => new Promise<boolean>((r) => spawn("pgrep", ["-f", `instabox-reap ${runId}`]).once("exit", (code) => r(code === 0)))
+  let running = await reaperRunning()
+  for (let i = 0; i < 100 && running; i++) {
+    await new Promise((r) => setTimeout(r, 100))
+    running = await reaperRunning()
+  }
+  if (running) execFileSync("pkill", ["-f", `instabox-reap ${runId}`])
+  assert.equal(running, false, "the reaper exited once everything was released")
+})
+
+test("--fake, a nested run and a run inside a thread VM create no instabox, with no bb call", async (t) => {
+  const body = `return await agent("commit:one.txt", { machine: "instabox-1" })`
+  const fake = setup(t)
+  await assert.rejects(runWorkflow({ file: workflow(fake, body), fake: true, quiet: true, overrides: { cwd: fake.repo }, instabox: allowed }), /--fake run cannot create instabox/)
+  assert.deepEqual(bbCalls(fake), [])
+  for (const marker of ["OMEGACODE_CHILD", "OMEGACODE_BB_ORIGIN", "OMEGACODE_REMOTE_RUNNER"]) {
+    const f = setup(t, { [marker]: marker === "OMEGACODE_BB_ORIGIN" ? JSON.stringify({ threadIds: [], crewIds: [] }) : "1" })
+    await assert.rejects(runWorkflow({ file: workflow(f, body), fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed }), /only a top-level run/, marker)
+    assert.deepEqual(bbCalls(f), [], marker)
+  }
+  const vm = setup(t)
+  const exists = fs.existsSync
+  t.mock.method(fs, "existsSync", (path: fs.PathLike) => path === "/etc/thread-vm/base-verified" || exists(path))
+  await assert.rejects(runWorkflow({ file: workflow(vm, body), fake: false, quiet: true, overrides: { cwd: vm.repo }, instabox: allowed }), /only a top-level run/)
+  assert.deepEqual(bbCalls(vm), [])
 })
 
 test("sign-in failures are told apart from quota, rate and overload failures", () => {

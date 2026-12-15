@@ -619,8 +619,9 @@ export class CodexWorker implements Worker {
       startResult = await this.threadStartSemaphore.run(async () => {
         if (ctx.signal.aborted) throw new AgentInterrupted()
         await ctx.gate?.check(spec, ctx.signal)
-        const origin = ctx.gate?.environment().OMEGACODE_BB_ORIGIN
-        if (origin) startParams.config["shell_environment_policy.set.OMEGACODE_BB_ORIGIN"] = origin
+        for (const [key, value] of Object.entries(ctx.gate?.environment() ?? {})) {
+          startParams.config[`shell_environment_policy.set.${key}`] = value
+        }
         return await this.request("thread/start", startParams)
       })
     } catch (err) {

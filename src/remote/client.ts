@@ -21,11 +21,12 @@ export function remoteCommandLine(command: RemoteCommand): string {
 }
 
 export const sshTransport: RemoteTransport = (machine, command) => {
-  // An ssh wrapper such as `tailscale ssh` takes the destination first and passes the rest to ssh.
+  // `tailscale ssh` hands every argument after the destination to ssh as the remote command, so it
+  // gets the command alone; Tailscale sets its own host-key and proxy options.
   const [bin, ...args] = machine.sshCommand
-    ? [...machine.sshCommand, machine.ssh, ...SSH_OPTIONS]
-    : ["ssh", ...SSH_OPTIONS, machine.ssh]
-  return spawn(bin!, [...args, "--", remoteCommandLine(command)], { stdio: ["pipe", "pipe", "pipe"] })
+    ? [...machine.sshCommand, machine.ssh, remoteCommandLine(command)]
+    : ["ssh", ...SSH_OPTIONS, machine.ssh, "--", remoteCommandLine(command)]
+  return spawn(bin!, args, { stdio: ["pipe", "pipe", "pipe"] })
 }
 
 /** A remote call ended without a terminal line, or its framing was broken. */

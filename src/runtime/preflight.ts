@@ -7,7 +7,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { AgentSpec } from "../dsl/types.js"
 import { withRetry } from "../worker/errors.js"
-import { AgentError, type WorkerFactory } from "../worker/index.js"
+import { AgentError, AgentInterrupted, type WorkerFactory } from "../worker/index.js"
 import { providerHeld } from "./provider-gate.js"
 
 /** Per attempt; a cold Codex app-server has taken 75 s to its first provider event. */
@@ -61,18 +61,18 @@ export async function signinCall(factory: WorkerFactory, route: SigninRoute, sig
 
 /**
  * Run a route's check with a time limit, retrying once on a retryable provider error
- * (`beforeRetry` rechecks a Crew hold first). A sign-in-class failure throws SigninError naming
+ * (`beforeAttempt` checks a Crew hold before each attempt). A sign-in-class failure throws SigninError naming
  * the route, the machine and the provider's first error line; a run abort or a Crew hold rethrows
  * as it came; any other failure resolves, and the agents meet it under their own error handling.
  */
-export async function checkSignin(check: (signal: AbortSignal) => Promise<void>, route: SigninRoute, where: string, signal: AbortSignal, beforeRetry?: () => Promise<void>): Promise<void> {
-  let attempt = 0
+export async function checkSignin(check: (signal: AbortSignal) => Promise<void>, route: SigninRoute, where: string, signal: AbortSignal, beforeAttempt?: () => Promise<void>): Promise<void> {
   try {
     await withRetry(async () => {
-      if (attempt++ > 0) await beforeRetry?.()
-      const limit = AbortSignal.timeout(TIMEOUT_MS)
-      const timedOut = new Promise<never>((_, reject) => limit.addEventListener("abort", () => reject(new Error(`no reply within ${TIMEOUT_MS / 1000}s`)), { once: true }))
-      await Promise.race([check(AbortSignal.any([signal, limit])), timedOut])
+      await beforeAttempt?.()
+      const attempt = AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)])
+      // Settle on a run abort too: agents wait on this check, and a worker may ignore its signal.
+      const stopped = new Promise<never>((_, reject) => attempt.addEventListener("abort", () => reject(signal.aborted ? new AgentInterrupted() : new Error(`no reply within ${TIMEOUT_MS / 1000}s`)), { once: true }))
+      await Promise.race([check(attempt), stopped])
     }, signal, { attempts: 2 })
   } catch (err) {
     if (signal.aborted || providerHeld(err)) throw err

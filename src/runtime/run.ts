@@ -30,7 +30,7 @@ import { countAgentStates, isValidRunId, type AgentCounts } from "./run-store.js
 import { resolveRunModes } from "./run-modes.js"
 import { planMachines } from "../remote/agent.js"
 import { sshTransport, type RemoteTransport } from "../remote/client.js"
-import { defaultMachineSources, type MachinePlan, type MachineSources } from "../remote/machines.js"
+import { defaultMachineSources, MachineError, type MachinePlan, type MachineSources } from "../remote/machines.js"
 import { instaboxNames, Instaboxes, isInstaboxName, type HolderRoute, type InstaboxOptions } from "../remote/instabox.js"
 
 export interface RunOverrides {
@@ -159,6 +159,7 @@ async function runOnce(opts: RunOptions, runId: string, instaboxes: Instaboxes):
     throw new Error(`run "${runId}" already has a journal; use --resume ${runId} instead`)
   }
   const modes = resolveRunModes(opts, loaded.meta, opts.resumeRunId !== undefined)
+  if (boxes.length > 0 && modes.fake) throw new MachineError("a --fake run cannot create instabox machines")
   defaults.agentTimeoutMs = resolveAgentTimeoutMs(opts.overrides?.agentTimeoutMs, loaded.meta?.agentTimeoutMs)
   const seed = loaded.meta?.seed ?? randomSeed()
   const baseTimeMs = loaded.meta?.createdAt ?? Date.now()

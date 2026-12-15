@@ -8,7 +8,7 @@
 import { execFile, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { once } from "node:events"
-import { closeSync, existsSync, openSync, readFileSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
@@ -198,7 +198,10 @@ function recordPath(runId: string, nonce: string): string {
 }
 
 function writeRecord(runId: string, nonce: string, record: InstaboxRecord): void {
-  writeFileSync(recordPath(runId, nonce), JSON.stringify(record, null, 2))
+  // Write and rename: the reaper polls this file and must never read half of it.
+  const path = recordPath(runId, nonce)
+  writeFileSync(path + ".tmp", JSON.stringify(record, null, 2))
+  renameSync(path + ".tmp", path)
 }
 
 /**

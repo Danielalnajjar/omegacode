@@ -113,13 +113,26 @@ test("CLI leases declared machines, probes once each, collects both branches bef
   for (const id of f.ids()) assert.match(f.read(id + "/calls.log"), /^Reply only OK.*\n(commit:a|dirty:b)\n$/)
 })
 
+test("same guest collects the first turn before running the second", async t => {
+  const f = fixture(t)
+  const result = await f.launch(one, `return await parallel([
+    () => agent("commit:a", {machine:"instabox-1", worktree:"one"}),
+    () => agent("commit:b", {machine:"instabox-1", worktree:"two"})
+  ])`).done
+  assert.equal(result.code, 0, result.output)
+  const steps = [...f.read("log").matchAll(/remote (run|collect)$/gm)].map(match => match[1])
+  assert.deepEqual(steps, ["run", "run", "collect", "run", "collect"]) // first run is the probe
+  assert.equal(f.git("show", "one:a"), "commit:a")
+  assert.equal(f.git("show", "two:b"), "commit:b")
+})
+
 test("same-guest execs wait for exit while different guests can run together", async t => {
   const f = fixture(t)
   const result = await f.launch({ machines: ["instabox-1", "instabox-2"] }, `return await parallel([
     () => agent("first", {machine:"instabox-1"}),
     () => agent("second", {machine:"instabox-1"}),
     () => agent("third", {machine:"instabox-2"})
-  ])`, flags, { SYNC_GUESTS: "1" }).done
+  ])`, [...flags, "--concurrency", "2"], { SYNC_GUESTS: "1" }).done
   assert.equal(result.code, 0, result.output)
   f.deleted(2)
   const [a, b] = f.ids()

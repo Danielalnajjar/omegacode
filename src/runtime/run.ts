@@ -276,7 +276,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       providerStartups.set(index, { deadline: Date.now() + limit, expire })
     },
     onProviderProgress: noteProviderProgress,
-    preflight: modes.fake && !parsed.meta.preflight ? undefined : { machines: parsed.meta.machines ?? [], explicit: !!parsed.meta.preflight, fail: failStartup },
+    preflight: modes.fake && !parsed.meta.preflight ? undefined : { explicit: !!parsed.meta.preflight, fail: failStartup },
     machines,
     remote: { transport: remoteTransport, fake: modes.fake, claudeModel: opts.overrides?.claudeModel ?? (defaults.provider === "claude-code" ? defaults.model : undefined) },
   })

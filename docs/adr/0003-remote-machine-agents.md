@@ -40,17 +40,16 @@ seconds (or an integer with s/m/h), 60 through 86400 seconds. No automatic
 placement, expansion on retry, nested allocation, detached launch or `--fake`
 allocation. Resume needs explicit limits again; no lease is stored in the journal.
 
-**Provider checks apply to all live runs.** Before the first uncached agent
-queues, check the default provider on every declared machine (including
-ordinary SSH machines such as WSL) and the actual routes used by that fanout.
-Local calls need no machine declaration. Further dynamic routes are checked
-at first use. Concurrent callers wait for the same checks. A failed login
+**Provider checks apply to all live runs.** By default, check only the routes
+requested by uncached calls, including local and ordinary SSH calls such as WSL.
+Concurrent siblings wait for all their distinct login checks before dispatch.
+Routes first requested in later stages are checked at first use. A failed login
 fails the whole run, even if the workflow catches the rejection. No automatic
 provider calls for agent-free workflows, fully cached replays or `--fake`.
 
 When choices depend on earlier results, use a complete `meta.preflight` list
 to check them all **before the workflow body** instead of waiting for first
-use. This replaces the inferred defaults and rejects unlisted routes:
+use. This replaces first-use checks and rejects unlisted routes:
 
 ```js
 preflight: [
@@ -78,6 +77,9 @@ requires a matching JSON object containing only `id`. For these guests only,
 guest identity instead of BB enrollment. Hello must still match protocol and
 build. The guest needs the same installed helper and its own working provider
 access. OmegaCode neither provisions credentials nor substitutes launcher auth.
+
+Each guest runs one turn at a time through collection, salvage and cleanup.
+Waiting for the guest uses neither a global agent slot nor the turn timeout.
 
 After agents settle, including interrupted or failed work's normal salvage
 attempt, the run issues idempotent `omega delete <id>` for every attempted

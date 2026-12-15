@@ -110,7 +110,7 @@ export interface RuntimeOpts {
   seed: number
   baseTimeMs: number
   signal: AbortSignal
-  preflight?: { machines: string[]; explicit: boolean; fail: (message: string) => void }
+  preflight?: { explicit: boolean; fail: (message: string) => void }
   observeStartCriticalAgent?: (agent: StartCriticalAgent) => void
   /** Reports dispatch after checkout preparation; expire only this worker if startup stalls. */
   onProviderDispatch?: (index: number, provider: AgentSpec["provider"], expire: () => void) => void
@@ -165,6 +165,7 @@ export class Runtime {
   // that second emit is what places the terminal renderer's header at the right spot in the stream.
   private readonly announcedPhases = new Set<number>()
   private readonly sem: Semaphore
+  private readonly guestLocks = new Map<string, Semaphore>()
   private readonly worktreeMutex = new Semaphore(1)
   private readonly explicitKeys = new Set<string>()
   private readonly checkedRoutes = new Set<string>()
@@ -404,9 +405,14 @@ export class Runtime {
     return JSON.stringify([machine?.hostId, spec.provider, spec.claudeProfile])
   }
 
-  /** Explicit routes are exhaustive. Otherwise the first uncached call also checks
-   * every declared machine's default, even if the workflow uses it only later. */
-  private enqueueRoutes(routes: NonNullable<Meta["preflight"]>): void {
+  private withGuestSlot<T>(machine: RemoteMachine | undefined, turn: () => Promise<T>): Promise<T> {
+    if (!machine?.controller) return turn()
+    let lock = this.guestLocks.get(machine.hostId)
+    if (!lock) this.guestLocks.set(machine.hostId, lock = new Semaphore(1))
+    return lock.run(turn, this.o.signal)
+  }
+
+  preflight(routes: NonNullable<Meta["preflight"]>): Promise<void> {
     const checks = routes.map(route => {
       const spec = this.resolveSpec("", route)
       return { spec, machine: this.resolveMachine(route, spec) }
@@ -417,10 +423,6 @@ export class Runtime {
       }
     }
     for (const { spec, machine } of checks) this.enqueueProbe(spec, machine)
-  }
-
-  preflight(routes: NonNullable<Meta["preflight"]>): Promise<void> {
-    this.enqueueRoutes(routes)
     return this.barrier
   }
 
@@ -429,7 +431,7 @@ export class Runtime {
     if (this.checkedRoutes.has(key)) return
     this.checkedRoutes.add(key)
     // Serialize temporary checkouts (index zero). A rejected barrier stays rejected.
-    this.barrier = this.barrier.then(() => this.probe(spec, machine))
+    this.barrier = this.barrier.then(() => this.withGuestSlot(machine, () => this.probe(spec, machine)))
   }
 
   private async beforeDispatch(spec: AgentSpec, machine?: RemoteMachine): Promise<void> {
@@ -438,7 +440,6 @@ export class Runtime {
       if (policy.explicit && !this.checkedRoutes.has(this.routeKey(spec, machine))) {
         throw new WorkflowError(`declare ${spec.provider} on ${machine?.label ?? "local"} in meta.preflight`)
       }
-      if (!this.checkedRoutes.size) this.enqueueRoutes(policy.machines.map(machine => ({ machine })))
       this.enqueueProbe(spec, machine)
       // Siblings in the same fanout may append other routes while a probe runs.
       let pending: Promise<void>
@@ -462,14 +463,15 @@ export class Runtime {
       sandbox: provider === "pi" || provider === "opencode" ? route.sandbox : "read-only",
     }
     const { gate } = this.o
-    const timeoutMs = Math.min(90_000, this.o.defaults.agentTimeoutMs || Infinity)
-    const deadlineAt = Date.now() + timeoutMs
-    const signal = AbortSignal.any([this.o.signal, AbortSignal.timeout(timeoutMs)])
-    const ctx = { gate, signal, onProgress() {} }
     let checkout: RemoteCheckout | undefined
     try {
-      await gate?.check(spec, signal, true)
-      if (machine) checkout = await this.setupRemote(spec, machine, undefined, 0, signal)
+      await gate?.check(spec, this.o.signal, true)
+      // Checkout transfers have their own timeout, separate from the short login probe.
+      if (machine) checkout = await this.setupRemote(spec, machine, undefined, 0, this.o.signal)
+      const timeoutMs = Math.min(90_000, this.o.defaults.agentTimeoutMs || Infinity)
+      const deadlineAt = Date.now() + timeoutMs
+      const signal = AbortSignal.any([this.o.signal, AbortSignal.timeout(timeoutMs)])
+      const ctx = { gate, signal, onProgress() {} }
       const worker = this.workerFor(spec, machine, checkout, deadlineAt)
       const prepared = spec.claudeProfile ? await worker.prepareAgentCall?.(spec, ctx) : undefined
       if (spec.claudeProfile && !prepared) throw new WorkflowError("cannot prepare Claude profile")
@@ -604,7 +606,7 @@ export class Runtime {
       promptPreview: preview(spec.prompt),
     })
 
-    return (await this.sem.run(async () => {
+    return this.withGuestSlot(machine, () => this.sem.run(async () => {
       if (this.o.signal.aborted) throw new AgentInterrupted()
       // Budget is re-checked INSIDE the slot: queued agents all passed the pre-admission check at
       // usage≈0, so without this they would overrun the ceiling on a fan-out.
@@ -679,7 +681,11 @@ export class Runtime {
       const transcript = transcriptForSetup!
       // The deadline is shared by preparation, backoff and both model turns. A worker that ignores
       // abort cannot hold the runtime open; its late resolution cannot enter the success path.
-      const withinDeadline = <T>(work: Promise<T>): Promise<T> => Promise.race([work, deadline])
+      const withinDeadline = <T>(work: Promise<T>): Promise<T> => {
+        // Controller calls honor abort. Wait for close before salvage can use the guest.
+        if (machine?.controller) return work.then(value => agentAbort.signal.aborted ? deadline : value)
+        return Promise.race([work, deadline])
+      }
       // Usage accumulates across the corrective-retry attempt(s) — do not lose the first attempt's.
       let attemptUsage = emptyUsage()
       // Tracked so the post-teardown worktree event (below) can re-state the right terminal state.
@@ -704,7 +710,7 @@ export class Runtime {
         if (machine) {
           const setup = this.setupRemote(runSpec, machine, opts?.worktree, index, agentAbort.signal)
           try {
-            remote = await withinDeadline(setup)
+            remote = machine.controller ? await setup : await withinDeadline(setup)
           } catch (err) {
             void setup.then((late) => {
               this.remoteBranches.delete(late.branch)
@@ -996,7 +1002,7 @@ export class Runtime {
           }
         }
       }
-    })) as T
+    }))
   }
 
   private finalizeResult(spec: AgentSpec, result: AgentResult): unknown {

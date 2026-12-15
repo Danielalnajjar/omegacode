@@ -232,6 +232,21 @@ test("a machine refuses an agent option it does not understand rather than run w
   })
 })
 
+test("implicit preflight checks only the provider used by concurrent siblings", async t => {
+  setTestEnv(t, { PATH: process.env.PATH })
+  await withFixture(async f => {
+    process.env.HOME = f.root
+    writeFileSync(f.sources.tablePath(), JSON.stringify({ machines: [{ ...TABLE.machines[1], providers: ["claude-code"] }] }))
+    const file = workflow(f, `
+      const opts = { machine: "Far", provider: "claude-code", model: "test" }
+      return await parallel([() => agent("work", opts), () => agent("work", opts)])
+    `)
+    const out = await runWorkflow({ file, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: f.transport })
+    assert.equal(out.status, "completed", out.error)
+    assert.deepEqual(calls(f), ["Reply only OK. Do not use tools.", "work", "work"])
+  })
+})
+
 test("expired WSL default login stops all 369 agents without limits or explicit routes", async t => {
   setTestEnv(t, { PATH: process.env.PATH, FIXTURE_EXPIRED: "codex" })
   await withFixture(async f => {

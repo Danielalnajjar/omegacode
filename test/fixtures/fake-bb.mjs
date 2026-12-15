@@ -45,7 +45,11 @@ if (noun === "status") {
     ? { thread: { environment: { hostId: process.env.FAKE_BB_VM_HOST } } }
     : { project: { id: "proj_fake" }, thread: { environment: { hostId: "host_local" } } })
 } else if (noun === "machine" && verb === "list") {
-  out([{ id: "host_local", name: "Local", status: "connected" }, ...liveVms().map((vm) => ({ id: vm.hostId, name: vm.hostId, status: "connected" }))])
+  // As in BB, thread VMs are ephemeral machines, listed only with --all.
+  out([{ id: "host_local", name: "Local", status: "connected" }, ...(args.includes("--all") ? liveVms().map((vm) => ({ id: vm.hostId, name: vm.hostId, status: "connected" })) : [])])
+} else if (noun === "thread" && verb === "spawn" && !flag("--model")) {
+  // As in BB: a thread-VM provider has no machine yet to list a default model from.
+  failure = "Failed to create thread: HTTP 400: Pick a model"
 } else if (noun === "thread" && verb === "spawn" && process.env.FAKE_BB_SPAWN_FAIL && flag("--title")?.endsWith(process.env.FAKE_BB_SPAWN_FAIL)) {
   failure = "spawn failed"
 } else if (noun === "thread" && verb === "spawn") {

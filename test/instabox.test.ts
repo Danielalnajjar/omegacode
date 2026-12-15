@@ -66,7 +66,7 @@ function setup(t: TestContext, env: Record<string, string> = {}): Fixture {
 
 function workflow(f: Fixture, body: string, machines = `["instabox-1", "instabox-2"]`): string {
   const file = join(f.root, `w-${Math.random().toString(36).slice(2)}.workflow.js`)
-  writeFileSync(file, `export const meta = { name: "instabox-test", description: "test", machines: ${machines} };\n${body}`)
+  writeFileSync(file, `export const meta = { name: "instabox-test", description: "test", defaultProvider: "codex", defaultModel: "gpt-6.1-terra", machines: ${machines} };\n${body}`)
   return file
 }
 
@@ -100,11 +100,14 @@ test("instabox names are refused unless both flags allow them, and count once pe
   assert.throws(() => parseTtl("10"), /duration like/)
 })
 
-test("a run without the flags, or with too low a max, fails before any thread is spawned", async (t) => {
+test("a run without the flags, with too low a max, or without a default model fails before any thread is spawned", async (t) => {
   const f = setup(t)
   const file = workflow(f, `return await agent("commit:one.txt", { machine: "instabox-1" })`)
   await assert.rejects(runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo } }), /needs both --instabox-max and --instabox-ttl/)
   await assert.rejects(runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: { max: 1, ttlMs: 600_000 } }), /more than --instabox-max 1/)
+  const bare = join(f.root, "bare.workflow.js")
+  writeFileSync(bare, `export const meta = { name: "instabox-test", description: "test", machines: ["instabox-1"] };\nreturn await agent("commit:one.txt", { machine: "instabox-1" })`)
+  await assert.rejects(runWorkflow({ file: bare, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed }), /needs the run's default provider \(codex or claude-code\) and model/)
   assert.equal(spawns(f).length, 0)
 })
 
@@ -152,7 +155,7 @@ test("a 369-agent fan-out on a route without a login fails after one check, with
   const outcome = await runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed })
   assert.equal(outcome.status, "failed")
   assert.equal(outcome.errorCode, "signin_failed")
-  assert.match(outcome.error!, /sign-in check failed for codex on instabox-1: Not logged in/)
+  assert.match(outcome.error!, /sign-in check failed for codex \(gpt-6\.1-terra\) on instabox-1: Not logged in/)
   const [vm] = threads(f)
   assert.deepEqual(vmLog(vm!, "calls.log"), [])
   assert.deepEqual(vmLog(vm!, "signin.log"), ["codex Reply with OK"])

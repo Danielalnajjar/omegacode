@@ -1003,11 +1003,26 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
     assert.equal((result as { verdict: string }).verdict, "approve")
 
     for (const count of [1, 2]) {
-      await assert.rejects(runBuiltinStubbed("cross-family-review", { count }, (_, opts) =>
-        opts?.phase === "Review" && count === 2
-          ? { ...READ, assessment: "reviewed", verdict: "comment", findings: [existing] }
-          : { ...READ, verdict: "comment", findings: [{ ...existing, baseEvidence: " " }] }),
-        /requires baseEvidence/)
+      for (const [kind, finding] of [
+        ["diff", { ...introduced, origin: "pre-existing" }],
+        ["diff", { ...existing, baseEvidence: " " }],
+        ["path", existing],
+      ] as const) {
+        const { result } = await runBuiltinStubbed(
+          "cross-family-review",
+          { count, target: kind === "path" ? "a.ts" : "HEAD~1..HEAD" },
+          (_, opts) => opts?.phase === "Review"
+            ? { ...READ, assessment: "reviewed", verdict: "comment", findings: [finding] }
+            : { report: "merged", verdict: "comment", findings: [{ ...finding, foundBy: ["A"] }] },
+          async () => ({ ...STUB_CHANGE, kind }),
+        )
+        const review = result as { verdict: string; reviewers: { verdict: string }[]; findings: typeof existing[]; report: string }
+        for (const reviewer of review.reviewers) assert.equal(reviewer.verdict, "needs-changes")
+        assert.equal(review.verdict, "needs-changes")
+        assert.equal(review.findings[0]?.origin, "introduced")
+        assert.ok(!Object.hasOwn(review.findings[0]!, "baseEvidence"))
+        assert.doesNotMatch(review.report, /non-blocking note/)
+      }
     }
   })
 

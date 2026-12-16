@@ -259,13 +259,16 @@ const originRule = change.kind === "path"
 const verdictRule = "Use needs-changes only for confirmed introduced high or critical findings; " +
   "comment for non-blocking findings, approve if clean."
 
+const normalizeFinding = (finding) => {
+  if (change.kind !== "path" && finding.origin === "pre-existing" && finding.baseEvidence?.trim()) {
+    return finding
+  }
+  const { baseEvidence, ...rest } = finding
+  return { ...rest, origin: "introduced" }
+}
+
 // Only confirmed findings belong in the final list. Votes alone cannot block a change.
 const reviewVerdict = (findings, proposed) => {
-  for (const f of findings) {
-    if (f.origin === "pre-existing" && !f.baseEvidence?.trim()) {
-      throw new Error("cross-family-review: pre-existing finding requires baseEvidence: " + f.title)
-    }
-  }
   if (findings.some((f) => f.origin === "introduced" && (f.severity === "high" || f.severity === "critical"))) {
     return "needs-changes"
   }
@@ -411,7 +414,7 @@ while (reviews.length < targetCount) {
         verdict: res.verdict,
         assessment: res.assessment,
         unreadable: unreadableReason(res),
-        findings: (res.findings || []).slice(0, maxFindings),
+        findings: (res.findings || []).slice(0, maxFindings).map(normalizeFinding),
       })),
     ),
   )
@@ -545,7 +548,7 @@ if (explicitSynth) {
 if (!synthesis) throw new Error("cross-family-review: synthesis failed — no combined review")
 
 const findings = (synthesis.findings || [])
-  .slice()
+  .map(normalizeFinding)
   .sort(
     (a, b) =>
       (b.foundBy || []).length - (a.foundBy || []).length ||

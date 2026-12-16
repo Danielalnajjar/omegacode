@@ -5,7 +5,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { CLAUDE_PROFILE_AUTH_CONFLICTS, assertNoClaudeProfileAuthConflict, prepareClaudeProfile, resolveClaudeProfile } from "../src/worker/claude-profile.ts"
+import { CLAUDE_PROFILE_AUTH_CONFLICTS, assertNoClaudeProfileAuthConflict, pickClaudeProfile, prepareClaudeProfile, resolveClaudeProfile } from "../src/worker/claude-profile.ts"
 import { AgentError, AgentInterrupted } from "../src/worker/index.ts"
 import type { AgentSpec } from "../src/dsl/types.ts"
 
@@ -151,6 +151,35 @@ test("resolver invokes the exact public bb command and accepts only the strict m
       }
     },
   )
+})
+
+test("picker asks Subscription Picker for an opus profile, reads only its id, and yields to a host without bb", async () => {
+  const root = mkdtempSync(join(tmpdir(), "omega-profile-picker-"))
+  try {
+    const fixture = (body: string) => {
+      const file = join(root, `bb-${Math.random().toString(36).slice(2)}.cjs`)
+      writeFileSync(file, body)
+      return ((name: string, args: string[], options: unknown, callback: unknown) => {
+        assert.equal(name, "bb")
+        return execFile(process.execPath, [file, ...args], options as never, callback as never)
+      }) as typeof execFile
+    }
+    const receipt = join(root, "argv.json")
+    process.env.ARGV_RECEIPT = receipt
+    const picked = fixture(`require("node:fs").writeFileSync(process.env.ARGV_RECEIPT, JSON.stringify(process.argv.slice(2))); process.stdout.write(JSON.stringify({ profileId: "fastmail", label: "Fastmail", reason: "room" }));`)
+    assert.equal(await pickClaudeProfile(new AbortController().signal, picked), "fastmail")
+    assert.deepEqual(JSON.parse(readFileSync(receipt, "utf8")), ["subscription", "resolve-omega", "--auto", "--job", "opus", "--json"])
+    await assert.rejects(pickClaudeProfile(new AbortController().signal, fixture(`process.stdout.write("{}")`)), (error: unknown) =>
+      error instanceof AgentError && error.code === "claude_profile_unavailable")
+    await assert.rejects(pickClaudeProfile(new AbortController().signal, fixture(`process.exit(3)`)), (error: unknown) =>
+      error instanceof AgentError && error.code === "claude_profile_unavailable")
+    const missing = ((_name: string, _args: string[], options: unknown, callback: unknown) =>
+      execFile(join(root, "no-such-bb"), [], options as never, callback as never)) as typeof execFile
+    assert.equal(await pickClaudeProfile(new AbortController().signal, missing), null)
+  } finally {
+    delete process.env.ARGV_RECEIPT
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test("resolver passes metacharacters as one literal profile-id argument without a shell", async () => {

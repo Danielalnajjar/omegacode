@@ -169,36 +169,18 @@ if (cfg.challengers != null) {
     return spec
   })
 } else {
-  const eligible = DEFAULT_CHALLENGERS.filter((entry) => !isExcluded(entry))
+  // The default order is a fallback list: a challenger that fails or is held gives its seat to the next family.
+  selected = DEFAULT_CHALLENGERS.filter((entry) => !isExcluded(entry))
     .sort((a, b) => Number(completedSeat(b)) - Number(completedSeat(a)))
-  // Pick at most one challenger per family so multi-challenger panels remain cross-family.
-  const picked = []
-  let held
-  const usedFamilies = new Set()
-  for (const entry of eligible) {
-    if (usedFamilies.has(entry.family)) continue
-    const pause = completedSeat(entry) ? null : await providerHold(entry.provider, entry.model)
-    if (pause) {
-      held = pause
-      continue
-    }
-    usedFamilies.add(entry.family)
-    picked.push({
+    .map((entry) => ({
       ...entry,
       ...(entry.provider === "claude-code" && topClaudeProfile ? { claudeProfile: topClaudeProfile } : {}),
-    })
-    if (picked.length === count) break
-  }
-  if (picked.length < count && held) throw held
-  if (picked.length === 0) {
+    }))
+  if (selected.length === 0) {
     throw new Error(
       `premise-check: exclusions (${rawExclusions.join(", ") || "none"}) left no eligible challengers; loosen exclusions or supply "challengers"`,
     )
   }
-  if (picked.length < count) {
-    log(`warning: requested ${count} distinct-family challengers, only ${picked.length} eligible remain`)
-  }
-  selected = picked
 }
 
 const usedNames = new Set()
@@ -249,7 +231,6 @@ const CHALLENGE_SCHEMA = {
 const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3 }
 
 phase("Challenge")
-log(`checking premises with ${selected.map((c) => `${c.name} (${c.provider}/${c.model})`).join(", ")}`)
 
 const contextBlock = context ? `\nScope / context:\n${context}\n` : ""
 const challengePrompt =
@@ -261,35 +242,71 @@ const challengePrompt =
   `missing constraints, and cheaper/simpler alternatives. Anchor every claim in exact files, symbols, ` +
   `or configs you read, and state the concrete read-only check that settles any uncertainty.`
 
-const rawChallenges = await parallel(
-  selected.map((c) => () =>
-    agent(challengePrompt, {
-      provider: c.provider,
-      model: c.model,
-      effort: c.effort,
-      ...(c.claudeProfile ? { claudeProfile: c.claudeProfile } : {}),
-      key: challengeKey(c),
-      label: `challenge: ${c.name}`,
-      phase: "Challenge",
-      schema: CHALLENGE_SCHEMA,
-    }).then((res) => ({
-      challenger: c.name,
-      provider: c.provider,
-      model: c.model,
-      claudeProfile: c.claudeProfile,
-      verdict: res.verdict,
-      summary: res.summary,
-      challengedPremises: res.challengedPremises || [],
-      missingConstraints: res.missingConstraints || [],
-      alternatives: res.alternatives || [],
-    })),
-  ),
-)
+const challenge = (c) =>
+  agent(challengePrompt, {
+    provider: c.provider,
+    model: c.model,
+    effort: c.effort,
+    ...(c.claudeProfile ? { claudeProfile: c.claudeProfile } : {}),
+    key: challengeKey(c),
+    label: `challenge: ${c.name}`,
+    phase: "Challenge",
+    schema: CHALLENGE_SCHEMA,
+  }).then((res) => ({
+    challenger: c.name,
+    family: c.family,
+    provider: c.provider,
+    model: c.model,
+    claudeProfile: c.claudeProfile,
+    verdict: res.verdict,
+    summary: res.summary,
+    challengedPremises: res.challengedPremises || [],
+    missingConstraints: res.missingConstraints || [],
+    alternatives: res.alternatives || [],
+  }))
+const describe = (batch) => batch.map((c) => `${c.name} (${c.provider}/${c.model})`).join(", ")
 
-const completed = rawChallenges.filter(Boolean)
+const completed = []
+const attempted = []
+if (cfg.challengers != null) {
+  log(`checking premises with ${describe(selected)}`)
+  attempted.push(...selected)
+  completed.push(...(await parallel(selected.map((c) => () => challenge(c)))).filter(Boolean))
+} else {
+  // One challenger per family keeps a multi-challenger panel cross-family. A held model skips only
+  // itself; a challenger that runs and fails takes its whole family out, since its provider failed.
+  const heldNames = new Set()
+  const failedFamilies = new Set()
+  let held
+  while (completed.length < count) {
+    const families = new Set(completed.map((c) => c.family))
+    const batch = []
+    for (const entry of selected) {
+      if (heldNames.has(entry.name) || failedFamilies.has(entry.family) || families.has(entry.family)) continue
+      const pause = completedSeat(entry) ? null : await providerHold(entry.provider, entry.model)
+      if (pause) {
+        held = pause
+        heldNames.add(entry.name)
+        continue
+      }
+      families.add(entry.family)
+      batch.push(entry)
+      if (families.size === count) break
+    }
+    if (batch.length === 0) break
+    log(`${attempted.length ? "falling back on" : "checking premises with"} ${describe(batch)}`)
+    attempted.push(...batch)
+    const wave = await parallel(batch.map((c) => () => challenge(c)))
+    wave.forEach((result, i) => (result ? completed.push(result) : failedFamilies.add(batch[i].family)))
+  }
+  if (completed.length === 0 && held) throw held
+  if (completed.length > 0 && completed.length < count) {
+    log(`warning: requested ${count} distinct-family challengers, only ${completed.length} completed`)
+  }
+}
 if (completed.length === 0) throw new Error("all challengers failed — premise check produced no output")
 
-const failed = selected.filter((s) => !completed.some((c) => c.challenger === s.name)).map((s) => s.name)
+const failed = attempted.filter((s) => !completed.some((c) => c.challenger === s.name)).map((s) => s.name)
 if (failed.length > 0) log(`warning: challenger(s) failed: ${failed.join(", ")}`)
 for (const c of completed) log(`${c.challenger}: ${c.verdict} (${c.challengedPremises.length} premise(s) challenged)`)
 

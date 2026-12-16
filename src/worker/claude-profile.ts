@@ -24,10 +24,15 @@ export const CLAUDE_PROFILE_AUTH_CONFLICTS = {
 
 const truthy = (value: string | undefined): boolean => value !== undefined && !/^(?:|0|false|no|off)$/i.test(value.trim())
 
-export function assertNoClaudeProfileAuthConflict(env: NodeJS.ProcessEnv): void {
-  const key = CLAUDE_PROFILE_AUTH_CONFLICTS.defined.find((name) => env[name] !== undefined)
+/** The first variable in env that sets Claude's authentication itself, if any. */
+export function claudeAuthOverride(env: NodeJS.ProcessEnv): string | undefined {
+  return CLAUDE_PROFILE_AUTH_CONFLICTS.defined.find((name) => env[name] !== undefined)
     ?? CLAUDE_PROFILE_AUTH_CONFLICTS.nonEmpty.find((name) => Boolean(env[name]?.trim()))
     ?? CLAUDE_PROFILE_AUTH_CONFLICTS.truthy.find((name) => truthy(env[name]))
+}
+
+export function assertNoClaudeProfileAuthConflict(env: NodeJS.ProcessEnv): void {
+  const key = claudeAuthOverride(env)
   if (key) throw new AgentError({
     provider: "claude-code", code: "claude_profile_auth_conflict",
     message: `${key} overrides selected-profile authentication; remove or disable it for this run. No fallback occurred`,
@@ -111,6 +116,35 @@ function resolveClaudeProfileOnce(profileId: string, signal: AbortSignal, runExe
       return
     }
     child.once("close", () => { closeDone = true; settle() })
+  })
+}
+
+export type ClaudeProfilePicker = (signal: AbortSignal) => Promise<string | null>
+
+/**
+ * Subscription Picker's choice of a Claude profile for an agent that names none, or null on a host without `bb`,
+ * where the agent keeps the host's own Claude login.
+ */
+export function pickClaudeProfile(signal: AbortSignal, runExecFile: typeof execFile = execFile): Promise<string | null> {
+  return new Promise((resolve, reject) => {
+    try {
+      runExecFile("bb", ["subscription", "resolve-omega", "--auto", "--job", "opus", "--json"], {
+        shell: false, signal, killSignal: "SIGKILL", maxBuffer: 64 * 1024, timeout: RESOLVER_TIMEOUT_MS, encoding: "utf8",
+      }, (error, stdout) => {
+        if (signal.aborted || error?.code === "ABORT_ERR") return reject(new AgentInterrupted())
+        if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return resolve(null)
+        if (error) return reject(unavailable(error.killed ? "the picker timed out" : "the picker failed"))
+        try {
+          const profileId: unknown = (JSON.parse(stdout) as Record<string, unknown>).profileId
+          if (typeof profileId !== "string" || !profileId.trim() || profileId.trim() !== profileId) throw new Error()
+          resolve(profileId)
+        } catch {
+          reject(unavailable("the picker returned an invalid response"))
+        }
+      })
+    } catch {
+      reject(unavailable("the picker failed"))
+    }
   })
 }
 

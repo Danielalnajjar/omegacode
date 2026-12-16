@@ -3,6 +3,7 @@ import { AgentError, type Worker, type WorkerFactory } from "./index.js"
 import { FakeWorker } from "./fake.js"
 import { CodexWorker } from "./codex.js"
 import { ClaudeWorker } from "./claude.js"
+import { pickClaudeProfile } from "./claude-profile.js"
 import { OpencodeWorker } from "./opencode.js"
 import { PiWorker } from "./pi.js"
 import { MuseWorker } from "./muse.js"
@@ -55,6 +56,7 @@ export class DefaultWorkerFactory implements WorkerFactory {
         return new ClaudeWorker({
           model: this.opts.claudeModel,
           pathToClaudeCodeExecutable: this.opts.pathToClaudeCodeExecutable,
+          profilePicker: pickClaudeProfile,
         })
       case "opencode":
         return new OpencodeWorker({ bin: this.opts.opencodeBin })

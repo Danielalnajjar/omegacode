@@ -273,18 +273,20 @@ if (cfg.challengers != null) {
   attempted.push(...selected)
   completed.push(...(await parallel(selected.map((c) => () => challenge(c)))).filter(Boolean))
 } else {
-  // One challenger per family keeps a multi-challenger panel cross-family.
-  const failedNames = new Set()
+  // One challenger per family keeps a multi-challenger panel cross-family. A held model skips only
+  // itself; a challenger that runs and fails takes its whole family out, since its provider failed.
+  const heldNames = new Set()
+  const failedFamilies = new Set()
   let held
   while (completed.length < count) {
     const families = new Set(completed.map((c) => c.family))
     const batch = []
     for (const entry of selected) {
-      if (failedNames.has(entry.name) || families.has(entry.family)) continue
+      if (heldNames.has(entry.name) || failedFamilies.has(entry.family) || families.has(entry.family)) continue
       const pause = completedSeat(entry) ? null : await providerHold(entry.provider, entry.model)
       if (pause) {
         held = pause
-        failedNames.add(entry.name)
+        heldNames.add(entry.name)
         continue
       }
       families.add(entry.family)
@@ -295,9 +297,9 @@ if (cfg.challengers != null) {
     log(`${attempted.length ? "falling back on" : "checking premises with"} ${describe(batch)}`)
     attempted.push(...batch)
     const wave = await parallel(batch.map((c) => () => challenge(c)))
-    wave.forEach((result, i) => (result ? completed.push(result) : failedNames.add(batch[i].name)))
+    wave.forEach((result, i) => (result ? completed.push(result) : failedFamilies.add(batch[i].family)))
   }
-  if (completed.length < count && held) throw held
+  if (completed.length === 0 && held) throw held
   if (completed.length > 0 && completed.length < count) {
     log(`warning: requested ${count} distinct-family challengers, only ${completed.length} completed`)
   }

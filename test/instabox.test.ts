@@ -184,6 +184,22 @@ test("a resume creates a VM only for an instabox whose agents are not replayed f
   assert.ok(threads(f).every((h) => h.archivedAt !== null), "every holder thread is archived")
 })
 
+test("a resume fails when it cannot create a VM, even for an agent the body does not await", async (t) => {
+  const f = setup(t)
+  const file = workflow(f, `agent("commit:two.txt", { machine: "instabox-2" })
+    return "launched"`)
+  const run = (resumeRunId?: string) => runWorkflow({ file, fake: false, quiet: true, resumeRunId, overrides: { cwd: f.repo }, instabox: allowed })
+  const fresh = await run()
+  assert.equal(fresh.status, "completed", fresh.error)
+  const journalPath = join(f.home, "runs", fresh.runId, "journal.jsonl")
+  writeFileSync(journalPath, readFileSync(journalPath, "utf8").trim().split("\n").filter((line) => (JSON.parse(line) as { type: string }).type !== "result").join("\n") + "\n")
+  process.env.FAKE_BB_SPAWN_FAIL = "instabox-2"
+  const resumed = await run(fresh.runId)
+  execFileSync("pkill", ["-f", `instabox-reap ${fresh.runId}`])
+  assert.equal(resumed.status, "failed")
+  assert.match(resumed.error!, /instabox instabox-2: .*spawn failed/)
+})
+
 test("a 369-agent fan-out on a route without a login fails after one check, with no agent started", async (t) => {
   const f = setup(t, { FAKE_BB_NO_LOGIN: "1" })
   const file = workflow(f, `return await parallel(Array.from({ length: 369 }, (_, i) => () => agent("commit:f" + i + ".txt", { machine: "instabox-1" })))`, `["instabox-1"]`)

@@ -290,11 +290,22 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   }
   // A resume creates each VM only when an agent that is not replayed from the journal needs it.
   const deferred = new Map<string, Promise<void>>()
+  let machineFailure: string | undefined
   const deferredMachines = opts.resumeRunId !== undefined && boxes.length > 0 ? {
     names: boxes,
     provision: (name: string): Promise<void> => {
       let created = deferred.get(name)
-      if (!created) deferred.set(name, created = provisionBoxes([name]))
+      if (!created) {
+        created = provisionBoxes([name]).catch((err: unknown) => {
+          // The run fails even when the body never awaits the agent, as a fresh run fails up front.
+          if (!ac.signal.aborted) {
+            machineFailure = errorMessage(err)
+            ac.abort()
+          }
+          throw err
+        })
+        deferred.set(name, created)
+      }
       return created
     },
   } : undefined
@@ -362,6 +373,10 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       errorCode = "signin_failed"
     } else if (ttlExpired) {
       error = `the instabox TTL (--instabox-ttl) ran out; the run was stopped and its thread VMs released`
+    } else if (machineFailure !== undefined) {
+      status = "failed"
+      result = undefined
+      error = machineFailure
     } else if (runtime.hold && !ac.signal.aborted) {
       status = "failed"
       result = undefined

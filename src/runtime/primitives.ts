@@ -505,8 +505,8 @@ export class Runtime {
       try {
         await this.o.deferredMachines!.provision(deferred)
       } catch (err) {
+        // The run records the failure and aborts.
         if (this.o.signal.aborted) throw new AgentInterrupted()
-        // A VM that cannot be created fails the run, as it does when a fresh run creates it up front.
         throw new WorkflowError((err as Error).message)
       }
       machine = this.resolveMachine(opts, spec)

@@ -5,6 +5,7 @@
 import { Script, createContext, type Context } from "node:vm"
 import type { Meta, WorkflowGlobals } from "../dsl/types.js"
 import { MODELS } from "../dsl/models.js"
+import { instaboxSizes } from "../remote/instabox.js"
 
 export class WorkflowSyntaxError extends Error {
   constructor(message: string) {
@@ -103,6 +104,11 @@ function validateMeta(v: unknown): asserts v is Meta {
   if (o.instaboxSizes !== undefined && (typeof o.instaboxSizes !== "object" || o.instaboxSizes === null || Array.isArray(o.instaboxSizes)
     || Object.values(o.instaboxSizes).some((s) => typeof s !== "string"))) {
     throw new WorkflowSyntaxError("meta.instaboxSizes must be an object mapping instabox names to sizes")
+  }
+  try {
+    instaboxSizes((o.machines as string[] | undefined) ?? [], o.instaboxSizes as Record<string, string> | undefined)
+  } catch (err) {
+    throw new WorkflowSyntaxError((err as Error).message)
   }
   // Both-or-neither (see ProviderModelPair): a lone defaultModel would pair with a provider chosen
   // elsewhere — a model meant for a different provider. Failing here means `omegacode validate`

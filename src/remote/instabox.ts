@@ -124,6 +124,7 @@ export class Instaboxes {
   private readonly nonce = randomBytes(3).toString("hex")
   private record?: InstaboxRecord
   private started?: Promise<string[] | undefined>
+  private project?: Promise<string>
 
   /** sizes: meta.instaboxSizes from instaboxSizes(); log: one line per VM created, for the run's events. */
   constructor(
@@ -139,7 +140,14 @@ export class Instaboxes {
    * calls this once per name as agents need them; every call adds to the attempt's one record.
    */
   async provision(names: string[], sources: MachineSources, holder: HolderRoute, deadline: number, signal: AbortSignal): Promise<MachineEntry[]> {
-    this.started ??= this.start(sources, deadline, signal)
+    this.project ??= this.resolveProject(signal)
+    const project = await this.project
+    // xlarge needs an admitted Team release: the provider's read-only availability check refuses
+    // it before this call spawns any holder thread. Only the names created now are checked, so a
+    // resume that replays an xlarge VM's agents does not ask.
+    const xlarge = names.filter((name) => this.sizes[name] === "xlarge")
+    if (xlarge.length > 0) await this.checkAvailable(project, "xlarge", xlarge, signal)
+    this.started ??= this.start(project, sources, deadline, signal)
     const providers = await this.started
     this.record!.names.push(...names)
     for (const name of names) this.record!.sizes[name] = this.sizes[name] ?? null
@@ -151,14 +159,14 @@ export class Instaboxes {
   }
 
   /** Write the attempt's record and start its reaper; returns the providers the VMs get. */
-  private async start(sources: MachineSources, deadline: number, signal: AbortSignal): Promise<string[] | undefined> {
+  private async resolveProject(signal: AbortSignal): Promise<string> {
     const project = this.o.project ?? ((await bb(["status", "--json"], signal)) as { project?: { id?: string } })?.project?.id
     if (!project) throw new MachineError("instabox machines need a BB project: pass --instabox-project or run inside a BB project")
+    return project
+  }
+
+  private async start(project: string, sources: MachineSources, deadline: number, signal: AbortSignal): Promise<string[] | undefined> {
     ensureRunDir(this.runId)
-    // xlarge needs an admitted Team release; the provider's read-only availability check says so
-    // before any holder thread exists.
-    const xlarge = Object.keys(this.sizes).filter((name) => this.sizes[name] === "xlarge")
-    if (xlarge.length > 0) await this.checkAvailable(project, "xlarge", xlarge, signal)
     // The VMs get the providers the machine table lists for thread VMs.
     const providers = loadMachineTable(sources.tablePath()).find((e) => e.hostId === "thread-vm")?.providers
     const parent = process.env.BB_THREAD_ID || undefined
@@ -169,7 +177,8 @@ export class Instaboxes {
   }
 
   private async checkAvailable(project: string, size: InstaboxSize, names: string[], signal: AbortSignal): Promise<void> {
-    const input = join(runDir(this.runId), `instabox-${this.nonce}-availability.json`)
+    ensureRunDir(this.runId)
+    const input = join(runDir(this.runId), `instabox-${this.nonce}-${names[0]}-availability.json`)
     writeFileSync(input, JSON.stringify({ projectId: project, size }))
     let answer: { available?: boolean; reason?: string | null }
     try {

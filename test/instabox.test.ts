@@ -407,6 +407,26 @@ test("a resume checks xlarge only for a VM it creates", async (t) => {
   assert.equal(bbCalls(f).filter((c) => c[0] === "plugin").length, reads)
 })
 
+test("a resume spawns no holder while a concurrent xlarge check is refused", async (t) => {
+  const f = setup(t)
+  const file = workflow(f, `return await parallel([
+    () => agent("commit:one.txt", { machine: "instabox-1" }),
+    () => agent("commit:two.txt", { machine: "instabox-2" }),
+  ])`, `["instabox-1", "instabox-2"]`, { "instabox-2": "xlarge" })
+  const run = (resumeRunId?: string) => runWorkflow({ file, fake: false, quiet: true, resumeRunId, overrides: { cwd: f.repo }, instabox: allowed })
+  const fresh = await run()
+  assert.equal(fresh.status, "completed", fresh.error)
+  // Neither agent replays: both VMs are created on demand, at once.
+  const journalPath = join(f.home, "runs", fresh.runId, "journal.jsonl")
+  writeFileSync(journalPath, readFileSync(journalPath, "utf8").trim().split("\n").filter((line) => (JSON.parse(line) as { type: string }).type !== "result").join("\n") + "\n")
+  process.env.FAKE_BB_XLARGE_UNAVAILABLE = "no Team release"
+  const before = spawns(f).length
+  const resumed = await run(fresh.runId)
+  assert.equal(resumed.status, "failed")
+  assert.match(resumed.error!, /instabox-2 asks for size xlarge/)
+  assert.equal(spawns(f).length, before)
+})
+
 test("sign-in failures are told apart from quota, rate and overload failures", () => {
   const err = (code: string, message: string) => new AgentError({ provider: "claude-code", code, message })
   for (const e of [

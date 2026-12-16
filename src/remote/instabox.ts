@@ -125,6 +125,7 @@ export class Instaboxes {
   private record?: InstaboxRecord
   private started?: Promise<string[] | undefined>
   private project?: Promise<string>
+  private readonly checks: Promise<void>[] = []
 
   /** sizes: meta.instaboxSizes from instaboxSizes(); log: one line per VM created, for the run's events. */
   constructor(
@@ -140,13 +141,15 @@ export class Instaboxes {
    * calls this once per name as agents need them; every call adds to the attempt's one record.
    */
   async provision(names: string[], sources: MachineSources, holder: HolderRoute, deadline: number, signal: AbortSignal): Promise<MachineEntry[]> {
-    this.project ??= this.resolveProject(signal)
-    const project = await this.project
+    const projectP = this.project ??= this.resolveProject(signal)
     // xlarge needs an admitted Team release: the provider's read-only availability check refuses
-    // it before this call spawns any holder thread. Only the names created now are checked, so a
-    // resume that replays an xlarge VM's agents does not ask.
+    // it before any holder thread is spawned. Only the names created now are checked, so a resume
+    // that replays an xlarge VM's agents does not ask. The check is registered before the first
+    // await, so a concurrent provision of another name waits for it too and spawns nothing on refusal.
     const xlarge = names.filter((name) => this.sizes[name] === "xlarge")
-    if (xlarge.length > 0) await this.checkAvailable(project, "xlarge", xlarge, signal)
+    if (xlarge.length > 0) this.checks.push(projectP.then((project) => this.checkAvailable(project, "xlarge", xlarge, signal)))
+    const project = await projectP
+    await Promise.all(this.checks)
     this.started ??= this.start(project, sources, deadline, signal)
     const providers = await this.started
     this.record!.names.push(...names)

@@ -100,6 +100,10 @@ function validateMeta(v: unknown): asserts v is Meta {
   if (o.machines !== undefined && (!Array.isArray(o.machines) || o.machines.some((m) => typeof m !== "string" || m.trim().length === 0))) {
     throw new WorkflowSyntaxError("meta.machines must be an array of non-empty machine names")
   }
+  if (o.instaboxSizes !== undefined && (typeof o.instaboxSizes !== "object" || o.instaboxSizes === null || Array.isArray(o.instaboxSizes)
+    || Object.values(o.instaboxSizes).some((s) => typeof s !== "string"))) {
+    throw new WorkflowSyntaxError("meta.instaboxSizes must be an object mapping instabox names to sizes")
+  }
   // Both-or-neither (see ProviderModelPair): a lone defaultModel would pair with a provider chosen
   // elsewhere — a model meant for a different provider. Failing here means `omegacode validate`
   // catches it without a run, before resolveDefaults re-checks at run time.

@@ -10,7 +10,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { runWorkflow } from "../src/runtime/run.ts"
-import { instaboxNames, parseTtl } from "../src/remote/instabox.ts"
+import { instaboxNames, instaboxSizes, parseTtl } from "../src/remote/instabox.ts"
 import { setTestEnv } from "./test-env.ts"
 import { signinFailure } from "../src/runtime/preflight.ts"
 import { AgentError } from "../src/worker/index.ts"
@@ -18,6 +18,7 @@ import { AgentError } from "../src/worker/index.ts"
 const here = dirname(fileURLToPath(import.meta.url))
 const register = join(here, "register.mjs")
 const cli = join(here, "..", "src", "cli.ts")
+const notThreadVm = join(here, "fixtures", "not-thread-vm.mjs")
 
 interface Fixture {
   root: string
@@ -37,7 +38,14 @@ function git(cwd: string, args: string[]): string {
   return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t.t", "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8" }).trim()
 }
 
+/** These tests also run on thread VMs, where a top-level instabox run is refused. */
+function hideThreadVm(t: TestContext): void {
+  const exists = fs.existsSync
+  t.mock.method(fs, "existsSync", (path: fs.PathLike) => path !== "/etc/thread-vm/base-verified" && exists(path))
+}
+
 function setup(t: TestContext, env: Record<string, string> = {}): Fixture {
+  hideThreadVm(t)
   const root = mkdtempSync(join(tmpdir(), "omega-instabox-"))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const repo = join(root, "repo")
@@ -64,9 +72,10 @@ function setup(t: TestContext, env: Record<string, string> = {}): Fixture {
   return { root, repo, home, bbDir }
 }
 
-function workflow(f: Fixture, body: string, machines = `["instabox-1", "instabox-2"]`): string {
+function workflow(f: Fixture, body: string, machines = `["instabox-1", "instabox-2"]`, sizes?: Record<string, string>): string {
   const file = join(f.root, `w-${Math.random().toString(36).slice(2)}.workflow.js`)
-  writeFileSync(file, `export const meta = { name: "instabox-test", description: "test", defaultProvider: "codex", defaultModel: "gpt-6.1-terra", machines: ${machines} };\n${body}`)
+  const sized = sizes ? `, instaboxSizes: ${JSON.stringify(sizes)}` : ""
+  writeFileSync(file, `export const meta = { name: "instabox-test", description: "test", defaultProvider: "codex", defaultModel: "gpt-6.1-terra", machines: ${machines}${sized} };\n${body}`)
   return file
 }
 
@@ -88,7 +97,8 @@ function vmLog(thread: FakeThread, name: "calls.log" | "signin.log"): string[] {
 const spawns = (f: Fixture) => bbCalls(f).filter((c) => c[0] === "thread" && c[1] === "spawn")
 const allowed = { max: 2, ttlMs: 600_000 }
 
-test("instabox names are refused unless both flags allow them, and count once per name", () => {
+test("instabox names are refused unless both flags allow them, and count once per name", (t) => {
+  hideThreadVm(t)
   assert.deepEqual(instaboxNames(["Far", "Pro"]), [])
   assert.throws(() => instaboxNames(["instabox-1"]), /needs both --instabox-max and --instabox-ttl/)
   assert.throws(() => instaboxNames(["instabox-1"], { max: 1 }), /needs both/)
@@ -274,7 +284,7 @@ test("the reaper archives a killed run's holder threads", { timeout: 120_000 }, 
     () => agent("hang", { machine: "instabox-1" }),
     () => agent("hang", { machine: "instabox-2" }),
   ])`)
-  const child = spawn(process.execPath, ["--import", register, cli, "run", file, "--json", "--no-serve", "--cwd", f.repo, "--instabox-max", "2", "--instabox-ttl", "10m"], { stdio: "ignore" })
+  const child = spawn(process.execPath, ["--import", register, "--import", notThreadVm, cli, "run", file, "--json", "--no-serve", "--cwd", f.repo, "--instabox-max", "2", "--instabox-ttl", "10m"], { stdio: "ignore" })
   t.after(() => child.kill("SIGKILL"))
   // Both agents running on their VMs.
   for (let i = 0; i < 600 && threads(f).filter((h) => vmLog(h, "calls.log").includes("hang")).length < 2; i++) await new Promise((r) => setTimeout(r, 100))
@@ -310,6 +320,75 @@ test("--fake, a nested run and a run inside a thread VM create no instabox, with
   t.mock.method(fs, "existsSync", (path: fs.PathLike) => path === "/etc/thread-vm/base-verified" || exists(path))
   await assert.rejects(runWorkflow({ file: workflow(vm, body), fake: false, quiet: true, overrides: { cwd: vm.repo }, instabox: allowed }), /only a top-level run/)
   assert.deepEqual(bbCalls(vm), [])
+})
+
+
+const machineInputs = (call: string[]) => call.includes("--machine-inputs") ? JSON.parse(call[call.indexOf("--machine-inputs") + 1]!) as unknown : undefined
+const spawnFor = (f: Fixture, name: string) => spawns(f).find((c) => c[c.indexOf("--title") + 1]!.endsWith(name))!
+
+function instaboxRecord(f: Fixture, runId: string): { sizes?: Record<string, string | null> } {
+  const dir = join(f.home, "runs", runId)
+  return JSON.parse(readFileSync(join(dir, readdirSync(dir).find((n) => /^instabox-[0-9a-f]+\.json$/.test(n))!), "utf8")) as { sizes?: Record<string, string | null> }
+}
+
+function eventLog(f: Fixture, runId: string): string {
+  return readFileSync(join(f.home, "runs", runId, "events.jsonl"), "utf8")
+}
+
+test("instabox sizes must name declared instaboxes and one of the provider's four sizes", () => {
+  assert.deepEqual(instaboxSizes(["instabox-1", "Pro"], undefined), {})
+  assert.deepEqual(instaboxSizes(["instabox-1", "instabox-2"], { "INSTABOX-2 ": "large" }), { "instabox-2": "large" })
+  for (const size of ["small", "default", "large", "xlarge"]) assert.deepEqual(instaboxSizes(["instabox-1"], { "instabox-1": size }), { "instabox-1": size })
+  assert.throws(() => instaboxSizes(["instabox-1"], { "instabox-1": "huge" }), /meta.instaboxSizes\["instabox-1"\] is "huge"; it must be one of small, default, large, xlarge/)
+  assert.throws(() => instaboxSizes(["instabox-1"], { "instabox-3": "large" }), /meta.instaboxSizes names instabox-3, which meta.machines does not declare as an instabox/)
+  assert.throws(() => instaboxSizes(["Pro"], { Pro: "large" }), /meta.instaboxSizes names Pro, which meta.machines does not declare as an instabox/)
+})
+
+test("an invalid size or an undeclared name refuses the run before any bb call", async (t) => {
+  const f = setup(t)
+  const body = `return await agent("commit:one.txt", { machine: "instabox-1" })`
+  await assert.rejects(runWorkflow({ file: workflow(f, body, `["instabox-1"]`, { "instabox-1": "huge" }), fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed }), /must be one of small, default, large, xlarge/)
+  await assert.rejects(runWorkflow({ file: workflow(f, body, `["instabox-1"]`, { "instabox-2": "large" }), fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed }), /names instabox-2, which meta.machines does not declare/)
+  // Checked before the --fake refusal and before the instabox flags, so a fake validation run reports it.
+  await assert.rejects(runWorkflow({ file: workflow(f, body, `["instabox-1"]`, { "instabox-1": "huge" }), fake: true, quiet: true, overrides: { cwd: f.repo } }), /must be one of small/)
+  assert.deepEqual(bbCalls(f), [])
+})
+
+test("a name with no size passes no machine inputs; a sized name passes its size, recorded in the record file and events", async (t) => {
+  const f = setup(t)
+  const file = workflow(f, `return await parallel([
+    () => agent("commit:one.txt", { machine: "instabox-1" }),
+    () => agent("commit:two.txt", { machine: "instabox-2" }),
+  ])`, `["instabox-1", "instabox-2"]`, { "instabox-2": "large" })
+  const outcome = await runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed })
+  assert.equal(outcome.status, "completed", outcome.error)
+  assert.equal(machineInputs(spawnFor(f, "instabox-1")), undefined)
+  assert.deepEqual(machineInputs(spawnFor(f, "instabox-2")), { size: "large" })
+  // No xlarge, so no availability read.
+  assert.equal(bbCalls(f).filter((c) => c[0] === "plugin").length, 0)
+  assert.deepEqual(instaboxRecord(f, outcome.runId).sizes, { "instabox-1": null, "instabox-2": "large" })
+  const events = eventLog(f, outcome.runId)
+  assert.match(events, /instabox instabox-1: thread VM host_[0-9a-f]+ \(holder thr_[0-9a-f]+\), the project's default size/)
+  assert.match(events, /instabox instabox-2: thread VM host_[0-9a-f]+ \(holder thr_[0-9a-f]+\), size large/)
+})
+
+test("xlarge is checked with the thread-vm availability read: refused with no holder thread, or passed through", async (t) => {
+  const body = `return await agent("commit:one.txt", { machine: "instabox-1" })`
+  const refused = setup(t, { FAKE_BB_XLARGE_UNAVAILABLE: "xlarge requires an admitted InstaBox Team release with an xlarge snapshot" })
+  const outcome = await runWorkflow({ file: workflow(refused, body, `["instabox-1"]`, { "instabox-1": "xlarge" }), fake: false, quiet: true, overrides: { cwd: refused.repo }, instabox: allowed })
+  assert.equal(outcome.status, "failed")
+  assert.match(outcome.error!, /instabox-1 asks for size xlarge, which project proj_fake cannot create: xlarge requires an admitted InstaBox Team release/)
+  assert.deepEqual(spawns(refused), [])
+  assert.deepEqual(threads(refused), [])
+  assert.deepEqual(outcome.agentCounts, { done: 0, failed: 0, unfinished: 0, skipped: 0 })
+  const read = bbCalls(refused).find((c) => c[0] === "plugin")!
+  assert.deepEqual(read.slice(0, 5), ["plugin", "rpc", "call", "thread-vm", "availability"])
+
+  const ok = setup(t, { FAKE_BB_XLARGE_UNAVAILABLE: "" })
+  const passed = await runWorkflow({ file: workflow(ok, body, `["instabox-1"]`, { "instabox-1": "xlarge" }), fake: false, quiet: true, overrides: { cwd: ok.repo }, instabox: allowed })
+  assert.equal(passed.status, "completed", passed.error)
+  assert.deepEqual(machineInputs(spawnFor(ok, "instabox-1")), { size: "xlarge" })
+  assert.ok(threads(ok).every((h) => h.archivedAt !== null))
 })
 
 test("sign-in failures are told apart from quota, rate and overload failures", () => {

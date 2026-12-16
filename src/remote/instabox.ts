@@ -8,7 +8,7 @@
 import { execFile, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { once } from "node:events"
-import { closeSync, existsSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
@@ -31,6 +31,10 @@ const RESCAN_MS = 10 * 60_000
 const RESCAN_EVERY_MS = 30_000
 const PAGE = 200
 const MAX_PAGES = 50
+
+/** The thread-vm provider's machine sizes: 2c/4G, 4c/8G, 8c/16G and 16c/32G (xlarge: Team only). */
+export const INSTABOX_SIZES = ["small", "default", "large", "xlarge"] as const
+export type InstaboxSize = (typeof INSTABOX_SIZES)[number]
 
 /** What the run is allowed to create; set only by CLI flags, never by the environment. */
 export interface InstaboxOptions {
@@ -58,6 +62,8 @@ interface InstaboxRecord {
   names: string[]
   /** Declared name -> holder thread id, written as soon as each spawn returns. */
   threads: Record<string, string>
+  /** Declared name -> requested size; null: the project's default size. */
+  sizes: Record<string, InstaboxSize | null>
   /** Declared name -> keep-awake terminal id. */
   terminals: Record<string, string>
   archived: string[]
@@ -75,6 +81,25 @@ export function parseTtl(raw: string): number {
   const ms = Number(m[1]) * { s: 1000, m: 60_000, h: 3_600_000 }[m[2] as "s" | "m" | "h"]
   if (ms > MAX_TTL_MS) throw new Error(`--instabox-ttl ${raw} is over the 24h limit`)
   return ms
+}
+
+/**
+ * meta.instaboxSizes keyed by normalized name. Throws, before anything is created, on a name
+ * meta.machines does not declare as an instabox or a size the provider does not offer.
+ */
+export function instaboxSizes(machines: string[], raw: Record<string, string> | undefined): Record<string, InstaboxSize> {
+  const declared = new Set(machines.filter(isInstaboxName).map((n) => n.trim().toLowerCase()))
+  const sizes: Record<string, InstaboxSize> = {}
+  for (const [key, value] of Object.entries(raw ?? {})) {
+    const name = key.trim().toLowerCase()
+    if (!declared.has(name)) throw new MachineError(`meta.instaboxSizes names ${key.trim()}, which meta.machines does not declare as an instabox`)
+    if (!(INSTABOX_SIZES as readonly string[]).includes(value)) {
+      throw new MachineError(`meta.instaboxSizes["${key.trim()}"] is ${JSON.stringify(value)}; it must be one of ${INSTABOX_SIZES.join(", ")}`)
+    }
+    if (sizes[name] !== undefined && sizes[name] !== value) throw new MachineError(`meta.instaboxSizes gives ${name} two sizes`)
+    sizes[name] = value as InstaboxSize
+  }
+  return sizes
 }
 
 /** The declared instabox names. Throws, before anything is created, unless the run allows them all. */
@@ -100,7 +125,13 @@ export class Instaboxes {
   private record?: InstaboxRecord
   private started?: Promise<string[] | undefined>
 
-  constructor(private readonly runId: string, private readonly o: InstaboxOptions) {}
+  /** sizes: meta.instaboxSizes from instaboxSizes(); log: one line per VM created, for the run's events. */
+  constructor(
+    private readonly runId: string,
+    private readonly o: InstaboxOptions,
+    private readonly sizes: Record<string, InstaboxSize> = {},
+    private readonly log: (message: string) => void = () => {},
+  ) {}
 
   /**
    * Create, wake-lock and reach one thread VM per name by `deadline` (the run's TTL, armed by the
@@ -111,6 +142,7 @@ export class Instaboxes {
     this.started ??= this.start(sources, deadline, signal)
     const providers = await this.started
     this.record!.names.push(...names)
+    for (const name of names) this.record!.sizes[name] = this.sizes[name] ?? null
     writeRecord(this.runId, this.nonce, this.record!)
     const settled = await Promise.allSettled(names.map((name) => this.create(name, holder, providers, signal)))
     const problems = settled.flatMap((r, i) => r.status === "fulfilled" ? [] : [`instabox ${names[i]}: ${(r.reason as Error).message}`])
@@ -122,20 +154,42 @@ export class Instaboxes {
   private async start(sources: MachineSources, deadline: number, signal: AbortSignal): Promise<string[] | undefined> {
     const project = this.o.project ?? ((await bb(["status", "--json"], signal)) as { project?: { id?: string } })?.project?.id
     if (!project) throw new MachineError("instabox machines need a BB project: pass --instabox-project or run inside a BB project")
+    ensureRunDir(this.runId)
+    // xlarge needs an admitted Team release; the provider's read-only availability check says so
+    // before any holder thread exists.
+    const xlarge = Object.keys(this.sizes).filter((name) => this.sizes[name] === "xlarge")
+    if (xlarge.length > 0) await this.checkAvailable(project, "xlarge", xlarge, signal)
     // The VMs get the providers the machine table lists for thread VMs.
     const providers = loadMachineTable(sources.tablePath()).find((e) => e.hostId === "thread-vm")?.providers
-    ensureRunDir(this.runId)
     const parent = process.env.BB_THREAD_ID || undefined
-    this.record = { pid: process.pid, deadline, project, prefix: `omegacode-${this.runId}-${this.nonce}-`, ...(parent ? { parent } : {}), names: [], threads: {}, terminals: {}, archived: [] }
+    this.record = { pid: process.pid, deadline, project, prefix: `omegacode-${this.runId}-${this.nonce}-`, ...(parent ? { parent } : {}), names: [], sizes: {}, threads: {}, terminals: {}, archived: [] }
     writeRecord(this.runId, this.nonce, this.record)
     await startReaper(this.runId, this.nonce)
     return providers
   }
 
+  private async checkAvailable(project: string, size: InstaboxSize, names: string[], signal: AbortSignal): Promise<void> {
+    const input = join(runDir(this.runId), `instabox-${this.nonce}-availability.json`)
+    writeFileSync(input, JSON.stringify({ projectId: project, size }))
+    let answer: { available?: boolean; reason?: string | null }
+    try {
+      answer = (await bb(["plugin", "rpc", "call", "thread-vm", "availability", "--input-file", input, "--json"], signal)) as typeof answer
+    } catch (err) {
+      throw new MachineError(`cannot check that project ${project} can create size ${size} for ${names.join(", ")}: ${(err as Error).message}`)
+    } finally {
+      rmSync(input, { force: true })
+    }
+    if (answer?.available !== true) {
+      throw new MachineError(`${names.join(", ")} ${names.length === 1 ? "asks" : "ask"} for size ${size}, which project ${project} cannot create: ${answer?.reason ?? "the thread-vm availability check gave no reason"}`)
+    }
+  }
+
   private async create(name: string, holder: HolderRoute, providers: string[] | undefined, signal: AbortSignal): Promise<MachineEntry> {
     const record = this.record!
+    const size = this.sizes[name]
     const spawned = (await bb([
       "thread", "spawn", "--project", record.project, "--environment-provider", "boat-thread-vm-worktree",
+      ...(size ? ["--machine-inputs", JSON.stringify({ size })] : []),
       "--title", record.prefix + name, "--visibility", "hidden", "--parent-notifications", "off",
       ...(record.parent ? ["--parent-self"] : []),
       "--provider", holder.provider, "--model", holder.model,
@@ -185,6 +239,7 @@ export class Instaboxes {
       // reported below
     }
     if (term.exitCode !== 0 || !user || !dns) throw new Error(`cannot read the Tailscale name of ${hostId}: ${output.split("\n")[0] ?? ""}`)
+    this.log(`instabox ${name}: thread VM ${hostId} (holder ${threadId}), ${size ? `size ${size}` : "the project's default size"}`)
     return { hostId, label: name, ssh: `${user.trim()}@${dns}`, sshCommand: ["tailscale", "ssh"], ...(providers ? { providers } : {}) }
   }
 

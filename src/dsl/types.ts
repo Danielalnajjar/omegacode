@@ -165,6 +165,8 @@ interface MetaBase {
   whenToUse?: string
   /** Every machine an agent({ machine }) may name; all are checked before the first agent starts. */
   machines?: string[]
+  /** Size of each instabox VM named in machines; a name with none gets the project's default size. xlarge is Team-only. */
+  instaboxSizes?: Record<string, "small" | "default" | "large" | "xlarge">
 }
 
 export type Meta = MetaBase &

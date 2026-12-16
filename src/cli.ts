@@ -1098,6 +1098,8 @@ Usage:
       --instabox-max <N> --instabox-ttl <30m|1h|3600s>   allow up to N instabox-N machines (thread VMs this
                                            run creates and deletes); both required, TTL at most 24h
       --instabox-project <id>              BB project for those VMs (default: \`bb status\` project)
+                                           size per VM: meta.instaboxSizes, e.g. { "instabox-2": "large" }
+                                           (small|default|large|xlarge; none = project default; xlarge Team-only)
       --resume <runId>                     replay unchanged prefix, re-run the rest
       --fake                               run with a fake worker (no real agents)
       --json                               print {runId,status,url,result,error} as JSON (viewer still starts)

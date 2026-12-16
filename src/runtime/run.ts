@@ -31,7 +31,7 @@ import { resolveRunModes } from "./run-modes.js"
 import { planMachines } from "../remote/agent.js"
 import { sshTransport, type RemoteTransport } from "../remote/client.js"
 import { defaultMachineSources, MachineError, type MachinePlan, type MachineSources } from "../remote/machines.js"
-import { instaboxNames, Instaboxes, isInstaboxName, type HolderRoute, type InstaboxOptions } from "../remote/instabox.js"
+import { instaboxNames, Instaboxes, instaboxSizes, isInstaboxName, type HolderRoute, type InstaboxOptions, type InstaboxSize } from "../remote/instabox.js"
 
 export interface RunOverrides {
   provider?: ProviderId
@@ -105,7 +105,6 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   if (opts.runId && !isValidRunId(opts.runId)) throw new Error(`invalid runId: ${opts.runId}`)
   if (opts.resumeRunId && !isValidRunId(opts.resumeRunId)) throw new Error(`invalid resumeRunId: ${opts.resumeRunId}`)
   const runId = opts.resumeRunId ?? opts.runId ?? newRunId()
-  const instaboxes = new Instaboxes(runId, opts.instabox ?? {})
   const filePath = resolve(opts.file)
   let source: string
   let fileHash: string
@@ -113,6 +112,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   let defaults: RunDefaults
   let machines: MachinePlan
   let boxes: string[]
+  let sizes: Record<string, InstaboxSize>
   let holder: HolderRoute | undefined
   const sources = opts.machineSources ?? defaultMachineSources
   const remoteTransport = opts.remoteTransport ?? sshTransport
@@ -132,6 +132,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     // Every declared machine is checked before any agent starts (ADR 0003), on resume as well.
     // Instabox names are refused here unless allowed; their VMs are created once the run has started.
     const declared = parsed.meta.machines ?? []
+    sizes = instaboxSizes(declared, parsed.meta.instaboxSizes)
     boxes = instaboxNames(declared, opts.instabox)
     if (boxes.length > 0) {
       // BB needs a model for each VM's holder thread; a project may have none remembered for thread VMs.
@@ -204,6 +205,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   const listeners: EventListener[] = [renderer.handle, countAgent]
   if (opts.onEvent) listeners.push(opts.onEvent)
   const events = new FileEventSink(runId, { listeners })
+  const instaboxes = new Instaboxes(runId, opts.instabox ?? {}, sizes, (message) => events.emit({ type: "log", message }))
 
   const factory = new DefaultWorkerFactory({
     fake: modes.fake,

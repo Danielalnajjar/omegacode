@@ -263,6 +263,45 @@ Needs: the run reaches BB (inside a BB thread, where `bb machine list` works), C
 
 **Instabox machines.** A name `instabox-1` … `instabox-999` in `meta.machines` is a fresh BB thread VM this run creates and releases, used with `agent(p, { machine: "instabox-1" })` like any machine. It is off unless the run allows it: `omegacode run wf.js --instabox-max 2 --instabox-ttl 1h` (both required, TTL at most 24h; `--instabox-project <id>` picks the BB project, default `bb status`'s). The run also needs a default provider (`codex` or `claude-code`) and model, from `--provider` and `--model` or `meta.defaultProvider`/`defaultModel`, because BB needs a model for each VM's holder thread. It refuses before any `bb` call when either flag or that model is missing, when more instabox names are declared than `--instabox-max`, in a `--fake` run, in a nested run (an agent's own `omegacode run`, marked by `OMEGACODE_CHILD` or `OMEGACODE_BB_ORIGIN`), on a remote turn, and inside a thread VM; the flags are never read from the environment. Each VM is a hidden holder thread on `boat-thread-vm-worktree`; its one turn ("Reply with the single word OK.") only gives the thread work, so a failed turn is logged and the sign-in check below decides whether agents can run there. The run keeps the VM awake with a `sleep` machine terminal until 5 minutes past the TTL (salvage time), reaches it with `tailscale ssh`, and archives the holder threads when it ends; a detached reaper does the same if the run's process is killed, or 5 minutes past the TTL if it is still alive. The TTL runs from the start of provisioning; at the TTL the run stops (`interrupted`). The VM needs the run's OmegaCode build installed, as any machine does.
 
+**Instabox layouts and sizes.** Each `agent()` on an instabox gets its own isolated checkout and branch, as on any machine, so agents sharing one VM never share a working tree. Three layouts:
+
+- *Shared*: several agents name one instabox (`machines: ["instabox-1"]`, every agent `machine: "instabox-1"`). One VM, one sign-in check per route, agents in parallel on it.
+- *Dedicated*: one name per agent (`instabox-1`, `instabox-2`, …), one VM each; `--instabox-max` must cover every name.
+- *Mixed*: instaboxes beside local agents (no `machine`) and named machines (`"WSL"`, `"Pro"`), all declared in `meta.machines`.
+
+```js
+export const meta = {
+  name: "mixed-fanout", description: "local, WSL and two instaboxes",
+  machines: ["WSL", "instabox-1", "instabox-2"],
+  instaboxSizes: { "instabox-2": "large" },
+}
+const [a, b, c, d] = await parallel([
+  () => agent("Fix lint in pkg/a", { worktree: "fix-a" }),             // local
+  () => agent("Fix lint in pkg/b", { machine: "WSL", worktree: "fix-b" }),
+  () => agent("Run the slow suite", { machine: "instabox-1" }),        // project default size
+  () => agent("Build and profile", { machine: "instabox-2" }),         // large
+])
+return { a, b, c, d }
+```
+Run it with `omegacode run mixed.workflow.js --provider codex --model models.terra --instabox-max 2 --instabox-ttl 2h` (the holder threads need that default provider and model).
+
+*Sizing.* `meta.instaboxSizes` maps an instabox name to one of the thread-VM provider's sizes. A name with no size passes no size, so its VM gets the BB project's default (on InstaBox, `small` once the selected release has its small boot proof). `omegacode validate` and the run refuse, before any `bb` call, a key that `meta.machines` does not declare as an instabox and a size not in the table. Each VM's size is written to the attempt's `instabox-<nonce>.json` record (`sizes`, `null` for the default) and, once the VM is ready, logged in the run's events. The size reaches BB as `--machine-inputs '{"size":"large"}'` on the holder spawn (the environment provider's own inputs take no size).
+
+| Size | vCPU / memory | Note |
+| --- | --- | --- |
+| `small` | 2 / 4 GiB | InstaBox project default (after a small boot proof) |
+| `default` | 4 / 8 GiB | |
+| `large` | 8 / 16 GiB | |
+| `xlarge` | 16 / 32 GiB | Team release only |
+
+Size adds cost per hour of the TTL, so ask for more than the default only when an agent needs it. For `xlarge` the run first asks the thread-vm plugin's read-only `availability` check for the project; if it answers unavailable (no admitted Team release with an `xlarge` snapshot, or the compute floor fails), that VM's holder thread is never spawned and the run fails. A fresh run checks before any agent starts. A resume creates each VM only when a non-replayed agent needs it, so it checks then, and only for the VMs it creates; agents already running are stopped, as for any VM that cannot be created.
+
+*Limits.* At most `--instabox-max` VMs; `--instabox-ttl` of at most 24h, counted from the start of provisioning; top-level runs only (not nested, remote or inside a thread VM); never in a `--fake` run.
+
+*Provider caveats.* Codex agents could not `git commit` inside the VM in the live run, so their work comes back as the labelled snapshot commit, not their own commits. Claude Code on an instabox needs a `claudeProfile` on the call, resolved as `omega-launch` does (`bb subscription resolve-omega`); the VM has no default Claude login. `xlarge` is Team-only.
+
+*Proof.* Live-proven: only run `wf_43281f59b38f`, one local agent plus one `small` `instabox-1` with one agent on it. Fake-tested only (fake `bb` and `tailscale ssh`): the shared and dedicated layouts, several agents on one VM, every `instaboxSizes` path (default unchanged, a size passed through, the size and name refusals, the `xlarge` refusal and pass-through, a resume that replays an `xlarge` VM's agents without the check), resume, the TTL and the reaper. A mixed run with a named machine, any size other than the default, and Claude Code on a VM are not live-proven.
+
 **Sign-in check.** Before any agent starts (before it is queued, takes a concurrency slot, is journaled or gets a checkout), the run makes one tiny real call per route (provider, model, `claudeProfile`, machine): "Reply with OK", in a scratch directory, retried once on a retryable error. Agents in a fan-out wait until every route their siblings named has been checked. If it fails for a sign-in reason (a missing or expired login, a refresh token, 401/unauthorized, `auth_required`), the whole run stops with `errorCode: "signin_failed"` naming the route, the machine and the provider's first error line, instead of failing every agent in turn. This includes panel workflows such as `cross-family-review`: a family whose login has expired stops the run instead of falling back to another family. Any other failure (quota, rate limit, overload, 402, anything unrecognised) does not stop the run: the agents meet it under their normal error handling, so panel fallbacks keep working. The check carries only the route's provider, model, effort, `claudeProfile`, sandbox and approval; on another machine, Crew's provider hold is checked there before the call. `--fake` runs make no check; a fully cached resume makes none either.
 
 ## Resume

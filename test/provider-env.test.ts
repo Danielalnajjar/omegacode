@@ -246,7 +246,8 @@ test("Crew scope travels through the worker process to a nested workflow without
   setTestEnv(t, { PATH: process.env.PATH, HOME: dir, RECORD: record, OMEGACODE_HOME: dir, ...crew.env })
   writeFakeBin(bin, "1.16.2", JSON.stringify({ type: "text", part: { text: "ok" } }))
   writeFileSync(file, 'export const meta = { name: "outer", description: "outer" }\nreturn await agent("outer", {provider:"opencode", model:"other", sandbox:"danger-full-access"})')
-  const outer = await runWorkflow({ file, quiet: true, overrides: { opencodeBin: bin } })
+  // The fake records its one launch, so the sign-in check (a second launch) is off.
+  const outer = await runWorkflow({ file, quiet: true, overrides: { opencodeBin: bin }, signinChecks: false })
   assert.equal(outer.status, "completed", outer.error)
   const { env } = JSON.parse(readFileSync(record, "utf8")) as Launch
   assert.deepEqual(JSON.parse(env.OMEGACODE_BB_ORIGIN!), { threadIds: ["thr_original"], crewIds: ["w-1001"] })

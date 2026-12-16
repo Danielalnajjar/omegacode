@@ -639,7 +639,8 @@ test("remote runner rechecks carried scope after transfer and returns new crew I
     crew.set("far")
     setTestEnv(t, { PATH: process.env.PATH, HOME: f.root, OMEGACODE_HOME: process.env.OMEGACODE_HOME, ...crew.env })
     const file = workflow(f, 'return await agent("remote", { machine:"Far", provider:"codex", model:"gemini-4-carbon" })')
-    const run = (resumeRunId?: string) => runWorkflow({ file, quiet: true, resumeRunId, overrides: { cwd: f.repo }, remoteTransport: f.transport, machineSources: f.sources })
+    // This test is about the carried-scope recheck; the per-route sign-in check is off so it never races it.
+    const run = (resumeRunId?: string) => runWorkflow({ file, quiet: true, resumeRunId, overrides: { cwd: f.repo }, remoteTransport: f.transport, machineSources: f.sources, signinChecks: false })
     const held = await run()
     assert.equal(held.errorCode, "provider_held", held.error)
     assert.deepEqual(calls(f), [])

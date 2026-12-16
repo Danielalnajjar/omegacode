@@ -14,6 +14,8 @@ import { instaboxNames, instaboxSizes, parseTtl } from "../src/remote/instabox.t
 import { setTestEnv } from "./test-env.ts"
 import { signinFailure } from "../src/runtime/preflight.ts"
 import { AgentError } from "../src/worker/index.ts"
+// These tests also run on thread VMs, where a top-level instabox run is refused.
+import "./fixtures/not-thread-vm.mjs"
 
 const here = dirname(fileURLToPath(import.meta.url))
 const register = join(here, "register.mjs")
@@ -38,14 +40,7 @@ function git(cwd: string, args: string[]): string {
   return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t.t", "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8" }).trim()
 }
 
-/** These tests also run on thread VMs, where a top-level instabox run is refused. */
-function hideThreadVm(t: TestContext): void {
-  const exists = fs.existsSync
-  t.mock.method(fs, "existsSync", (path: fs.PathLike) => path !== "/etc/thread-vm/base-verified" && exists(path))
-}
-
 function setup(t: TestContext, env: Record<string, string> = {}): Fixture {
-  hideThreadVm(t)
   const root = mkdtempSync(join(tmpdir(), "omega-instabox-"))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const repo = join(root, "repo")
@@ -97,8 +92,7 @@ function vmLog(thread: FakeThread, name: "calls.log" | "signin.log"): string[] {
 const spawns = (f: Fixture) => bbCalls(f).filter((c) => c[0] === "thread" && c[1] === "spawn")
 const allowed = { max: 2, ttlMs: 600_000 }
 
-test("instabox names are refused unless both flags allow them, and count once per name", (t) => {
-  hideThreadVm(t)
+test("instabox names are refused unless both flags allow them, and count once per name", () => {
   assert.deepEqual(instaboxNames(["Far", "Pro"]), [])
   assert.throws(() => instaboxNames(["instabox-1"]), /needs both --instabox-max and --instabox-ttl/)
   assert.throws(() => instaboxNames(["instabox-1"], { max: 1 }), /needs both/)

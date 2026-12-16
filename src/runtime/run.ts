@@ -275,6 +275,40 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   const allFreshAgentsFailed = () => opts.resumeRunId !== undefined && !sawProviderProgress
     && [...agentStates.values()].includes("failed")
   const restartFailure = "All fresh agents failed on resume without any provider progress; inspect the agent errors."
+  let deadline: number | undefined
+  const provisionBoxes = async (names: string[]): Promise<void> => {
+    // The TTL runs from the start of the first provisioning, so a slow VM cannot outlive it.
+    if (deadline === undefined) {
+      deadline = Date.now() + opts.instabox!.ttlMs!
+      ttlTimer = setTimeout(() => {
+        ttlExpired = true
+        ac.abort()
+      }, deadline - Date.now())
+    }
+    const created = await instaboxes.provision(names, sources, holder!, deadline, ac.signal)
+    machines.extend(await planMachines(names, remoteTransport, sources, created))
+  }
+  // A resume creates each VM only when an agent that is not replayed from the journal needs it.
+  const deferred = new Map<string, Promise<void>>()
+  let machineFailure: string | undefined
+  const deferredMachines = opts.resumeRunId !== undefined && boxes.length > 0 ? {
+    names: boxes,
+    provision: (name: string): Promise<void> => {
+      let created = deferred.get(name)
+      if (!created) {
+        created = provisionBoxes([name]).catch((err: unknown) => {
+          // The run fails even when the body never awaits the agent, as a fresh run fails up front.
+          if (!ac.signal.aborted) {
+            machineFailure = errorMessage(err)
+            ac.abort()
+          }
+          throw err
+        })
+        deferred.set(name, created)
+      }
+      return created
+    },
+  } : undefined
   const runtime = new Runtime({
     gate, runId, defaults, factory, journal, loaded, events, args: opts.args, seed, baseTimeMs, signal: ac.signal, declaredPhases: parsed.meta.phases,
     observeStartCriticalAgent: opts.resumeRunId === undefined ? (agent) => {
@@ -291,6 +325,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     },
     onProviderProgress: noteProviderProgress,
     machines,
+    deferredMachines,
     signinChecks: !modes.fake && opts.signinChecks !== false,
     onSigninFailure: (message) => {
       if (ac.signal.aborted) return
@@ -300,17 +335,10 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     remote: { transport: remoteTransport, fake: modes.fake, claudeModel: opts.overrides?.claudeModel ?? (defaults.provider === "claude-code" ? defaults.model : undefined) },
   })
   try {
-    if (boxes.length > 0) {
+    if (boxes.length > 0 && !deferredMachines) {
       // Nothing is created for a body that cannot compile.
       compileWorkflowBody(parsed.body, filePath)
-      // The TTL runs from the start of provisioning, so a slow VM cannot outlive it.
-      const deadline = Date.now() + opts.instabox!.ttlMs!
-      ttlTimer = setTimeout(() => {
-        ttlExpired = true
-        ac.abort()
-      }, deadline - Date.now())
-      const created = await instaboxes.provision(boxes, sources, holder!, deadline, ac.signal)
-      machines.extend(await planMachines(boxes, remoteTransport, sources, created))
+      await provisionBoxes(boxes)
     }
     // The abort signal MUST reach the sandbox (M13 wiring): the vm timeout bounds only synchronous
     // execution, so without it `await new Promise(() => {})` in a workflow body would hang this
@@ -345,6 +373,10 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       errorCode = "signin_failed"
     } else if (ttlExpired) {
       error = `the instabox TTL (--instabox-ttl) ran out; the run was stopped and its thread VMs released`
+    } else if (machineFailure !== undefined) {
+      status = "failed"
+      result = undefined
+      error = machineFailure
     } else if (runtime.hold && !ac.signal.aborted) {
       status = "failed"
       result = undefined

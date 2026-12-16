@@ -3,5 +3,13 @@
 if (process.argv[1]?.endsWith(".test.ts")) {
   for (const key of ["BB_THREAD_ID", "BB_THREAD_STORAGE", "BB_PROJECT_ID", "BB_ENVIRONMENT_ID", "OMEGACODE_BB_ORIGIN", "OMEGACODE_CHILD", "OMEGACODE_REMOTE_RUNNER"]) delete process.env[key]
 }
+// Tests spawn `node` and `git` by name under a temp HOME. A mise shim then resolves its config
+// against that HOME and fails on a host whose global mise config is untrusted. Resolve both tools
+// without shims: the running node's own directory first, shim directories dropped.
+{
+  const { dirname, delimiter } = await import("node:path")
+  const kept = (process.env.PATH ?? "").split(delimiter).filter(dir => dir && !/[\\/]mise[\\/]shims$/.test(dir))
+  process.env.PATH = [dirname(process.execPath), ...kept].join(delimiter)
+}
 process.env.TSX_DISABLE_CACHE = "1"
 await import("tsx")

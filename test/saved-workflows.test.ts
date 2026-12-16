@@ -1218,6 +1218,17 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       }),
       /all challengers failed/,
     )
+
+    // A default challenger that cannot start (no agy on this host) gives its seat to the next family.
+    const fallback = await runBuiltinStubbed("premise-check", { plan: "p" }, (_prompt, opts) => {
+      if (opts?.provider === "acp-antigravity") throw new Error("spawn agy ENOENT")
+      return { verdict: "sound", summary: "s", challengedPremises: [], missingConstraints: [], alternatives: [] }
+    })
+    assert.equal((fallback.result as { verdict: string }).verdict, "sound")
+    const providers = fallback.calls.map((call) => call.opts?.provider)
+    assert.deepEqual(providers.slice(0, 2), ["acp-antigravity", "acp-antigravity"])
+    assert.equal(providers.length, 3)
+    assert.ok(fallback.logs.some((line) => line.startsWith("falling back on ")))
   })
 })
 

@@ -465,6 +465,52 @@ test("profile and ordinary SDK calls each receive their own environment", async 
   assert.equal(calls[2]!.options.pathToClaudeCodeExecutable, undefined)
 })
 
+test("an agent that names no profile runs on the picked profile unless it inherits a Claude login", async t => {
+  setTestEnv(t, { ORDINARY: "kept" })
+  const resolver = async (profileId: string) => ({
+    profileId, label: profileId.toUpperCase(), configDir: `/profiles/${profileId}`, claudeCodeExecutable: `/launchers/claude-${profileId}`,
+  })
+  const calls: QueryCall[] = []
+  let picks = 0
+  const picked = new ClaudeWorker({
+    queryFn: scripted([resultMsg(), resultMsg()], calls),
+    baseEnv: { ORDINARY: "kept" },
+    profileResolver: resolver,
+    profilePicker: async () => { picks += 1; return "p" },
+  })
+  const context = ctx()
+  await picked.runAgent(spec({ prompt: "one" }), context)
+  await picked.runAgent(spec({ prompt: "two" }), context)
+  assert.equal(picks, 1)
+  assert.equal(calls[0]!.options.env?.CLAUDE_CONFIG_DIR, "/profiles/p")
+  assert.equal(calls[1]!.options.env?.CLAUDE_CONFIG_DIR, "/profiles/p")
+  assert.deepEqual(context.events.filter((event) => event.kind === "claude-profile"), [
+    { kind: "claude-profile", label: "P" }, { kind: "claude-profile", label: "P" },
+  ])
+
+  for (const baseEnv of [{ CLAUDE_CONFIG_DIR: "/inherited" }, { CLAUDE_CODE_OAUTH_TOKEN: "set" }]) {
+    const inheritedCalls: QueryCall[] = []
+    const inherited = new ClaudeWorker({
+      queryFn: scripted([resultMsg()], inheritedCalls),
+      baseEnv,
+      profileResolver: resolver,
+      profilePicker: async () => assert.fail("an inherited login is not replaced"),
+    })
+    await inherited.runAgent(spec(), ctx())
+    assert.deepEqual(inheritedCalls[0]!.options.env, { ...DEFAULT_CLAUDE_WORKER_ENV, ORDINARY: "kept" })
+  }
+
+  const hostOnlyCalls: QueryCall[] = []
+  const hostOnly = new ClaudeWorker({
+    queryFn: scripted([resultMsg()], hostOnlyCalls),
+    baseEnv: {},
+    profileResolver: resolver,
+    profilePicker: async () => null,
+  })
+  await hostOnly.runAgent(spec(), ctx())
+  assert.deepEqual(hostOnlyCalls[0]!.options.env, { ...DEFAULT_CLAUDE_WORKER_ENV, ORDINARY: "kept" })
+})
+
 test("an explicit worker executable overrides the selected profile launcher without changing its environment", async () => {
   const calls: QueryCall[] = []
   const worker = new ClaudeWorker({

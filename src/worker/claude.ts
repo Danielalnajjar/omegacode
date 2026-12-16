@@ -15,7 +15,7 @@ import { addUsage, emptyUsage, type AgentResult, type AgentSpec, type AgentUsage
 import type { PreparedAgentCall, Worker, WorkerContext } from "./index.js"
 import { AgentError, AgentInterrupted } from "./index.js"
 import { isolatedClaudeOptions, loadClaudeIsolation } from "./claude-isolation.js"
-import { prepareClaudeProfile, resolveClaudeProfile, type ClaudeProfileResolver, type OmegaProfile } from "./claude-profile.js"
+import { claudeAuthOverride, prepareClaudeProfile, resolveClaudeProfile, type ClaudeProfilePicker, type ClaudeProfileResolver, type OmegaProfile } from "./claude-profile.js"
 import { DEFAULT_STALL_TIMEOUT_MS } from "./subprocess-jsonl.js"
 import { assertValidSchema, toClaudeOutputFormat } from "./schema.js"
 
@@ -70,6 +70,8 @@ export interface ClaudeWorkerOpts {
   /** Test seam: replaces the SDK's query(). Production (the factory) never sets this. */
   queryFn?: QueryFn
   profileResolver?: ClaudeProfileResolver
+  /** Chooses a profile for an agent that names none; without it such an agent uses the inherited Claude login. */
+  profilePicker?: ClaudeProfilePicker
   /** Test seam for inherited auth and call-local environment isolation. */
   baseEnv?: NodeJS.ProcessEnv
   /** No-message watchdog for each SDK stream wait; 0 disables it. */
@@ -119,6 +121,8 @@ export class ClaudeWorker implements Worker {
   // bound to the worker's lifetime rather than to the first lane, so one lane's abort cannot fail
   // the others; a failed resolution is dropped so a later lane resolves again.
   private readonly profiles = new Map<string, Promise<OmegaProfile>>()
+  // One pick per run for agents that name no profile, so every such lane uses the same account.
+  private picked?: Promise<string | null>
   private readonly lifetime = new AbortController()
   constructor(private readonly opts: ClaudeWorkerOpts = {}) {}
 
@@ -129,8 +133,20 @@ export class ClaudeWorker implements Worker {
     return (attemptSpec, attemptContext) => this.runAgentWithEnv(attemptSpec, attemptContext, prepared.env)
   }
 
+  // An agent that names no profile and inherits no Claude login or credential uses the profile Subscription Picker
+  // chooses, as BB's own Claude threads do; a host's default ~/.claude login is often absent (thread VMs) or stale.
   async runAgent(spec: AgentSpec, ctx: WorkerContext): Promise<AgentResult> {
-    return this.runAgentWithEnv(spec, ctx)
+    const env = this.opts.baseEnv ?? process.env
+    const picker = this.opts.profilePicker
+    if (!picker || env.CLAUDE_CONFIG_DIR?.trim() || claudeAuthOverride(env)) return this.runAgentWithEnv(spec, ctx)
+    if (!this.picked) {
+      const picking = picker(this.lifetime.signal)
+      picking.catch(() => { if (this.picked === picking) this.picked = undefined })
+      this.picked = picking
+    }
+    const profileId = await this.picked
+    if (!profileId) return this.runAgentWithEnv(spec, ctx)
+    return (await this.prepareAgentCall({ ...spec, claudeProfile: profileId }, ctx))(spec, ctx)
   }
 
   private resolveProfile(profileId: string, signal: AbortSignal): Promise<OmegaProfile> {

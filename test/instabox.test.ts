@@ -427,6 +427,18 @@ test("a resume spawns no holder while a concurrent xlarge check is refused", asy
   assert.equal(spawns(f).length, before)
 })
 
+test("an xlarge run whose BB project cannot be read fails cleanly", async (t) => {
+  // FAKE_BB_VM_HOST makes `bb status` answer as a VM, with no project.
+  const f = setup(t, { FAKE_BB_VM_HOST: "host_vm" })
+  const file = workflow(f, `return await agent("commit:one.txt", { machine: "instabox-1" })`, `["instabox-1"]`, { "instabox-1": "xlarge" })
+  const outcome = await runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed })
+  assert.equal(outcome.status, "failed")
+  assert.match(outcome.error!, /instabox machines need a BB project/)
+  // Let any stray rejection surface before the test ends.
+  await new Promise((r) => setImmediate(r))
+  assert.deepEqual(spawns(f), [])
+})
+
 test("sign-in failures are told apart from quota, rate and overload failures", () => {
   const err = (code: string, message: string) => new AgentError({ provider: "claude-code", code, message })
   for (const e of [

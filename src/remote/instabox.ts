@@ -147,7 +147,8 @@ export class Instaboxes {
     // that replays an xlarge VM's agents does not ask. The check is registered before the first
     // await, so a concurrent provision of another name waits for it too and spawns nothing on refusal.
     const xlarge = names.filter((name) => this.sizes[name] === "xlarge")
-    if (xlarge.length > 0) this.checks.push(projectP.then((project) => this.checkAvailable(project, "xlarge", xlarge, signal)))
+    // A project lookup failure is reported by `await projectP` below, not by this check.
+    if (xlarge.length > 0) this.checks.push(projectP.then((project) => this.checkAvailable(project, "xlarge", xlarge, signal), () => {}))
     const project = await projectP
     await Promise.all(this.checks)
     this.started ??= this.start(project, sources, deadline, signal)

@@ -149,7 +149,8 @@ describe("Phase 3 saved builtins", () => {
     const out = two.result as { target: string; reviewers: Array<{ provider: string }>; verdict: string }
     assert.equal(out.target, "main..HEAD")
     assert.equal(out.reviewers.length, 2)
-    assert.equal(out.verdict, "approve")
+    // The schema fake pairs an approve vote with an introduced critical finding.
+    assert.equal(out.verdict, "needs-changes")
 
     // Excluding 2 of the 3 automatic families with count=2 fails visibly (no automatic 4th family).
     const tooFew = await runBuiltinFake("cross-family-review", {
@@ -959,6 +960,71 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       assert.deepEqual((await run(runId)).fresh, [])
     })
   }
+
+  test("cross-family-review blocks only confirmed introduced or newly reached high/critical defects", async () => {
+    const introduced = { file: "a.ts", title: "bad input", why: "new caller reaches the bad path", severity: "high", origin: "introduced" }
+    const existing = { ...introduced, origin: "pre-existing", why: "already reachable", baseEvidence: "abc123:a.ts:1 has the same caller and failure" }
+    for (const count of [1, 2]) {
+      for (const [finding, expected] of [
+        [introduced, "needs-changes"],
+        [{ ...introduced, severity: "critical" }, "needs-changes"],
+        [{ ...introduced, severity: "medium" }, "comment"],
+        [existing, "comment"],
+      ] as const) {
+        const { result, calls } = await runBuiltinStubbed("cross-family-review", { count }, (_, opts) => {
+          // A contradictory model vote must not override the retained findings.
+          const verdict = expected === "comment" ? "needs-changes" : "approve"
+          return opts?.phase === "Review"
+            ? { ...READ, assessment: "reviewed", verdict, findings: [finding] }
+            : { report: "merged", verdict, findings: [{ ...finding, foundBy: ["A"] }] }
+        })
+        for (const { prompt, opts } of calls) {
+          const schema = opts?.schema as { properties: { findings: { items: { required: string[]; properties: Record<string, { enum?: string[] }> } } } }
+          const item = schema.properties.findings.items
+          assert.ok(item.required.includes("origin"))
+          assert.deepEqual(Array.from(item.properties.origin!.enum!), ["introduced", "pre-existing"])
+          assert.ok(item.properties.baseEvidence)
+          assert.match(prompt, /newly reached/)
+          assert.match(prompt, /base commit/)
+          assert.match(prompt, /non-blocking notes/)
+        }
+        const review = result as { verdict: string; findings: typeof existing[]; report: string }
+        assert.equal(review.verdict, expected)
+        if (finding.origin === "pre-existing") {
+          assert.equal(review.findings[0]?.baseEvidence, existing.baseEvidence)
+          assert.match(review.report, /non-blocking note.*abc123/)
+        }
+      }
+    }
+    const { result } = await runBuiltinStubbed("cross-family-review", {}, (_, opts) =>
+      opts?.phase === "Review"
+        ? { ...READ, assessment: "suspected", verdict: "needs-changes", findings: [introduced] }
+        : { report: "dropped false positive", verdict: "approve", findings: [] })
+    assert.equal((result as { verdict: string }).verdict, "approve")
+
+    for (const count of [1, 2]) {
+      for (const [kind, finding] of [
+        ["diff", { ...introduced, origin: "pre-existing" }],
+        ["diff", { ...existing, baseEvidence: " " }],
+        ["path", existing],
+      ] as const) {
+        const { result } = await runBuiltinStubbed(
+          "cross-family-review",
+          { count, target: kind === "path" ? "a.ts" : "HEAD~1..HEAD" },
+          (_, opts) => opts?.phase === "Review"
+            ? { ...READ, assessment: "reviewed", verdict: "comment", findings: [finding] }
+            : { report: "merged", verdict: "comment", findings: [{ ...finding, foundBy: ["A"] }] },
+          async () => ({ ...STUB_CHANGE, kind }),
+        )
+        const review = result as { verdict: string; reviewers: { verdict: string }[]; findings: typeof existing[]; report: string }
+        for (const reviewer of review.reviewers) assert.equal(reviewer.verdict, "needs-changes")
+        assert.equal(review.verdict, "needs-changes")
+        assert.equal(review.findings[0]?.origin, "introduced")
+        assert.ok(!Object.hasOwn(review.findings[0]!, "baseEvidence"))
+        assert.doesNotMatch(review.report, /non-blocking note/)
+      }
+    }
+  })
 
   test("cross-family-review gives every reviewer the real diff and requires a read attestation", async () => {
     const targets: Array<string | undefined> = []

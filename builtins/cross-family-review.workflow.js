@@ -238,6 +238,49 @@ if (!changedPaths.length || changedPaths.length !== change.fileCount) {
   throw new Error("cross-family-review: missing or incomplete file list for the change")
 }
 
+const findingFields = {
+  file: { type: "string" },
+  line: { type: "number" },
+  title: { type: "string" },
+  why: { type: "string" },
+  severity: { type: "string", enum: ["critical", "high", "medium", "low"] },
+  origin: { type: "string", enum: ["introduced", "pre-existing"] },
+  baseEvidence: { type: "string" },
+}
+const requiredFields = ["file", "title", "why", "severity", "origin"]
+
+const originRule = change.kind === "path"
+  ? "This standalone path has no comparison base. Treat in-scope defects as introduced."
+  : "Mark origin introduced for defects introduced or newly reached by this change, even in unchanged code. " +
+    "Explain the new trigger in why. For pre-existing defects, verify the same behavior was already reachable " +
+    "in the comparison base and cite the base commit, path and unchanged behavior in baseEvidence " +
+    "(use git show <base>:<path> as needed). An unchanged line alone does not prove unchanged reachability. " +
+    "Include concrete pre-existing defects you see in changed files as non-blocking notes."
+const verdictRule = "Use needs-changes only for confirmed introduced high or critical findings; " +
+  "comment for non-blocking findings, approve if clean."
+
+const normalizeFinding = (finding) => {
+  if (change.kind !== "path" && finding.origin === "pre-existing" && finding.baseEvidence?.trim()) {
+    return finding
+  }
+  const { baseEvidence, ...rest } = finding
+  return { ...rest, origin: "introduced" }
+}
+
+// Only confirmed findings belong in the final list. Votes alone cannot block a change.
+const reviewVerdict = (findings, proposed) => {
+  if (findings.some((f) => f.origin === "introduced" && (f.severity === "high" || f.severity === "critical"))) {
+    return "needs-changes"
+  }
+  return findings.length || proposed !== "approve" ? "comment" : "approve"
+}
+
+const formatFinding = (f) => {
+  const note = f.origin === "pre-existing" ? " (non-blocking note)" : ""
+  const base = f.origin === "pre-existing" ? " Base: " + f.baseEvidence : ""
+  return `- [${f.severity}, ${f.origin}]${note} ${f.file}${f.line ? `:${f.line}` : ""} — ${f.title}: ${f.why}${base}`
+}
+
 const REVIEW_SCHEMA = {
   type: "object",
   required: ["verdict", "assessment", "findings", "diffRead", "filesRead"],
@@ -251,14 +294,8 @@ const REVIEW_SCHEMA = {
       type: "array",
       items: {
         type: "object",
-        required: ["file", "title", "why", "severity"],
-        properties: {
-          file: { type: "string" },
-          line: { type: "number" },
-          title: { type: "string" },
-          why: { type: "string" },
-          severity: { type: "string", enum: ["critical", "high", "medium", "low"] },
-        },
+        required: requiredFields,
+        properties: findingFields,
       },
     },
   },
@@ -298,6 +335,7 @@ const reviewPrompt =
   "it, a short title, why it is a real problem, and a severity (critical|high|medium|low). Only " +
   "report issues you can point to in the code — no speculation, no style nits. Also give an " +
   "overall assessment (2-4 sentences) and verdict (approve|needs-changes|comment).\n\n" +
+  originRule + " Confirm each finding against the code before reporting it. " + verdictRule + "\n\n" +
   "Also attest what you read. Set diffRead to \"read\" only if you read the entire change above, and list " +
   "in filesRead every file you examined using its repository-relative path (use the new path for renames). " +
   "If you could not read it (no file access, missing file, " +
@@ -376,7 +414,7 @@ while (reviews.length < targetCount) {
         verdict: res.verdict,
         assessment: res.assessment,
         unreadable: unreadableReason(res),
-        findings: (res.findings || []).slice(0, maxFindings),
+        findings: (res.findings || []).slice(0, maxFindings).map(normalizeFinding),
       })),
     ),
   )
@@ -389,7 +427,7 @@ while (reviews.length < targetCount) {
     )
   }
   for (const [i, r] of wave.entries()) {
-    if (r) reviews.push(r)
+    if (r) reviews.push({ ...r, verdict: reviewVerdict(r.findings, r.verdict) })
     else failed.add(batch[i].name)
   }
 }
@@ -411,7 +449,7 @@ if (reviews.length === 1) {
     findings.length === 0
       ? "No findings reported."
       : findings
-          .map((f) => `- [${f.severity}] ${f.file}${f.line ? `:${f.line}` : ""} — ${f.title}: ${f.why}`)
+          .map(formatFinding)
           .join("\n")
   const report =
     `Single-family review by ${only.reviewer} (${only.provider}/${only.model}) — verdict: ${only.verdict}.\n\n` +
@@ -445,13 +483,9 @@ const SYNTHESIS_SCHEMA = {
       type: "array",
       items: {
         type: "object",
-        required: ["file", "title", "why", "severity", "foundBy"],
+        required: [...requiredFields, "foundBy"],
         properties: {
-          file: { type: "string" },
-          line: { type: "number" },
-          title: { type: "string" },
-          why: { type: "string" },
-          severity: { type: "string", enum: ["critical", "high", "medium", "low"] },
+          ...findingFields,
           foundBy: { type: "array", items: { type: "string", enum: reviews.map((r) => r.reviewer) } },
         },
       },
@@ -469,8 +503,9 @@ const synthesize = (synthSource) => agent(
     `2. Keep findings only one reviewer caught, attributed via foundBy. Spot-check dubious ones ` +
     `against the actual code and drop clear false positives (mention dropped ones in report).\n` +
     `3. Call out material disagreements between reviewers explicitly.\n` +
-    `4. Return verdict: "needs-changes" if any confirmed/critical/high issue stands or consensus is ` +
-    `against merging; "approve" if clean; otherwise "comment".\n\n` +
+    `4. Confirm each retained finding and its origin against the code for ${change.label}. ${originRule} ` +
+    `Keep only confirmed findings in findings; discuss unconfirmed ones in report. Retain pre-existing ` +
+    `findings with base evidence; the workflow appends them as non-blocking notes to your report. ${verdictRule}\n\n` +
     `Reviews (JSON):\n${JSON.stringify(
       reviews.map((r) => ({ reviewer: r.reviewer, verdict: r.verdict, assessment: r.assessment, findings: r.findings })),
       null,
@@ -513,13 +548,15 @@ if (explicitSynth) {
 if (!synthesis) throw new Error("cross-family-review: synthesis failed — no combined review")
 
 const findings = (synthesis.findings || [])
-  .slice()
+  .map(normalizeFinding)
   .sort(
     (a, b) =>
       (b.foundBy || []).length - (a.foundBy || []).length ||
       (SEVERITY_RANK[a.severity] ?? 99) - (SEVERITY_RANK[b.severity] ?? 99) ||
       a.file.localeCompare(b.file),
   )
+
+const notes = findings.filter((f) => f.origin === "pre-existing").map(formatFinding)
 
 return {
   target,
@@ -533,6 +570,6 @@ return {
   })),
   findings,
   change: changeSummary,
-  verdict: synthesis.verdict,
-  report: synthesis.report,
+  verdict: reviewVerdict(findings, synthesis.verdict),
+  report: [synthesis.report, ...notes].join("\n\n"),
 }

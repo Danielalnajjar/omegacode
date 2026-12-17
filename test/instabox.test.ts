@@ -14,7 +14,7 @@ import { instaboxNames, instaboxSizes, parseTtl } from "../src/remote/instabox.t
 import { setTestEnv } from "./test-env.ts"
 import { signinFailure } from "../src/runtime/preflight.ts"
 import { AgentError } from "../src/worker/index.ts"
-// These tests also run on thread VMs, where a top-level instabox run is refused.
+// These tests also run on thread VMs, where a run reaches its instaboxes through BB terminals.
 import "./fixtures/not-thread-vm.mjs"
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -299,7 +299,7 @@ test("the reaper archives a killed run's holder threads", { timeout: 120_000 }, 
   assert.equal(running, false, "the reaper exited once everything was released")
 })
 
-test("--fake, a nested run and a run inside a thread VM create no instabox, with no bb call", async (t) => {
+test("--fake, a nested run and a remote turn create no instabox, with no bb call", async (t) => {
   const body = `return await agent("commit:one.txt", { machine: "instabox-1" })`
   const fake = setup(t)
   await assert.rejects(runWorkflow({ file: workflow(fake, body), fake: true, quiet: true, overrides: { cwd: fake.repo }, instabox: allowed }), /--fake run cannot create instabox/)
@@ -309,11 +309,24 @@ test("--fake, a nested run and a run inside a thread VM create no instabox, with
     await assert.rejects(runWorkflow({ file: workflow(f, body), fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed }), /only a top-level run/, marker)
     assert.deepEqual(bbCalls(f), [], marker)
   }
-  const vm = setup(t)
+})
+
+test("a run inside a thread VM reaches its instabox through BB terminals, not Tailscale SSH", { skip: process.platform !== "linux" && "thread VMs are Linux" }, async (t) => {
+  const f = setup(t)
   const exists = fs.existsSync
   t.mock.method(fs, "existsSync", (path: fs.PathLike) => path === "/etc/thread-vm/base-verified" || exists(path))
-  await assert.rejects(runWorkflow({ file: workflow(vm, body), fake: false, quiet: true, overrides: { cwd: vm.repo }, instabox: allowed }), /only a top-level run/)
-  assert.deepEqual(bbCalls(vm), [])
+  const file = workflow(f, `return await agent("commit:one.txt", { machine: "instabox-1" })`, `["instabox-1"]`)
+  const outcome = await runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed })
+  assert.equal(outcome.status, "completed", outcome.error)
+  const [held] = threads(f)
+  assert.deepEqual(vmLog(held!, "calls.log"), ["commit:one.txt"])
+  const [branch] = git(f.repo, ["for-each-ref", "--format=%(refname:short)", "refs/heads/aw/"]).split("\n")
+  assert.equal(git(f.repo, ["diff", "--name-only", "main", branch!]), "one.txt")
+  assert.ok(held!.archivedAt !== null, "the holder thread is archived")
+  assert.equal(existsSync(join(f.bbDir, "ssh.log")), false, "no tailscale ssh")
+  // Every remote call (hello, sign-in, have, prepare, run, collect, cleanup) went through its own terminal.
+  const relays = bbCalls(f).filter((c) => c[0] === "terminal" && c[1] === "create" && c.includes("--id"))
+  assert.ok(relays.length >= 7 && relays.every((c) => c[c.indexOf("--machine") + 1] === held!.vm.hostId && / remote tty$/.test(c[c.indexOf("--command") + 1]!)), JSON.stringify(relays))
 })
 
 

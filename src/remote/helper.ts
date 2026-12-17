@@ -14,6 +14,7 @@ import { DefaultWorkerFactory } from "../worker/factory.js"
 import { AgentError, AgentInterrupted, type WorkerFactory, type WorkerProgress } from "../worker/index.js"
 import { buildId, packageVersion } from "./build.js"
 import { defaultMachineSources } from "./machines.js"
+import { ttyMain } from "./relay.js"
 import {
   AGENT_SPEC_KEYS,
   FrameReader,
@@ -599,6 +600,8 @@ export interface RemoteMainOpts {
 
 /** Entry point for `omegacode remote <command>`. Exits after the terminal line is flushed. */
 export async function remoteMain(command: string | undefined, opts: RemoteMainOpts = {}): Promise<void> {
+  // `remote tty` is not a call: it carries one call through a BB terminal (relay.ts).
+  if (command === "tty") return ttyMain()
   // Workers and libraries may log; only protocol lines may reach stdout.
   console.log = (...args: unknown[]) => console.error(...args)
   const out = process.stdout

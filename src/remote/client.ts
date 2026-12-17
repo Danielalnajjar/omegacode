@@ -15,7 +15,7 @@ export type RemoteTransport = (machine: RemoteMachine, command: RemoteCommand) =
 /** SSH options: never prompt, and notice a dead link within about a minute. */
 export const SSH_OPTIONS = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
 
-export function remoteCommandLine(command: RemoteCommand): string {
+export function remoteCommandLine(command: RemoteCommand | "tty"): string {
   // Run through the remote login shell so the machine's own PATH (mise, ~/.local/bin) applies.
   return `${process.env.OMEGACODE_REMOTE_COMMAND || "omegacode"} remote ${command}`
 }

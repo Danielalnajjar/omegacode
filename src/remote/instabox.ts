@@ -16,7 +16,6 @@ import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import type { ProviderId } from "../dsl/types.js"
 import { isThreadVm } from "../runtime/bb-origin.js"
-import { relayCommand } from "./relay.js"
 import { FileEventSink } from "../runtime/event-sink.js"
 import { ensureRunDir, runDir } from "../runtime/journal.js"
 import { loadMachineTable, MachineError, type MachineEntry, type MachineSources } from "./machines.js"
@@ -254,7 +253,7 @@ export class Instaboxes {
    * reaches the guest's login user at its tailnet DNS name.
    */
   private async route(hostId: string, signal: AbortSignal): Promise<{ ssh: string; sshCommand: string[] }> {
-    if (isThreadVm()) return { ssh: hostId, sshCommand: relayCommand() }
+    if (isThreadVm()) return { ssh: hostId, sshCommand: [process.execPath, ...process.execArgv, cliEntry(), "remote-relay"] }
     const term = (await bb(["terminal", "run", "--machine", hostId, "--json", "--", "sh", "-c", "id -un && tailscale status --json --peers=false"], signal)) as { exitCode?: number; output?: string | null }
     const output = String(term.output ?? "").replace(/\r/g, "").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").trim()
     const [user, ...rest] = output.split("\n")

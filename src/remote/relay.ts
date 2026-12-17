@@ -8,8 +8,6 @@
 
 import { execFile, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { dirname, join } from "node:path"
-import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { remoteCommandLine } from "./client.js"
 
@@ -26,14 +24,6 @@ const WAIT_SECONDS = 10
 const WAIT_MAX_BYTES = 4 * 1024 * 1024
 /** BB terminal ids are term_ and ten of these. */
 const TERMINAL_ID_ALPHABET = "23456789abcdefghijkmnpqrstuvwxyz"
-
-/** The local command that relays one remote call: this OmegaCode's own CLI, from source under tsx. */
-export function relayCommand(): string[] {
-  const here = fileURLToPath(import.meta.url)
-  // Bundled, this code is dist/cli.js or dist/index.js, both beside cli.js.
-  if (here.endsWith(".js")) return [process.execPath, join(dirname(here), "cli.js"), "remote-relay"]
-  return [process.execPath, "--import", import.meta.resolve("tsx"), join(dirname(here), "..", "cli.ts"), "remote-relay"]
-}
 
 function bbBin(): string {
   return process.env.BB_CLI || "bb"

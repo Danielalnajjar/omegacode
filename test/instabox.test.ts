@@ -311,7 +311,7 @@ test("--fake, a nested run and a remote turn create no instabox, with no bb call
   }
 })
 
-test("a run inside a thread VM reaches its instabox through BB terminals, not Tailscale SSH", async (t) => {
+test("a run inside a thread VM reaches its instabox through BB terminals, not Tailscale SSH", { skip: process.platform !== "linux" && "thread VMs are Linux" }, async (t) => {
   const f = setup(t)
   const exists = fs.existsSync
   t.mock.method(fs, "existsSync", (path: fs.PathLike) => path === "/etc/thread-vm/base-verified" || exists(path))

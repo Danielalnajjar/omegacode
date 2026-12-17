@@ -208,6 +208,11 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       const { remoteMain } = await import("./remote/helper.js")
       return remoteMain((flags._ as string[])[1])
     }
+    case "remote-relay": {
+      // Internal: one remote call from a run inside a thread VM, carried by a BB terminal.
+      const { relayMain } = await import("./remote/relay.js")
+      return relayMain((flags._ as string[])[1], (flags._ as string[])[2])
+    }
     case "instabox-reap": {
       // Internal: deletes a run's thread VMs once its process is gone or its TTL has passed.
       const { reaperMain } = await import("./remote/instabox.js")

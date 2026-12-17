@@ -6,11 +6,15 @@
 // VM. $FAKE_BB_HOLDER_FAIL=1 makes each holder's turn fail; $FAKE_BB_NO_LOGIN=1 marks each new
 // VM as having no provider login for OmegaCode's own calls; $FAKE_BB_SPAWN_FAIL=<suffix> fails the
 // spawn of a title ending in it. `plugin rpc call thread-vm availability` answers available unless
-// $FAKE_BB_XLARGE_UNAVAILABLE holds a refusal reason for size xlarge.
+// $FAKE_BB_XLARGE_UNAVAILABLE holds a refusal reason for size xlarge. A terminal created with --id
+// on a VM runs its --command there (fake-terminal.mjs), as OmegaCode's relay terminals need;
+// `terminal send --stdin` and `terminal wait --since-seq` reach it, with byte offsets as sequences.
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs"
 import { randomBytes } from "node:crypto"
-import { join } from "node:path"
+import { spawn } from "node:child_process"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 
 const dir = process.env.FAKE_BB_DIR
 const args = process.argv.slice(2)
@@ -20,6 +24,29 @@ const flag = (name) => {
   return i < 0 ? undefined : args[i + 1]
 }
 appendFileSync(join(dir, "calls.log"), JSON.stringify(args) + "\n")
+
+// Relay terminal input and output are files, so a long wait holds no state lock.
+const terminalFile = (id, ext) => join(dir, "terminals", id + ext)
+if (args[0] === "terminal" && args[1] === "send") {
+  appendFileSync(terminalFile(args[2], ".in"), readFileSync(0))
+  out({ ok: true })
+  process.exit(0)
+}
+if (args[0] === "terminal" && args[1] === "wait") {
+  const id = args[2]
+  const since = Number(flag("--since-seq") ?? 0)
+  const until = Date.now() + Math.min(Number.parseFloat(flag("--timeout") ?? "10"), 10) * 1000
+  for (;;) {
+    const exited = existsSync(terminalFile(id, ".exit"))
+    const output = existsSync(terminalFile(id, ".out")) ? readFileSync(terminalFile(id, ".out")) : Buffer.alloc(0)
+    const fresh = output.subarray(since).toString("latin1")
+    if (exited || fresh.includes("\n") || Date.now() > until) {
+      out({ terminalId: id, status: exited ? "exited" : "running", observation: exited ? "exited" : fresh.includes("\n") ? "matched" : "timed-out", exitCode: exited ? Number(readFileSync(terminalFile(id, ".exit"), "utf8")) : null, output: fresh, truncated: false, nextSeq: output.length })
+      process.exit(0)
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
+  }
+}
 
 // Concurrent calls share state.json: hold a directory lock while reading and writing it.
 const lock = join(dir, "state.lock")
@@ -99,8 +126,15 @@ if (noun === "status") {
   const vm = liveVms().find((v) => v.hostId === flag("--machine"))
   if (!vm) failure = `machine ${flag("--machine")} not found`
   else {
-    const terminalId = `term_${randomBytes(5).toString("hex")}`
-    state.terminals.push({ terminalId, hostId: vm.hostId, command: flag("--command"), open: true })
+    const terminalId = flag("--id") ?? `term_${randomBytes(5).toString("hex")}`
+    const terminal = { terminalId, hostId: vm.hostId, command: flag("--command"), open: true }
+    if (flag("--id")) {
+      mkdirSync(join(dir, "terminals"), { recursive: true })
+      const host = spawn(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), "fake-terminal.mjs"), dir, terminalId, vm.home, vm.hostId, terminal.command], { detached: true, stdio: "ignore" })
+      host.unref()
+      terminal.pid = host.pid
+    }
+    state.terminals.push(terminal)
     save()
     out({ terminalId, hostId: vm.hostId, status: "running" })
   }
@@ -109,6 +143,13 @@ if (noun === "status") {
   if (!terminal) failure = `terminal ${args[2]} not found`
   else {
     terminal.open = false
+    if (terminal.pid && !existsSync(terminalFile(terminal.terminalId, ".exit"))) {
+      try {
+        process.kill(terminal.pid)
+      } catch {
+        // already gone
+      }
+    }
     save()
     out({ ok: true })
   }

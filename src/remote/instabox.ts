@@ -1,5 +1,6 @@
 // Instabox machines: an `instabox-N` name in meta.machines is a BB thread VM this run creates,
-// reaches over Tailscale SSH like any named machine (ADR 0003), and releases when it ends. Each VM
+// reaches like any named machine (ADR 0003) over Tailscale SSH, or through BB terminals from a run
+// that is itself inside a thread VM, and releases when it ends. Each VM
 // belongs to one hidden holder thread on BB's boat-thread-vm-worktree provider, as Crew creates
 // them, and is released by archiving that thread. Every holder id goes to the attempt's record
 // file at once, and a detached reaper archives what is left when the run's process is gone or has
@@ -15,6 +16,7 @@ import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import type { ProviderId } from "../dsl/types.js"
 import { isThreadVm } from "../runtime/bb-origin.js"
+import { relayCommand } from "./relay.js"
 import { FileEventSink } from "../runtime/event-sink.js"
 import { ensureRunDir, runDir } from "../runtime/journal.js"
 import { loadMachineTable, MachineError, type MachineEntry, type MachineSources } from "./machines.js"
@@ -106,9 +108,9 @@ export function instaboxSizes(machines: string[], raw: Record<string, string> | 
 export function instaboxNames(machines: string[], o: InstaboxOptions = {}): string[] {
   const names = [...new Set(machines.filter(isInstaboxName).map((n) => n.trim().toLowerCase()))]
   if (names.length === 0) return names
-  // Only a top-level run creates VMs: not an agent's nested run, a remote turn, or a run inside a thread VM.
-  if (isThreadVm() || process.env.OMEGACODE_BB_ORIGIN !== undefined || process.env.OMEGACODE_REMOTE_RUNNER || process.env.OMEGACODE_CHILD) {
-    throw new MachineError(`meta.machines declares ${names.join(", ")}; only a top-level run can create thread VMs, not a nested run or one inside a thread VM`)
+  // Only a top-level run creates VMs: not an agent's nested run or a remote turn.
+  if (process.env.OMEGACODE_BB_ORIGIN !== undefined || process.env.OMEGACODE_REMOTE_RUNNER || process.env.OMEGACODE_CHILD) {
+    throw new MachineError(`meta.machines declares ${names.join(", ")}; only a top-level run can create thread VMs, not a nested run or a remote turn`)
   }
   if (o.max === undefined || o.ttlMs === undefined) {
     throw new MachineError(`meta.machines declares ${names.join(", ")}; creating thread VMs needs both --instabox-max and --instabox-ttl`)
@@ -241,7 +243,18 @@ export class Instaboxes {
     record.terminals[name] = terminalId
     writeRecord(this.runId, this.nonce, record)
     signal.throwIfAborted()
-    // Tailscale SSH reaches the guest's login user at its tailnet DNS name.
+    const route = await this.route(hostId, signal)
+    this.log(`instabox ${name}: thread VM ${hostId} (holder ${threadId}), ${size ? `size ${size}` : "the project's default size"}`)
+    return { hostId, label: name, ...route, ...(providers ? { providers } : {}) }
+  }
+
+  /**
+   * How the run reaches a VM. The tailnet admits members, not other thread VMs, to a thread VM, so
+   * a run inside one goes through BB terminals (relay.ts); any other run uses Tailscale SSH, which
+   * reaches the guest's login user at its tailnet DNS name.
+   */
+  private async route(hostId: string, signal: AbortSignal): Promise<{ ssh: string; sshCommand: string[] }> {
+    if (isThreadVm()) return { ssh: hostId, sshCommand: relayCommand() }
     const term = (await bb(["terminal", "run", "--machine", hostId, "--json", "--", "sh", "-c", "id -un && tailscale status --json --peers=false"], signal)) as { exitCode?: number; output?: string | null }
     const output = String(term.output ?? "").replace(/\r/g, "").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").trim()
     const [user, ...rest] = output.split("\n")
@@ -252,8 +265,7 @@ export class Instaboxes {
       // reported below
     }
     if (term.exitCode !== 0 || !user || !dns) throw new Error(`cannot read the Tailscale name of ${hostId}: ${output.split("\n")[0] ?? ""}`)
-    this.log(`instabox ${name}: thread VM ${hostId} (holder ${threadId}), ${size ? `size ${size}` : "the project's default size"}`)
-    return { hostId, label: name, ssh: `${user.trim()}@${dns}`, sshCommand: ["tailscale", "ssh"], ...(providers ? { providers } : {}) }
+    return { ssh: `${user.trim()}@${dns}`, sshCommand: ["tailscale", "ssh"] }
   }
 
   /** Archive every holder thread this attempt created; returns what could not be released. */

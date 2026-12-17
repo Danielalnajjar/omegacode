@@ -20,7 +20,7 @@ export interface MachineEntry {
   providers?: string[]
   /** SSH destination (`user@host` or an ssh_config alias). Absent: the machine takes no remote agents. */
   ssh?: string
-  /** The ssh client to use instead of `ssh`, such as `["tailscale", "ssh"]` for an instabox. */
+  /** The ssh client to use instead of `ssh`: `["tailscale", "ssh"]` for an instabox, or `omegacode remote-relay` from inside a thread VM. */
   sshCommand?: string[]
 }
 

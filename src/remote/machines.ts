@@ -22,6 +22,27 @@ export interface MachineEntry {
   ssh?: string
   /** The ssh client to use instead of `ssh`: `["tailscale", "ssh"]` for an instabox, or `omegacode remote-relay` from inside a thread VM. */
   sshCommand?: string[]
+  /** Set on a thread-VM template row (thread VM, Incus thread); `ready: false` marks a template Crew does not place on. */
+  threadVm?: { environmentProviderId?: string; ready?: boolean }
+}
+
+/** OmegaCode providers that are the BB provider of the same id, so the table's `providers` list speaks for them. */
+const TABLE_PROVIDERS: ReadonlySet<string> = new Set(["codex", "claude-code", "acp-cursor", "acp-antigravity", "muse"])
+
+/** Whether the table can say if a machine is set up for this provider. */
+export function tableModels(provider: ProviderId): boolean {
+  return TABLE_PROVIDERS.has(provider)
+}
+
+/** The labels of the machines the table sets up for a provider, thread-VM templates Crew places on included. */
+export function hostsFor(table: MachineEntry[], provider: ProviderId): string[] {
+  return table.filter((e) => e.providers?.includes(provider) && e.threadVm?.ready !== false).map((e) => e.label)
+}
+
+/** This machine's table row: inside a thread VM, the row for its template (environment provider id); else the row with this host id. */
+export function localEntry(table: MachineEntry[], hostId: string | undefined, template: string | undefined): MachineEntry | undefined {
+  if (template !== undefined) return table.find((e) => e.threadVm?.environmentProviderId === template)
+  return hostId === undefined ? undefined : table.find((e) => e.hostId === hostId)
 }
 
 /** A validated machine other than the run's own. */
@@ -209,9 +230,9 @@ export async function resolveMachines(names: string[], sources: MachineSources =
   return new MachinePlan(byName)
 }
 
-/** Codex, Claude Code, and Antigravity are BB providers too; when the table lists a machine's providers, honor it. */
+/** Codex, Claude Code, Cursor, Antigravity and Muse are BB providers too; when the table lists a machine's providers, honor it. */
 export function providerUnavailable(machine: RemoteMachine, provider: ProviderId): string | undefined {
-  if (provider !== "codex" && provider !== "claude-code" && provider !== "acp-antigravity") return undefined
+  if (!tableModels(provider)) return undefined
   if (!machine.providers || machine.providers.includes(provider)) return undefined
   return `machine ${machine.label} is not set up for ${provider} (the machine table lists ${machine.providers.join(", ")})`
 }

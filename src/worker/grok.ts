@@ -94,6 +94,12 @@ interface Launch {
 export class GrokWorker implements Worker {
   readonly id = PROVIDER
   private readonly bin: string
+
+  /** Under an isolation config Grok runs inside sandbox-exec with the config's own executable, so it resolves its own. */
+  executable(): string | undefined {
+    return this.isolationFile ? undefined : this.bin
+  }
+
   private readonly spawnProcess?: SpawnProcess
   private readonly agentProfileIsFile: (path: string) => boolean
   private readonly stallTimeoutMs: number

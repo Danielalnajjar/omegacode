@@ -9,7 +9,7 @@ const path = require("node:path")
 
 // The managed thread-VM launcher is the only caller given the leading bare-home request.
 const bareHome = process.argv[2] === "--thread-vm-bare-home"
-assert.deepEqual(process.argv.slice(bareHome ? 3 : 2), ["--disable-auto-update", "--disable-project-configs", "acp"])
+assert.deepEqual(process.argv.slice(bareHome ? 3 : 2), ["--disable-auto-update", "--disable-project-configs", "--trust", "acp"])
 const cwd = process.cwd()
 // OmegaCode's sign-in check runs in a scratch directory without a scenario, and records there.
 const scenarioFile = path.join(cwd, "scenario")

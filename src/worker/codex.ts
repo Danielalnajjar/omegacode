@@ -512,6 +512,11 @@ export class CodexWorker implements Worker {
   private readonly neutralCwd = parse(process.cwd()).root
   readonly id = PROVIDER
   private readonly bin: string
+
+  executable(): string {
+    return this.bin
+  }
+
   private appServerArgs: string[] | null
   private readonly hasExplicitAppServerArgs: boolean
   private readonly serviceTier?: string

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, test, type TestContext } from "node:test"
@@ -768,6 +768,9 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
         console.log(JSON.stringify({ type: "text", data: JSON.stringify(review) }))
         console.log(JSON.stringify({ type: "end", stopReason: "end_turn" }))
       `, { mode: 0o755 })
+      // The Cursor binary resolves, so the worker's own private-inference refusal is what stops it; launching it would leave a marker.
+      const cursorLaunched = join(home, "cursor-launched")
+      writeFileSync(join(home, "must-not-launch"), `#!/bin/sh\ntouch ${JSON.stringify(cursorLaunched)}\nexit 1\n`, { mode: 0o755 })
       const log = join(home, "agy-log.jsonl")
       const env = {
         ...process.env, HOME: home, AGY_BIN: join(root, "test/fixtures/antigravity-acp/agy.cjs"),
@@ -795,6 +798,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       assert.match(readFileSync(log, "utf8"), /"optionId":"do-not-run"/)
       assert.match(done.agents[0].error, /without assistant text/)
       assert.match(done.agents[1].error, /private-inference/)
+      assert.equal(existsSync(cursorLaunched), false)
       assert.ok(done.agents[2].error.includes("unknown model id " + MODELS.grok))
       assert.equal(done.result.reviewers[0].model, MODELS.grokBuildFast)
 

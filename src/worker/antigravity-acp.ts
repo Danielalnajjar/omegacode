@@ -137,6 +137,10 @@ export class AntigravityAcpWorker implements Worker {
     this.usageCache = new AntigravityUsageCache(opts.now)
   }
 
+  executable(): string {
+    return this.opts.bin ?? process.env.AGY_BIN ?? "agy"
+  }
+
   async runAgent(spec: AgentSpec, ctx: WorkerContext): Promise<AgentResult> {
     if (ctx.signal.aborted) throw new AgentInterrupted()
     if (spec.approval !== "never") {
@@ -221,7 +225,7 @@ export class AntigravityAcpWorker implements Worker {
     cwd: string,
     ctx: WorkerContext,
   ): Promise<AgentResult> {
-    const bin = this.opts.bin ?? process.env.AGY_BIN ?? "agy"
+    const bin = this.executable()
     await ctx.gate?.check(spec, ctx.signal)
     await this.ensureVersion(bin, ctx.signal)
     const home = this.opts.homeDir ?? homedir()

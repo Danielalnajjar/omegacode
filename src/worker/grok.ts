@@ -94,6 +94,11 @@ interface Launch {
 export class GrokWorker implements Worker {
   readonly id = PROVIDER
   private readonly bin: string
+
+  executable(): string {
+    return this.bin
+  }
+
   private readonly spawnProcess?: SpawnProcess
   private readonly agentProfileIsFile: (path: string) => boolean
   private readonly stallTimeoutMs: number

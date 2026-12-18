@@ -63,6 +63,11 @@ interface TurnOutcome {
 export class PiWorker implements Worker {
   readonly id = PROVIDER
   private readonly bin: string
+
+  executable(): string {
+    return this.bin
+  }
+
   private readonly spawnProcess?: SpawnProcess
   private readonly stallTimeoutMs: number
   /** Once-per-worker version preflight (the factory caches one worker per provider). */

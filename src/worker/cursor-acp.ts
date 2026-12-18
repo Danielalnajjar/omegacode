@@ -33,6 +33,13 @@ export class CursorAcpWorker implements Worker {
 
   constructor(private readonly opts: CursorAcpWorkerOptions = {}) {}
 
+  /** A configured binary, else the managed launcher on a thread VM (its Cursor key), else cursor-agent. */
+  executable(): string {
+    const configured = this.opts.bin ?? process.env.CURSOR_AGENT_BIN
+    if (configured !== undefined) return configured
+    return isThreadVm() ? join(homedir(), MANAGED_LAUNCHER) : "cursor-agent"
+  }
+
   async runAgent(spec: AgentSpec, ctx: WorkerContext): Promise<AgentResult> {
     if (ctx.signal.aborted) throw new AgentInterrupted()
     if (spec.sandbox !== "read-only" || spec.approval !== "never" || spec.serviceTier !== undefined) {
@@ -85,7 +92,7 @@ export class CursorAcpWorker implements Worker {
     if (guest && !configured && !fs.existsSync(managedPath)) {
       throw failure("auth_required", "Cursor ACP has no managed Cursor runtime on this thread VM, so no Cursor key was delivered")
     }
-    const bin = configured ?? (guest ? managedPath : "cursor-agent")
+    const bin = this.executable()
     // The launcher runs Cursor in a home of its own and, asked, one without the guest's MCP or hooks.
     // That scoped home, not the guest's, is what Cursor reads, so the guest's own files are not refused.
     const bareManagedHome = guest && basename(bin) === basename(MANAGED_LAUNCHER)

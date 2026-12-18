@@ -32,6 +32,7 @@ import { planMachines } from "../remote/agent.js"
 import { sshTransport, type RemoteTransport } from "../remote/client.js"
 import { defaultMachineSources, MachineError, type MachinePlan, type MachineSources } from "../remote/machines.js"
 import { instaboxNames, Instaboxes, instaboxSizes, isInstaboxName, type HolderRoute, type InstaboxOptions, type InstaboxSize } from "../remote/instabox.js"
+import { launchProblem, readLocalPlace, type LocalPlace } from "./launchability.js"
 
 export interface RunOverrides {
   provider?: ProviderId
@@ -278,6 +279,8 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     && [...agentStates.values()].includes("failed")
   const restartFailure = "All fresh agents failed on resume without any provider progress; inspect the agent errors."
   let deadline: number | undefined
+  // Read once, on the first local agent: a run with only remote or replayed agents never reads it.
+  let localPlace: Promise<LocalPlace | undefined> | undefined
   const provisionBoxes = async (names: string[]): Promise<void> => {
     // The TTL runs from the start of the first provisioning, so a slow VM cannot outlive it.
     if (deadline === undefined) {
@@ -329,6 +332,10 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     machines,
     deferredMachines,
     signinChecks: !modes.fake && opts.signinChecks !== false,
+    localLaunch: modes.fake ? undefined : async (spec) => {
+      localPlace ??= readLocalPlace(sources)
+      return launchProblem(spec.provider, await localPlace, factory.get(spec.provider, spec.serviceTier, spec.codexExecutionProfile).executable?.())
+    },
     onSigninFailure: (message) => {
       if (ac.signal.aborted) return
       signinFailure = message

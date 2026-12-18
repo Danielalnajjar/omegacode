@@ -125,6 +125,8 @@ export interface RuntimeOpts {
   signinChecks?: boolean
   /** A route's sign-in check failed; the run stops. */
   onSigninFailure?: (message: string) => void
+  /** Why this machine cannot launch the spec's provider, or undefined when it can (off for --fake). */
+  localLaunch?: (spec: AgentSpec) => Promise<string | undefined>
 }
 
 /**
@@ -181,6 +183,8 @@ export class Runtime {
   private readonly inFlight = new Set<Promise<unknown>>()
   /** One sign-in check per route, shared by every agent on it (see signedIn). */
   private readonly signins = new Map<string, Promise<void>>()
+  /** One local launch check per provider, shared by every agent that asks for it. */
+  private readonly launchChecks = new Map<string, Promise<string | undefined>>()
   hold?: AgentError
   totalUsage = emptyUsage()
 
@@ -512,9 +516,13 @@ export class Runtime {
       machine = this.resolveMachine(opts, spec)
     }
 
+    // A provider this machine cannot start skips the sign-in probe and fails as this agent, before
+    // any checkout or launch, naming the hosts that can run it.
+    const unlaunchable = machine ? undefined : await this.launchProblem(spec)
+
     // Before the agent is queued, takes a slot, is journaled as started or gets a checkout: an
     // expired login then stops the run with no agent started.
-    await this.signinBarrier(spec, machine)
+    if (unlaunchable === undefined) await this.signinBarrier(spec, machine)
 
     this.o.events.emit({
       type: "agent",
@@ -611,6 +619,7 @@ export class Runtime {
       // Tracked so the post-teardown worktree event (below) can re-state the right terminal state.
       let succeeded = false
       try {
+        if (unlaunchable !== undefined) throw new AgentError({ provider: spec.provider, code: "provider_unavailable", message: unlaunchable })
         const gate = this.o.gate
         if (gate?.origin) await withinDeadline(gate.check(runSpec, agentAbort.signal))
         if (isolated && !machine) {
@@ -944,6 +953,17 @@ export class Runtime {
       return normalized
     }
     throw new WorkflowError(`agent({schema}) returned no structured output; ${structuredOutputTextDiagnostic(result.text)}`)
+  }
+
+  private launchProblem(spec: AgentSpec): Promise<string | undefined> {
+    const check = this.o.localLaunch
+    if (!check) return Promise.resolve(undefined)
+    let pending = this.launchChecks.get(spec.provider)
+    if (!pending) {
+      pending = check(spec)
+      this.launchChecks.set(spec.provider, pending)
+    }
+    return pending
   }
 
   /**

@@ -26,9 +26,6 @@ export interface MachineEntry {
   threadVm?: { environmentProviderId?: string; ready?: boolean }
 }
 
-/** The machine table's row for every boat thread VM: their host ids are new each time, so the row is a template. */
-const BOAT_THREAD_VM_PROVIDER = "boat-thread-vm-worktree"
-
 /** OmegaCode providers that are the BB provider of the same id, so the table's `providers` list speaks for them. */
 const TABLE_PROVIDERS: ReadonlySet<string> = new Set(["codex", "claude-code", "acp-cursor", "acp-antigravity", "muse"])
 
@@ -42,9 +39,9 @@ export function hostsFor(table: MachineEntry[], provider: ProviderId): string[] 
   return table.filter((e) => e.providers?.includes(provider) && e.threadVm?.ready !== false).map((e) => e.label)
 }
 
-/** This machine's table row: the boat thread-VM template inside a thread VM, else the row with this host id. */
-export function localEntry(table: MachineEntry[], hostId: string | undefined, threadVm: boolean): MachineEntry | undefined {
-  if (threadVm) return table.find((e) => e.threadVm?.environmentProviderId === BOAT_THREAD_VM_PROVIDER)
+/** This machine's table row: inside a thread VM, the row for its template (environment provider id); else the row with this host id. */
+export function localEntry(table: MachineEntry[], hostId: string | undefined, template: string | undefined): MachineEntry | undefined {
+  if (template !== undefined) return table.find((e) => e.threadVm?.environmentProviderId === template)
   return hostId === undefined ? undefined : table.find((e) => e.hostId === hostId)
 }
 

@@ -95,8 +95,9 @@ export class GrokWorker implements Worker {
   readonly id = PROVIDER
   private readonly bin: string
 
-  executable(): string {
-    return this.bin
+  /** Under an isolation config Grok runs inside sandbox-exec with the config's own executable, so it resolves its own. */
+  executable(): string | undefined {
+    return this.isolationFile ? undefined : this.bin
   }
 
   private readonly spawnProcess?: SpawnProcess

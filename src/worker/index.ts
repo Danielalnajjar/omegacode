@@ -26,8 +26,8 @@ export interface Worker {
   readonly id: ProviderId
   runAgent(spec: AgentSpec, ctx: WorkerContext): Promise<AgentResult>
   prepareAgentCall?(spec: AgentSpec, ctx: WorkerContext): Promise<PreparedAgentCall>
-  /** The command this worker spawns on this machine (a bare name is looked up on PATH); absent when it resolves its own. */
-  executable?(): string
+  /** The command this worker spawns on this machine (a bare name is looked up on PATH); undefined when it resolves its own. */
+  executable?(): string | undefined
   shutdown(): Promise<void>
 }
 

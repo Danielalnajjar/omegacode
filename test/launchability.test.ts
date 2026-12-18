@@ -3,12 +3,12 @@ import assert from "node:assert/strict"
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { launchProblem, readLocalPlace } from "../src/runtime/launchability.ts"
+import { launchProblem, readLocalPlace, resolvesHere } from "../src/runtime/launchability.ts"
 import { Runtime } from "../src/runtime/primitives.ts"
 import { Journal } from "../src/runtime/journal.ts"
 import { runInSandbox } from "../src/runtime/sandbox.ts"
 import type { EventSink, WorkflowEventInput } from "../src/runtime/events.ts"
-import type { Worker, WorkerFactory } from "../src/worker/index.ts"
+import { AgentError, type Worker, type WorkerFactory } from "../src/worker/index.ts"
 import { DEFAULTS, emptyUsage, type AgentResult, type AgentSpec } from "../src/dsl/types.ts"
 import type { MachineSources } from "../src/remote/machines.ts"
 
@@ -50,16 +50,35 @@ function fixture(t: { after(fn: () => void): void }): { tablePath: string; bin: 
 test("a thread VM refuses acp-antigravity before launch and names the hosts set up for it", async (t) => {
   const f = fixture(t)
   // agy on PATH does not make a thread VM eligible: the table keeps Antigravity off thread VMs.
-  const place = await readLocalPlace(f.sources("host_xzjbvbpe45"), true)
+  const place = await readLocalPlace(f.sources("host_xzjbvbpe45"), "boat-thread-vm-worktree")
   assert.equal(place?.entry?.label, "thread VM")
   const problem = launchProblem("acp-antigravity", place, "agy", { PATH: f.bin })
   assert.equal(problem, `acp-antigravity cannot run on thread VM: the machine table ${f.tablePath} does not set thread VM up for it. Hosts set up for acp-antigravity: MacBook Pro, MacBook Air, WSL, pc-box-1; run this agent on one of them.`)
 })
 
+test("an Incus thread reads its own template row, not the boat thread VM's", async (t) => {
+  const f = fixture(t)
+  const place = await readLocalPlace(f.sources("host_incus_guest"), "incus-thread-worktree")
+  assert.equal(place?.entry?.label, "Incus thread")
+  assert.equal(launchProblem("codex", place, "codex", { PATH: f.bin }), undefined)
+  assert.equal(
+    launchProblem("claude-code", place, undefined, { PATH: f.bin }),
+    `claude-code cannot run on Incus thread: the machine table ${f.tablePath} does not set Incus thread up for it. Hosts set up for claude-code: MacBook Pro, MacBook Air, WSL, pc-box-1, thread VM; run this agent on one of them.`,
+  )
+})
+
+test("the executable lookup takes files only, and leaves a relative override to the agent's directory", (t) => {
+  const f = fixture(t)
+  assert.equal(resolvesHere(f.bin, { PATH: "" }), false)
+  assert.equal(resolvesHere("bin", { PATH: join(f.bin, "..") }), false)
+  assert.equal(resolvesHere(join(f.bin, "agy"), { PATH: "" }), true)
+  assert.equal(resolvesHere("./agent.cjs", { PATH: "" }), true)
+})
+
 test("Cursor runs locally on the Air and pc-box-1 when the table lists it and its executable resolves", async (t) => {
   const f = fixture(t)
   for (const hostId of [AIR, BOX]) {
-    const place = await readLocalPlace(f.sources(hostId), false)
+    const place = await readLocalPlace(f.sources(hostId), undefined)
     assert.equal(place?.entry?.hostId, hostId)
     assert.equal(launchProblem("acp-cursor", place, "cursor-agent", { PATH: f.bin }), undefined)
     assert.equal(launchProblem("acp-cursor", place, join(f.bin, "cursor-agent"), { PATH: "" }), undefined)
@@ -68,7 +87,7 @@ test("Cursor runs locally on the Air and pc-box-1 when the table lists it and it
 
 test("a listed provider whose executable is missing fails before launch and names the other hosts", async (t) => {
   const f = fixture(t)
-  const place = await readLocalPlace(f.sources(BOX), false)
+  const place = await readLocalPlace(f.sources(BOX), undefined)
   assert.equal(
     launchProblem("acp-antigravity", place, "agy", { PATH: join(f.bin, "missing") }),
     "acp-antigravity cannot run on pc-box-1: agy is not installed here (not found on PATH). Hosts set up for acp-antigravity: MacBook Pro, MacBook Air, WSL; run this agent on one of them.",
@@ -77,13 +96,13 @@ test("a listed provider whose executable is missing fails before launch and name
 
 test("outside the table only the executable decides, and a provider the table does not model names no hosts", async (t) => {
   const f = fixture(t)
-  const place = await readLocalPlace(f.sources("host_unlisted"), false)
+  const place = await readLocalPlace(f.sources("host_unlisted"), undefined)
   assert.equal(place?.entry, undefined)
   assert.equal(launchProblem("acp-antigravity", place, "agy", { PATH: f.bin }), undefined)
   assert.equal(launchProblem("pi", place, "pi", { PATH: f.bin }), "pi cannot run on this machine: pi is not installed here (not found on PATH).")
   // No readable table: the executable check still runs.
   const missing: MachineSources = { tablePath: () => join(f.bin, "absent.json"), liveMachines: async () => [], localHostId: async () => AIR }
-  const none = await readLocalPlace(missing, false)
+  const none = await readLocalPlace(missing, undefined)
   assert.equal(none, undefined)
   assert.equal(launchProblem("codex", none, "codex", { PATH: f.bin }), undefined)
   assert.match(launchProblem("codex", none, "codex", { PATH: "" }) ?? "", /^codex cannot run on this machine: codex is not installed here/)
@@ -154,4 +173,57 @@ test("the runtime refuses a local agent before any launch and checks each provid
     ["acp-antigravity", "acp-antigravity cannot run on thread VM: fixture"],
     ["acp-antigravity", "acp-antigravity cannot run on thread VM: fixture"],
   ])
+})
+
+test("a sibling waits for a slow local launch check, so a sign-in failure behind it stops the run before any agent starts", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "omega-launch-barrier-"))
+  const prev = process.env.OMEGACODE_HOME
+  process.env.OMEGACODE_HOME = home
+  t.after(() => {
+    if (prev === undefined) delete process.env.OMEGACODE_HOME
+    else process.env.OMEGACODE_HOME = prev
+    rmSync(home, { recursive: true, force: true })
+  })
+  const started: string[] = []
+  const worker: Worker = {
+    id: "codex",
+    async runAgent(spec: AgentSpec): Promise<AgentResult> {
+      if (spec.prompt === "Reply with OK") {
+        if (spec.provider === "muse") throw new AgentError({ provider: "muse", code: "auth_required", message: "muse is not logged in" })
+        return { text: "OK", status: "completed", usage: emptyUsage() }
+      }
+      started.push(spec.provider)
+      return { text: "ran", status: "completed", usage: emptyUsage() }
+    },
+    async shutdown() {},
+  }
+  const ac = new AbortController()
+  let signinFailure: string | undefined
+  const runtime = new Runtime({
+    runId: "run_launch_barrier",
+    defaults: { ...DEFAULTS, cwd: home },
+    factory: { get: () => worker, async shutdownAll() {} },
+    journal: new Journal("run_launch_barrier"),
+    loaded: { results: new Map(), indexByKey: new Map() },
+    events: new RecordingSink(),
+    args: undefined,
+    seed: 1,
+    baseTimeMs: 1,
+    signal: ac.signal,
+    signinChecks: true,
+    onSigninFailure: (message) => {
+      signinFailure = message
+      ac.abort()
+    },
+    // Muse's lookup is slow (a cold `bb status`); the default provider's answers at once.
+    localLaunch: async (spec) => {
+      if (spec.provider === "muse") await new Promise((resolve) => setTimeout(resolve, 100))
+      return undefined
+    },
+  })
+  const body = `return await parallel([() => agent("fast"), () => agent("slow", { provider: "muse", model: "muse-ember-1.0" })])`
+  await assert.rejects(runInSandbox({ body, filename: "t.js", globals: runtime.globals() }))
+  await runtime.settle().catch(() => {})
+  assert.match(signinFailure ?? "", /sign-in check failed for muse/)
+  assert.deepEqual(started, [])
 })

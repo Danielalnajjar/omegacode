@@ -124,7 +124,7 @@ export class CursorAcpWorker implements Worker {
     const marker = `OMEGA_CURSOR_COMPLETE_${randomUUID()}`
     const client = new JsonRpcStdioClient({
       bin,
-      args: [...(bareManagedHome ? [BARE_HOME_FLAG] : []), "--disable-auto-update", "--disable-project-configs", "acp"],
+      args: [...(bareManagedHome ? [BARE_HOME_FLAG] : []), "--disable-auto-update", "--disable-project-configs", "--trust", "acp"],
       cwd: workspace,
       env,
       requestTimeoutMs: this.opts.requestTimeoutMs ?? SETUP_TIMEOUT_MS,

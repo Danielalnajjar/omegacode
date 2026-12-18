@@ -32,7 +32,7 @@ import { planMachines } from "../remote/agent.js"
 import { sshTransport, type RemoteTransport } from "../remote/client.js"
 import { defaultMachineSources, MachineError, type MachinePlan, type MachineSources } from "../remote/machines.js"
 import { instaboxNames, Instaboxes, instaboxSizes, isInstaboxName, type HolderRoute, type InstaboxOptions, type InstaboxSize } from "../remote/instabox.js"
-import { launchProblem, readLocalPlace, type LocalPlace } from "./launchability.js"
+import { launchProblem, readLocalPlace, threadTemplate, type LocalPlace } from "./launchability.js"
 
 export interface RunOverrides {
   provider?: ProviderId
@@ -333,7 +333,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     deferredMachines,
     signinChecks: !modes.fake && opts.signinChecks !== false,
     localLaunch: modes.fake ? undefined : async (spec) => {
-      localPlace ??= readLocalPlace(sources)
+      localPlace ??= readLocalPlace(sources, threadTemplate())
       return launchProblem(spec.provider, await localPlace, factory.get(spec.provider, spec.serviceTier, spec.codexExecutionProfile).executable?.())
     },
     onSigninFailure: (message) => {

@@ -516,13 +516,10 @@ export class Runtime {
       machine = this.resolveMachine(opts, spec)
     }
 
-    // A provider this machine cannot start skips the sign-in probe and fails as this agent, before
-    // any checkout or launch, naming the hosts that can run it.
-    const unlaunchable = machine ? undefined : await this.launchProblem(spec)
-
     // Before the agent is queued, takes a slot, is journaled as started or gets a checkout: an
-    // expired login then stops the run with no agent started.
-    if (unlaunchable === undefined) await this.signinBarrier(spec, machine)
+    // expired login then stops the run with no agent started. A provider this machine cannot start
+    // skips the sign-in probe and fails as this agent, before any checkout or launch.
+    const unlaunchable = await this.signinBarrier(spec, machine)
 
     this.o.events.emit({
       type: "agent",
@@ -972,9 +969,11 @@ export class Runtime {
    * is being checked. Only this route's own failure rejects here; a sign-in failure on another
    * route has aborted the run.
    */
-  private async signinBarrier(spec: AgentSpec, machine: RemoteMachine | undefined): Promise<void> {
-    if (!this.o.signinChecks) return
-    const own = this.signedIn(spec, machine)
+  private async signinBarrier(spec: AgentSpec, machine: RemoteMachine | undefined): Promise<string | undefined> {
+    // Registered before any await, so a sibling's barrier already waits on this route.
+    const launch = machine ? Promise.resolve(undefined) : this.launchProblem(spec)
+    if (!this.o.signinChecks) return await launch
+    const own = this.signedIn(spec, machine, launch)
     let seen: number
     do {
       seen = this.signins.size
@@ -982,25 +981,27 @@ export class Runtime {
     } while (seen !== this.signins.size)
     await own
     if (this.o.signal.aborted) throw new AgentInterrupted()
+    return await launch
   }
 
   /**
    * The route's sign-in check (provider, model, Claude profile, machine): the first agent of a
    * route runs it, the rest wait on the same check. A failure stops the whole run.
    */
-  private signedIn(spec: AgentSpec, machine: RemoteMachine | undefined): Promise<void> {
+  private signedIn(spec: AgentSpec, machine: RemoteMachine | undefined, launch: Promise<string | undefined>): Promise<void> {
     const route = signinRoute(spec)
     const key = [route.provider, route.model ?? "", route.claudeProfile ?? "", machine?.hostId ?? ""].join("\0")
     let check = this.signins.get(key)
     if (!check) {
       const remote = this.o.remote
-      check = checkSignin(
+      // A provider this machine cannot launch gets no probe: its agents fail on the launch check.
+      check = launch.then((problem) => problem !== undefined ? undefined : checkSignin(
         machine && remote
           ? (signal) => remoteSignin({ machine, transport: remote.transport, route, gate: this.o.gate, fake: remote.fake, claudeModel: remote.claudeModel, signal })
           : (signal) => signinCall(this.o.factory, route, signal, this.o.gate),
         route, machine?.label ?? "this machine", this.o.signal,
         this.o.gate?.origin ? () => this.o.gate!.check(spec, this.o.signal, true) : undefined,
-      )
+      ))
       check.catch((err) => {
         if (err instanceof SigninError) this.o.onSigninFailure?.(err.message)
       })

@@ -49,7 +49,7 @@ export async function readLocalPlace(sources: MachineSources, template: string |
  * on PATH. A relative path is taken as resolving: the worker spawns it from the agent's own
  * directory, which this check does not know.
  */
-export function resolvesHere(command: string, env: NodeJS.ProcessEnv = process.env): boolean {
+export function resolvesHere(command: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean {
   const executable = (path: string): boolean => {
     try {
       accessSync(path, constants.X_OK)
@@ -58,9 +58,11 @@ export function resolvesHere(command: string, env: NodeJS.ProcessEnv = process.e
       return false
     }
   }
-  if (isAbsolute(command)) return executable(command)
-  if (command.includes("/")) return true
-  return (env.PATH ?? "").split(delimiter).some((dir) => dir !== "" && executable(join(dir, command)))
+  // Workers spawn without a shell, so on Windows libuv tries the bare name, then .com and .exe.
+  const names = platform === "win32" ? [command, `${command}.com`, `${command}.exe`] : [command]
+  if (isAbsolute(command)) return names.some(executable)
+  if (command.includes("/") || (platform === "win32" && command.includes("\\"))) return true
+  return (env.PATH ?? "").split(delimiter).some((dir) => dir !== "" && names.some((name) => executable(join(dir, name))))
 }
 
 /**

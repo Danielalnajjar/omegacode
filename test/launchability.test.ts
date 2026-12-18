@@ -73,6 +73,11 @@ test("the executable lookup takes files only, and leaves a relative override to 
   assert.equal(resolvesHere("bin", { PATH: join(f.bin, "..") }), false)
   assert.equal(resolvesHere(join(f.bin, "agy"), { PATH: "" }), true)
   assert.equal(resolvesHere("./agent.cjs", { PATH: "" }), true)
+  // Windows: spawn finds codex.exe for "codex", as libuv does without a shell.
+  writeFileSync(join(f.bin, "tool.exe"), "")
+  chmodSync(join(f.bin, "tool.exe"), 0o755)
+  assert.equal(resolvesHere("tool", { PATH: f.bin }, "win32"), true)
+  assert.equal(resolvesHere("tool", { PATH: f.bin }, "linux"), false)
 })
 
 test("Cursor runs locally on the Air and pc-box-1 when the table lists it and its executable resolves", async (t) => {

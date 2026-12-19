@@ -57,7 +57,7 @@ export class AgentFailedError extends WorkflowError {}
 export const SPEC_ENUMS = {
   provider: PROVIDER_IDS,
   sandbox: ["read-only", "workspace-write", "danger-full-access"],
-  effort: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+  effort: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
   approval: ["never", "on-request"],
   serviceTier: CODEX_SERVICE_TIERS,
   codexExecutionProfile: CODEX_EXECUTION_PROFILE_NAMES,

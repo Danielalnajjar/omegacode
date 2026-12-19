@@ -212,6 +212,7 @@ test("routing-table models, efforts, pinned variants, and legacy wire map strict
     { model: "gemini-pro-orchestrator-neon", effort: "xhigh" as Effort },
     { model: "gemini-4-neon", effort: "max" as Effort },
     { model: "gemini-4-neon", effort: "ultra" as Effort },
+    { model: "gemini-4-neon", effort: "persistent" as Effort },
     { model: "gemini-4-neon", effort: "none" as Effort },
     { model: "gemini-unknown", effort: "medium" as Effort },
   ]) {

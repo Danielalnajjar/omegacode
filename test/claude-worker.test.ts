@@ -347,6 +347,9 @@ test("spec → SDK options: cwd/model/maxTurns/effort floor/instructions preset 
 
   await worker.runAgent(spec({ effort: "max" }), ctx())
   assert.equal(calls[3]!.options.effort, "max") // explicit "max" still passes through
+
+  await worker.runAgent(spec({ effort: "persistent" }), ctx())
+  assert.equal(calls[4]!.options.effort, "xhigh") // codex-only "persistent" maps like "ultra"
 })
 
 test("claudeAgent selects a user-level SDK agent without loading project or local settings", async t => {

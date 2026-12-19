@@ -13,7 +13,7 @@ export type Sandbox = "read-only" | "workspace-write" | "danger-full-access"
 
 // Shared provider reasoning-effort union. Each worker maps unsupported tiers to its backend's
 // nearest supported value; model strings and the exact effort menus remain provider-owned.
-export type Effort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+export type Effort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
 
 export type Approval = "never" | "on-request"
 

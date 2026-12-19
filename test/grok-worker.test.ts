@@ -266,6 +266,7 @@ test("effort maps onto grok-4.7 menu ids", async () => {
     ["xhigh", "xhigh"],
     ["max", "xhigh"],
     ["ultra", "xhigh"],
+    ["persistent", "xhigh"],
   ]
   for (const [effort, expected] of cases) {
     const h = harness([versionOk, happyRun])

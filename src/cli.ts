@@ -143,7 +143,7 @@ function numberFlag(flags: Flags, name: string): number | undefined {
 
 const PROVIDERS = PROVIDER_IDS
 const SANDBOXES: Sandbox[] = ["read-only", "workspace-write", "danger-full-access"]
-const EFFORTS: Effort[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+const EFFORTS: Effort[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
 
 function enumFlag<T extends string>(flags: Flags, name: string, allowed: readonly T[]): T | undefined {
   const raw = str(flags[name])

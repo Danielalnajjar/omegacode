@@ -115,8 +115,9 @@ export type CodexAskForApproval = "untrusted" | "on-failure" | "on-request" | "n
 
 // Keep this narrower than the app-server's open string: the full ladder including
 // Codex's nested-orchestration `ultra` mode passes through — workflows opt units
-// into subagent fan-out deliberately (e.g. review units at ultra).
-export type CodexReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+// into subagent fan-out deliberately (e.g. review units at ultra). `persistent`
+// keeps the turn working under Codex's long-running turn budget (gpt-6.3-astra).
+export type CodexReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
 
 export function toCodexSandboxMode(sandbox: Sandbox): CodexSandboxMode {
   switch (sandbox) {
@@ -173,6 +174,8 @@ export function toCodexEffort(effort: Effort | undefined): CodexReasoningEffort 
       return "max"
     case "ultra":
       return "ultra"
+    case "persistent":
+      return "persistent"
   }
 }
 

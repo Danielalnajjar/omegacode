@@ -132,10 +132,13 @@ Provider-native options stay deliberately provider-specific:
   `computer-use@openai-bundled` also enables the `node_repl` server it runs through, and a plugin
   whose manifest hooks call an MCP server (`browser@openai-bundled` calls `node_repl`) enables that
   server. Unknown names, names containing `.` (Codex request overrides cannot address them), a hook
-  server missing from that cwd's MCP inventory, remote plugins, and plugins whose manifest declares
-  apps fail before `thread/start`: Codex's remote-plugin gate
-  replaces the host's local curated plugins, and its app gate exposes every app connected to the
-  ChatGPT account rather than one plugin's. Without these options every MCP server and the process-spawning
+  server missing from that cwd's MCP inventory, unlisted remote plugins, and plugins whose manifest
+  declares apps fail before `thread/start`: Codex's remote-plugin gate replaces the host's local
+  curated plugins. `video-tool@openai-curated-remote` is the listed remote plugin: it turns on only
+  the Video Understanding ChatGPT app (`get_metadata`, `video_view`) by enabling Codex apps with every
+  app off by default and that one app on; the plugin's own skill does not load. The worker fails with
+  `plugin_unavailable` before its first turn when Codex lists no tools for that app on the host (Codex
+  not signed in with ChatGPT, or the account lacks the app). Without these options every MCP server and the process-spawning
   plugin/app/browser features are off; web search and image generation keep their host settings.
   Execution profiles keep their dedicated app-server boundary: MCP names must be
   profile-allowlisted, and plugins are rejected.

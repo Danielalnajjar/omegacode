@@ -125,9 +125,12 @@ const LEAN_DISABLED_FEATURES = [
 ] as const
 /** What a plugin needs beyond features.plugins on a lean thread that its manifest cannot express.
  *  (MCP servers its hooks call come from the manifest.) computer-use ships only a skill; its
- *  actions run through the host node_repl server. */
-const PLUGIN_REQUIREMENTS: Readonly<Record<string, { features: readonly string[]; mcpServers: readonly string[] }>> = {
+ *  actions run through the host node_repl server. A remote plugin is accepted only when listed here
+ *  with the ChatGPT apps it serves: its thread enables exactly those apps, not the plugin itself. */
+const PLUGIN_REQUIREMENTS: Readonly<Record<string, { features?: readonly string[]; mcpServers?: readonly string[]; apps?: readonly string[] }>> = {
   "computer-use@openai-bundled": { features: ["features.computer_use"], mcpServers: ["node_repl"] },
+  // Video Understanding's tools (get_metadata, video_view) are all read-only and closed-world.
+  "video-tool@openai-curated-remote": { apps: ["connector_openai_video_tool"] },
 }
 
 export const CODEX_SERVICE_TIERS = ["default", "flex", "priority", "fast"] as const
@@ -590,7 +593,7 @@ export class CodexWorker implements Worker {
       throw new AgentError({ provider: PROVIDER, code: "unsupported_option", message: profileToolError, retryable: false })
     }
     await this.waitForStarted(ctx.signal)
-    const threadToolConfig = await this.resolveThreadToolConfig(spec, ctx.signal)
+    const { config: threadToolConfig, appPlugins } = await this.resolveThreadToolConfig(spec, ctx.signal)
     const instructions = [spec.instructions]
     if (spec.codexChildRole !== undefined) {
       // V2 defaults to forking persisted history, which an ephemeral thread lacks.
@@ -660,6 +663,7 @@ export class CodexWorker implements Worker {
     }
     if (childProof) this.childRoleProofs.set(threadId, childProof)
     try {
+    await this.requireAppTools(threadId, appPlugins)
     // 2. Two-phase structured output — match the native Claude SDK behavior.
     //    A free-form WORKING turn (no schema → prose + tools, streamed to the
     //    transcript), then — only when a schema is set — a silent EXTRACTION turn
@@ -861,8 +865,10 @@ export class CodexWorker implements Worker {
   /** Leaf-valued thread/start overrides that turn on this agent's opted-in tools. Codex splits
    *  request override paths on "." without TOML quoting, so names containing "." cannot be addressed.
    *  A parent `mcp_servers` or `plugins` table would replace the launch table instead of merging. */
-  private async resolveThreadToolConfig(spec: AgentSpec, signal: AbortSignal): Promise<Record<string, boolean | number>> {
+  private async resolveThreadToolConfig(spec: AgentSpec, signal: AbortSignal): Promise<{ config: Record<string, boolean | number>; appPlugins: ReadonlyMap<string, string> }> {
     const config: Record<string, boolean | number> = {}
+    // Each ChatGPT app a selected remote plugin serves, keyed to that plugin.
+    const appPlugins = new Map<string, string>()
     const profileMcp = this.executionProfile === undefined ? "none" : resolveCodexExecutionProfile(this.executionProfile).mcp
     let cwdInventory: CodexMcpInventoryEntry[] | undefined
     // Explicit app-server args own the startup surface, so only opt-ins are checked against the cwd.
@@ -880,6 +886,7 @@ export class CodexWorker implements Worker {
     const plugins = spec.codexPlugins ?? []
     // Each MCP server a selected plugin needs, keyed to the first plugin that needs it.
     const pluginMcpServers = new Map<string, string>()
+    const localPlugins: string[] = []
     if (plugins.length) {
       const installed = await (this.pluginInventory ??= this.readPluginInventory(this.bin).then(parseCodexPluginInventory).catch((error: unknown) => {
         throw new AgentError({ provider: PROVIDER, code: "plugin_inventory_failed", message: `cannot inspect installed Codex plugins: ${error instanceof Error ? error.message : String(error)}`, retryable: false })
@@ -889,12 +896,17 @@ export class CodexWorker implements Worker {
         if (!plugin) {
           throw new AgentError({ provider: PROVIDER, code: "unknown_plugin", message: `codexPlugins names "${id}", which is not an installed Codex plugin`, retryable: false })
         }
-        // Both gates reach past the one plugin: features.remote_plugin swaps the host's local
-        // openai-curated plugins for their remote twins, and features.apps exposes every app
-        // connected to the ChatGPT account. A plugin that needs either is refused, not left inert.
+        // features.remote_plugin swaps the host's local openai-curated plugins for their remote
+        // twins, so a remote plugin never loads; a listed one contributes only its apps.
         if (plugin.remote) {
-          throw new AgentError({ provider: PROVIDER, code: "unsupported_plugin", message: `codexPlugins names "${id}", a remote plugin; a lean thread cannot enable features.remote_plugin, which replaces this host's local openai-curated plugins`, retryable: false })
+          const apps = PLUGIN_REQUIREMENTS[id]?.apps
+          if (!apps?.length) {
+            throw new AgentError({ provider: PROVIDER, code: "unsupported_plugin", message: `codexPlugins names "${id}", a remote plugin with no app allowlist in OmegaCode; a lean thread cannot enable features.remote_plugin, which replaces this host's local openai-curated plugins`, retryable: false })
+          }
+          for (const app of apps) appPlugins.set(app, id)
+          continue
         }
+        localPlugins.push(id)
         if (!plugin.root) {
           throw new AgentError({ provider: PROVIDER, code: "plugin_inventory_failed", message: `the Codex plugin inventory gives no local source path for "${id}"`, retryable: false })
         }
@@ -902,17 +914,27 @@ export class CodexWorker implements Worker {
           throw new AgentError({ provider: PROVIDER, code: "plugin_inventory_failed", message: `cannot read the manifest or hooks of Codex plugin "${id}": ${error instanceof Error ? error.message : String(error)}`, retryable: false })
         })
         if (declaresApps) {
-          throw new AgentError({ provider: PROVIDER, code: "unsupported_plugin", message: `codexPlugins names "${id}", whose manifest declares apps; a lean thread cannot enable features.apps for one plugin, because it exposes every app connected to the ChatGPT account`, retryable: false })
+          throw new AgentError({ provider: PROVIDER, code: "unsupported_plugin", message: `codexPlugins names "${id}", whose manifest declares apps; OmegaCode enables apps only for the remote plugins it lists with their app ids`, retryable: false })
         }
         for (const name of [...PLUGIN_REQUIREMENTS[id]?.mcpServers ?? [], ...hookMcpServers]) {
           if (!pluginMcpServers.has(name)) pluginMcpServers.set(name, id)
         }
       }
-      config["features.plugins"] = true
-      // features.plugins loads every host-enabled plugin, so every other installed plugin is switched off.
-      for (const { id } of installed) config[`plugins.${threadOverrideSegment("plugin", id)}.enabled`] = plugins.includes(id)
-      for (const id of plugins) {
-        for (const feature of PLUGIN_REQUIREMENTS[id]?.features ?? []) config[feature] = true
+      if (localPlugins.length) {
+        config["features.plugins"] = true
+        // features.plugins loads every host-enabled plugin, so every other installed plugin is switched off.
+        for (const { id } of installed) config[`plugins.${threadOverrideSegment("plugin", id)}.enabled`] = localPlugins.includes(id)
+        for (const id of localPlugins) {
+          for (const feature of PLUGIN_REQUIREMENTS[id]?.features ?? []) config[feature] = true
+        }
+      }
+      if (appPlugins.size) {
+        // features.apps exposes every app connected to the ChatGPT account; the default switches
+        // them all off and each selected app back on. Tool suggestions would offer to install more.
+        config["features.apps"] = true
+        config["features.tool_suggest"] = false
+        config["apps._default.enabled"] = false
+        for (const app of appPlugins.keys()) config[`apps.${threadOverrideSegment("app", app)}.enabled`] = true
       }
     }
     const mcpServers = [...new Set([...spec.codexMcpServers ?? [], ...pluginMcpServers.keys()])]
@@ -930,7 +952,20 @@ export class CodexWorker implements Worker {
     if (plugins.length || mcpServers.length || (profileMcp !== "none" && profileMcp.allowedServerNames.length)) {
       config.mcp_optional_startup_grace_ms = 0
     }
-    return config
+    return { config, appPlugins }
+  }
+
+  /** A selected app is usable only when the ChatGPT apps server lists its tools for this thread. A
+   *  host whose Codex is not signed in with ChatGPT, or an account without the app, fails here
+   *  instead of running the turn without the tools. */
+  private async requireAppTools(threadId: string, appPlugins: ReadonlyMap<string, string>): Promise<void> {
+    for (const [connectorId, plugin] of appPlugins) {
+      const result = await this.request("mcpServerStatus/list", { threadId, serverName: "codex_apps", connectorId, detail: "toolsAndAuthOnly" })
+      const servers = isObject(result) && Array.isArray(result.data) ? result.data : []
+      if (!servers.some((server) => isObject(server) && isObject(server.tools) && Object.keys(server.tools).length > 0)) {
+        throw new AgentError({ provider: PROVIDER, code: "plugin_unavailable", message: `codexPlugins entry "${plugin}" needs ChatGPT app ${connectorId}, but Codex lists no tools for it on this host; Codex must be signed in with a ChatGPT account that has the app`, retryable: false })
+      }
+    }
   }
 
   private loadMcpInventory(cwd: string): Promise<string> {

@@ -1328,10 +1328,10 @@ test("plugins that need the app or remote-plugin gate, or have no readable manif
     ] })],
   })
   for (const [id, code, message] of [
-    ["vercel@openai-curated", "unsupported_plugin", /codexPlugins names "vercel@openai-curated", whose manifest declares apps; a lean thread cannot enable features\.apps for one plugin/],
+    ["vercel@openai-curated", "unsupported_plugin", /codexPlugins names "vercel@openai-curated", whose manifest declares apps; OmegaCode enables apps only for the remote plugins it lists/],
     ["convex@openai-curated", "unsupported_plugin", /"convex@openai-curated", whose manifest declares apps/],
     ["linear@openai-curated", "unsupported_plugin", /"linear@openai-curated", whose manifest declares apps/],
-    ["github@openai-curated-remote", "unsupported_plugin", /"github@openai-curated-remote", a remote plugin; a lean thread cannot enable features\.remote_plugin/],
+    ["github@openai-curated-remote", "unsupported_plugin", /"github@openai-curated-remote", a remote plugin with no app allowlist in OmegaCode; a lean thread cannot enable features\.remote_plugin/],
     ["broken@local", "plugin_inventory_failed", /cannot read the manifest or hooks of Codex plugin "broken@local": .*ENOENT/],
     ["pathless@local", "plugin_inventory_failed", /gives no local source path for "pathless@local"/],
   ] as const) {
@@ -1341,6 +1341,86 @@ test("plugins that need the app or remote-plugin gate, or have no readable manif
     )
   }
   assert.equal(threadStarts.length, 0)
+  await worker.shutdown()
+})
+
+test("a listed remote plugin enables only its ChatGPT app, and fails on a thread whose apps server lacks it", async () => {
+  const threadStarts: any[] = []
+  const statusRequests: any[] = []
+  let turnStarts = 0
+  let videoTools: Record<string, unknown> = { "video_understanding.get_metadata": {}, "video_understanding.video_view": {} }
+  let runtimeStatus = "starting"
+  // The host config names another app (plugin overlays land in the same table) and the video app.
+  let configuredApps: Record<string, unknown> = { _default: null, connector_gmail: { enabled: true }, connector_openai_video_tool: { enabled: true, default_tools_enabled: null, tools: null } }
+  const { worker } = toolWorker(threadStarts, {
+    readPluginInventory: async () => [JSON.stringify({ installed: [
+      await localPlugin("build-ios-apps@openai-curated", { name: "build-ios-apps", skills: "./skills/" }),
+      { pluginId: "video-tool@openai-curated-remote", source: { source: "remote", id: "plugin_connector_1p_video" } },
+      { pluginId: "gmail@openai-curated-remote", source: { source: "remote", id: "plugin_connector_1p_gmail" } },
+    ] })],
+    onServerReq: (child, req) => {
+      if (req.method === "thread/start") threadStarts.push(req.params)
+      if (req.method === "turn/start") turnStarts += 1
+      if (req.method === "config/read") {
+        assert.deepEqual(req.params, { cwd: "/tmp/work" })
+        child.pushLine({ jsonrpc: "2.0", id: req.id, result: { config: { apps: configuredApps }, origins: {} } })
+      }
+      if (req.method === "mcpServerStatus/list") {
+        statusRequests.push(req.params)
+        child.pushLine({ jsonrpc: "2.0", id: req.id, result: { data: [{ name: "codex_apps", runtimeStatus, toolsError: null, tools: videoTools }], nextCursor: null } })
+      }
+    },
+  })
+  await worker.runAgent(spec({ codexPlugins: ["video-tool@openai-curated-remote"] }), ctx())
+  assert.deepEqual(threadStarts.at(-1).config, {
+    "features.context_management": false,
+    mcp_optional_startup_grace_ms: 0,
+    "features.apps": true,
+    "features.tool_suggest": false,
+    "apps._default.enabled": false,
+    "apps.connector_gmail.enabled": false,
+    "apps.connector_openai_video_tool.enabled": true,
+  })
+  assert.deepEqual(statusRequests, [{ threadId: "thread-1", serverName: "codex_apps", connectorId: "connector_openai_video_tool", detail: "toolsAndAuthOnly" }])
+  // Beside a local plugin, every other installed plugin, the remote one included, stays off.
+  await worker.runAgent(spec({ codexPlugins: ["build-ios-apps@openai-curated", "video-tool@openai-curated-remote"] }), ctx())
+  const mixed = threadStarts.at(-1).config
+  assert.equal(mixed["features.plugins"], true)
+  assert.equal(mixed["plugins.build-ios-apps@openai-curated.enabled"], true)
+  assert.equal(mixed["plugins.video-tool@openai-curated-remote.enabled"], false)
+  assert.equal(mixed["apps.connector_openai_video_tool.enabled"], true)
+  await worker.runAgent(spec(), ctx())
+  assert.equal(statusRequests.length, 2)
+
+  const turnsBefore = turnStarts
+  const unavailable = async (pattern: RegExp) => assert.rejects(
+    worker.runAgent(spec({ codexPlugins: ["video-tool@openai-curated-remote"] }), ctx()),
+    (error: unknown) => error instanceof AgentError && error.code === "plugin_unavailable" && error.retryable === false && pattern.test(error.message),
+  )
+  runtimeStatus = "failed"
+  await unavailable(/needs ChatGPT app connector_openai_video_tool, but Codex lists no usable tools for it on this host \(apps server failed\)/)
+  runtimeStatus = "starting"
+  videoTools = {}
+  await unavailable(/codexPlugins entry "video-tool@openai-curated-remote" needs ChatGPT app connector_openai_video_tool, but Codex lists no usable tools for it on this host/)
+  const startsBefore = threadStarts.length
+  configuredApps = { connector_openai_video_tool: { enabled: true, default_tools_enabled: false } }
+  await unavailable(/needs ChatGPT app connector_openai_video_tool, whose tools this host's Codex config switches off/)
+  assert.equal(threadStarts.length, startsBefore)
+  assert.equal(turnStarts, turnsBefore)
+  videoTools = { "video_understanding.get_metadata": { title: "get_metadata" }, "video_understanding.video_view": { title: "video_view" } }
+  // A disabled tool counts by name or title; an unrelated one does not block the app.
+  configuredApps = { connector_openai_video_tool: { enabled: true, tools: { video_view: { enabled: false } } } }
+  await unavailable(/needs ChatGPT app connector_openai_video_tool, whose tools video_understanding\.video_view this host's Codex config switches off/)
+  configuredApps = { connector_openai_video_tool: { enabled: true, tools: { "video_understanding.get_metadata": { enabled: false } } } }
+  await unavailable(/whose tools video_understanding\.get_metadata this host's Codex config switches off/)
+  assert.equal(turnStarts, turnsBefore)
+  configuredApps = { connector_openai_video_tool: { enabled: true, tools: { retired_tool: { enabled: false } } } }
+  await worker.runAgent(spec({ codexPlugins: ["video-tool@openai-curated-remote"] }), ctx())
+  assert.equal(turnStarts, turnsBefore + 1)
+  await assert.rejects(
+    worker.runAgent(spec({ codexPlugins: ["gmail@openai-curated-remote"] }), ctx()),
+    (error: unknown) => error instanceof AgentError && error.code === "unsupported_plugin" && /a remote plugin with no app allowlist/.test(error.message),
+  )
   await worker.shutdown()
 })
 

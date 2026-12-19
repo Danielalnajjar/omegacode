@@ -593,7 +593,7 @@ export class CodexWorker implements Worker {
       throw new AgentError({ provider: PROVIDER, code: "unsupported_option", message: profileToolError, retryable: false })
     }
     await this.waitForStarted(ctx.signal)
-    const { config: threadToolConfig, appPlugins } = await this.resolveThreadToolConfig(spec, ctx.signal)
+    const { config: threadToolConfig, appPlugins, appDisabledTools } = await this.resolveThreadToolConfig(spec, ctx.signal)
     const instructions = [spec.instructions]
     if (spec.codexChildRole !== undefined) {
       // V2 defaults to forking persisted history, which an ephemeral thread lacks.
@@ -663,7 +663,7 @@ export class CodexWorker implements Worker {
     }
     if (childProof) this.childRoleProofs.set(threadId, childProof)
     try {
-    await this.requireAppTools(threadId, appPlugins, ctx.signal)
+    await this.requireAppTools(threadId, appPlugins, appDisabledTools, ctx.signal)
     // 2. Two-phase structured output — match the native Claude SDK behavior.
     //    A free-form WORKING turn (no schema → prose + tools, streamed to the
     //    transcript), then — only when a schema is set — a silent EXTRACTION turn
@@ -865,10 +865,12 @@ export class CodexWorker implements Worker {
   /** Leaf-valued thread/start overrides that turn on this agent's opted-in tools. Codex splits
    *  request override paths on "." without TOML quoting, so names containing "." cannot be addressed.
    *  A parent `mcp_servers` or `plugins` table would replace the launch table instead of merging. */
-  private async resolveThreadToolConfig(spec: AgentSpec, signal: AbortSignal): Promise<{ config: Record<string, boolean | number>; appPlugins: ReadonlyMap<string, string> }> {
+  private async resolveThreadToolConfig(spec: AgentSpec, signal: AbortSignal): Promise<{ config: Record<string, boolean | number>; appPlugins: ReadonlyMap<string, string>; appDisabledTools: ReadonlyMap<string, readonly string[]> }> {
     const config: Record<string, boolean | number> = {}
     // Each ChatGPT app a selected remote plugin serves, keyed to that plugin.
     const appPlugins = new Map<string, string>()
+    // Tools of a selected app the host config switches off, by name or title.
+    const appDisabledTools = new Map<string, readonly string[]>()
     const profileMcp = this.executionProfile === undefined ? "none" : resolveCodexExecutionProfile(this.executionProfile).mcp
     let cwdInventory: CodexMcpInventoryEntry[] | undefined
     // Explicit app-server args own the startup surface, so only opt-ins are checked against the cwd.
@@ -940,9 +942,11 @@ export class CodexWorker implements Worker {
           const plugin = appPlugins.get(app)
           if (plugin === undefined) {
             config[`apps.${threadOverrideSegment("app", app)}.enabled`] = false
-          } else if (isObject(settings) && (settings.enabled === false || settings.default_tools_enabled === false
-            || Object.values(isObject(settings.tools) ? settings.tools : {}).some((tool) => isObject(tool) && tool.enabled === false))) {
+          } else if (isObject(settings) && (settings.enabled === false || settings.default_tools_enabled === false)) {
             throw new AgentError({ provider: PROVIDER, code: "plugin_unavailable", message: `codexPlugins entry "${plugin}" needs ChatGPT app ${app}, whose tools this host's Codex config switches off`, retryable: false })
+          } else if (isObject(settings) && isObject(settings.tools)) {
+            const disabled = Object.entries(settings.tools).filter(([, tool]) => isObject(tool) && tool.enabled === false).map(([name]) => name)
+            if (disabled.length) appDisabledTools.set(app, disabled)
           }
         }
         for (const app of appPlugins.keys()) config[`apps.${threadOverrideSegment("app", app)}.enabled`] = true
@@ -963,24 +967,30 @@ export class CodexWorker implements Worker {
     if (plugins.length || mcpServers.length || (profileMcp !== "none" && profileMcp.allowedServerNames.length)) {
       config.mcp_optional_startup_grace_ms = 0
     }
-    return { config, appPlugins }
+    return { config, appPlugins, appDisabledTools }
   }
 
   /** The `apps` table of the effective Codex config for this cwd, plugin-supplied app entries included. */
   private async readConfiguredApps(cwd: string, signal: AbortSignal): Promise<Record<string, unknown>> {
     const result = await untilAborted(this.request("config/read", { cwd }), signal)
-    const apps = isObject(result) && isObject(result.config) ? result.config.apps : undefined
+    if (!isObject(result) || !isObject(result.config)) {
+      throw new AgentError({ provider: PROVIDER, code: "plugin_inventory_failed", message: "Codex config/read returned no config, so the apps a video-only thread must switch off are unknown", retryable: false })
+    }
+    const apps = result.config.apps
     return isObject(apps) ? apps : {}
   }
 
   /** A selected app is usable only when the ChatGPT apps server lists its tools for this thread. A
    *  host whose Codex is not signed in with ChatGPT, or an account without the app, fails here
    *  instead of running the turn without the tools. */
-  private async requireAppTools(threadId: string, appPlugins: ReadonlyMap<string, string>, signal: AbortSignal): Promise<void> {
+  private async requireAppTools(threadId: string, appPlugins: ReadonlyMap<string, string>, appDisabledTools: ReadonlyMap<string, readonly string[]>, signal: AbortSignal): Promise<void> {
     for (const [connectorId, plugin] of appPlugins) {
       const result = await untilAborted(this.request("mcpServerStatus/list", { threadId, serverName: "codex_apps", connectorId, detail: "toolsAndAuthOnly" }), signal)
       const server = (isObject(result) && Array.isArray(result.data) ? result.data : []).find(isObject)
-      const tools = server && isObject(server.tools) ? Object.keys(server.tools).length : 0
+      const disabled = appDisabledTools.get(connectorId) ?? []
+      // Codex matches a per-tool setting by the tool's name, then its title.
+      const tools = Object.entries(server && isObject(server.tools) ? server.tools : {})
+        .filter(([name, tool]) => !disabled.includes(name) && !(isObject(tool) && typeof tool.title === "string" && disabled.includes(tool.title))).length
       const status = server?.runtimeStatus
       if (tools === 0 || status === "failed" || status === "authenticationRequired") {
         const detail = typeof server?.toolsError === "string" ? ` (${server.toolsError})` : typeof status === "string" ? ` (apps server ${status})` : ""

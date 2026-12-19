@@ -663,7 +663,7 @@ export class CodexWorker implements Worker {
     }
     if (childProof) this.childRoleProofs.set(threadId, childProof)
     try {
-    await this.requireAppTools(threadId, appPlugins)
+    await this.requireAppTools(threadId, appPlugins, ctx.signal)
     // 2. Two-phase structured output — match the native Claude SDK behavior.
     //    A free-form WORKING turn (no schema → prose + tools, streamed to the
     //    transcript), then — only when a schema is set — a silent EXTRACTION turn
@@ -934,6 +934,17 @@ export class CodexWorker implements Worker {
         config["features.apps"] = true
         config["features.tool_suggest"] = false
         config["apps._default.enabled"] = false
+        // An app the host config names keeps its own enabled value over the default, so each is switched off by name.
+        for (const [app, settings] of Object.entries(await this.readConfiguredApps(spec.cwd, signal))) {
+          if (app === "_default") continue
+          const plugin = appPlugins.get(app)
+          if (plugin === undefined) {
+            config[`apps.${threadOverrideSegment("app", app)}.enabled`] = false
+          } else if (isObject(settings) && (settings.enabled === false || settings.default_tools_enabled === false
+            || Object.values(isObject(settings.tools) ? settings.tools : {}).some((tool) => isObject(tool) && tool.enabled === false))) {
+            throw new AgentError({ provider: PROVIDER, code: "plugin_unavailable", message: `codexPlugins entry "${plugin}" needs ChatGPT app ${app}, whose tools this host's Codex config switches off`, retryable: false })
+          }
+        }
         for (const app of appPlugins.keys()) config[`apps.${threadOverrideSegment("app", app)}.enabled`] = true
       }
     }
@@ -955,15 +966,25 @@ export class CodexWorker implements Worker {
     return { config, appPlugins }
   }
 
+  /** The `apps` table of the effective Codex config for this cwd, plugin-supplied app entries included. */
+  private async readConfiguredApps(cwd: string, signal: AbortSignal): Promise<Record<string, unknown>> {
+    const result = await untilAborted(this.request("config/read", { cwd }), signal)
+    const apps = isObject(result) && isObject(result.config) ? result.config.apps : undefined
+    return isObject(apps) ? apps : {}
+  }
+
   /** A selected app is usable only when the ChatGPT apps server lists its tools for this thread. A
    *  host whose Codex is not signed in with ChatGPT, or an account without the app, fails here
    *  instead of running the turn without the tools. */
-  private async requireAppTools(threadId: string, appPlugins: ReadonlyMap<string, string>): Promise<void> {
+  private async requireAppTools(threadId: string, appPlugins: ReadonlyMap<string, string>, signal: AbortSignal): Promise<void> {
     for (const [connectorId, plugin] of appPlugins) {
-      const result = await this.request("mcpServerStatus/list", { threadId, serverName: "codex_apps", connectorId, detail: "toolsAndAuthOnly" })
-      const servers = isObject(result) && Array.isArray(result.data) ? result.data : []
-      if (!servers.some((server) => isObject(server) && isObject(server.tools) && Object.keys(server.tools).length > 0)) {
-        throw new AgentError({ provider: PROVIDER, code: "plugin_unavailable", message: `codexPlugins entry "${plugin}" needs ChatGPT app ${connectorId}, but Codex lists no tools for it on this host; Codex must be signed in with a ChatGPT account that has the app`, retryable: false })
+      const result = await untilAborted(this.request("mcpServerStatus/list", { threadId, serverName: "codex_apps", connectorId, detail: "toolsAndAuthOnly" }), signal)
+      const server = (isObject(result) && Array.isArray(result.data) ? result.data : []).find(isObject)
+      const tools = server && isObject(server.tools) ? Object.keys(server.tools).length : 0
+      const status = server?.runtimeStatus
+      if (tools === 0 || status === "failed" || status === "authenticationRequired") {
+        const detail = typeof server?.toolsError === "string" ? ` (${server.toolsError})` : typeof status === "string" ? ` (apps server ${status})` : ""
+        throw new AgentError({ provider: PROVIDER, code: "plugin_unavailable", message: `codexPlugins entry "${plugin}" needs ChatGPT app ${connectorId}, but Codex lists no usable tools for it on this host${detail}; Codex must be signed in with a ChatGPT account that has the app`, retryable: false })
       }
     }
   }

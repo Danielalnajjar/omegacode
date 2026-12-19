@@ -159,6 +159,8 @@ test("toCodexEffort preserves every supported Codex level, including max", () =>
   assert.equal(toCodexEffort("high"), "high")
   assert.equal(toCodexEffort("xhigh"), "xhigh")
   assert.equal(toCodexEffort("max"), "max")
+  assert.equal(toCodexEffort("ultra"), "ultra")
+  assert.equal(toCodexEffort("persistent"), "persistent")
 })
 
 // ---------------------------------------------------------------------------

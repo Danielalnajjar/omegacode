@@ -259,7 +259,7 @@ and typechecking. Schemas are **JSON Schema** (the portable default that maps st
 | `models` | `{ astra, fable, opus, … }` (frozen) | The current model id per family, owned by `src/dsl/models.ts`; built-ins pin with `model: models.astra` so a model move edits only that file. |
 
 **`AgentOpts`:** `{ provider?: "codex" | "claude-code" | "opencode" | "pi" | "grok" | "muse", label?, phase?, model?, effort?:
-"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max" (the shared provider union; each worker maps
+"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|"persistent" (the shared provider union; each worker maps
 only the levels its backend does not support), cwd?, sandbox?:
 "read-only"|"workspace-write"|"danger-full-access", approval?: "never"|"on-request", instructions?,
 schema?: JSONSchema, worktree?: boolean | string, key?: string, maxTurns?: number, serviceTier?:

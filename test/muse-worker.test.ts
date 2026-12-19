@@ -251,7 +251,7 @@ test("Muse preflight rejections", async () => {
   assert.equal(MUSE_MIN_VERSION, "1.3.0")
 })
 
-for (const effort of ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as Effort[]) {
+for (const effort of ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as Effort[]) {
   // Regression: every effort is forwarded unchanged, including max and ultra.
   test(`Muse effort ${effort} and explicit full access`, async () => {
     const { worker, spawned } = harness([versionOk, p => { p.pushLine(terminal()); p.end(0) }])

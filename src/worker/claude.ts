@@ -79,12 +79,12 @@ export interface ClaudeWorkerOpts {
 }
 
 // The SDK supports low/medium/high/xhigh/max. The codex-only tiers ("none", "minimal") have no
-// Claude equivalent, so they map to the SDK's lowest level; codex-only "ultra" maps to "xhigh"
+// Claude equivalent, so they map to the SDK's lowest level; codex-only "ultra" and "persistent" map to "xhigh"
 // rather than uncapped "max" (matching pi/grok); explicit "max" and the rest pass through unchanged.
 type ClaudeEffort = "low" | "medium" | "high" | "xhigh" | "max"
 function toClaudeEffort(effort: Effort): ClaudeEffort {
   if (effort === "none" || effort === "minimal") return "low"
-  if (effort === "ultra") return "xhigh"
+  if (effort === "ultra" || effort === "persistent") return "xhigh"
   return effort
 }
 

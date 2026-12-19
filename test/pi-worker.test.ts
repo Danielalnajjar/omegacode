@@ -197,6 +197,8 @@ test("effort → --thinking mapping covers every tier (none→off, max→xhigh)"
     ["high", "high"],
     ["xhigh", "xhigh"],
     ["max", "xhigh"],
+    ["ultra", "xhigh"],
+    ["persistent", "xhigh"],
   ]
   for (const [effort, thinking] of cases) {
     const h = harness([versionOk, happyRun])

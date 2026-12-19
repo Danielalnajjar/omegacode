@@ -988,11 +988,14 @@ export class CodexWorker implements Worker {
       const result = await untilAborted(this.request("mcpServerStatus/list", { threadId, serverName: "codex_apps", connectorId, detail: "toolsAndAuthOnly" }), signal)
       const server = (isObject(result) && Array.isArray(result.data) ? result.data : []).find(isObject)
       const disabled = appDisabledTools.get(connectorId) ?? []
-      // Codex matches a per-tool setting by the tool's name, then its title.
       const tools = Object.entries(server && isObject(server.tools) ? server.tools : {})
-        .filter(([name, tool]) => !disabled.includes(name) && !(isObject(tool) && typeof tool.title === "string" && disabled.includes(tool.title))).length
+      // Codex matches a per-tool setting by the tool's name, then its title.
+      const off = tools.filter(([name, tool]) => disabled.includes(name) || (isObject(tool) && typeof tool.title === "string" && disabled.includes(tool.title)))
+      if (off.length) {
+        throw new AgentError({ provider: PROVIDER, code: "plugin_unavailable", message: `codexPlugins entry "${plugin}" needs ChatGPT app ${connectorId}, whose tools ${off.map(([name]) => name).join(", ")} this host's Codex config switches off`, retryable: false })
+      }
       const status = server?.runtimeStatus
-      if (tools === 0 || status === "failed" || status === "authenticationRequired") {
+      if (tools.length === 0 || status === "failed" || status === "authenticationRequired") {
         const detail = typeof server?.toolsError === "string" ? ` (${server.toolsError})` : typeof status === "string" ? ` (apps server ${status})` : ""
         throw new AgentError({ provider: PROVIDER, code: "plugin_unavailable", message: `codexPlugins entry "${plugin}" needs ChatGPT app ${connectorId}, but Codex lists no usable tools for it on this host${detail}; Codex must be signed in with a ChatGPT account that has the app`, retryable: false })
       }

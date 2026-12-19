@@ -1409,8 +1409,10 @@ test("a listed remote plugin enables only its ChatGPT app, and fails on a thread
   assert.equal(turnStarts, turnsBefore)
   videoTools = { "video_understanding.get_metadata": { title: "get_metadata" }, "video_understanding.video_view": { title: "video_view" } }
   // A disabled tool counts by name or title; an unrelated one does not block the app.
-  configuredApps = { connector_openai_video_tool: { enabled: true, tools: { get_metadata: { enabled: false }, "video_understanding.video_view": { enabled: false } } } }
-  await unavailable(/needs ChatGPT app connector_openai_video_tool, but Codex lists no usable tools for it on this host/)
+  configuredApps = { connector_openai_video_tool: { enabled: true, tools: { video_view: { enabled: false } } } }
+  await unavailable(/needs ChatGPT app connector_openai_video_tool, whose tools video_understanding\.video_view this host's Codex config switches off/)
+  configuredApps = { connector_openai_video_tool: { enabled: true, tools: { "video_understanding.get_metadata": { enabled: false } } } }
+  await unavailable(/whose tools video_understanding\.get_metadata this host's Codex config switches off/)
   assert.equal(turnStarts, turnsBefore)
   configuredApps = { connector_openai_video_tool: { enabled: true, tools: { retired_tool: { enabled: false } } } }
   await worker.runAgent(spec({ codexPlugins: ["video-tool@openai-curated-remote"] }), ctx())

@@ -47,7 +47,7 @@ export type ClaudeProfileResolver = (profileId: string, signal: AbortSignal) => 
  * or more token characters, is masked, so no credential can reach a log through it.
  */
 function bbFailure(error: ExecFileException, stderr: string): string {
-  const line = stderr.split("\n").map((l) => l.replace(/[^\x20-\x7e]/g, "").trim()).find(Boolean)
+  const line = stderr.split("\n").map((l) => l.replace(/[\x00-\x1f\x7f]/g, "").trim()).find(Boolean)
   if (!line) return typeof error.code === "string" ? error.code : `exit ${error.code ?? error.signal}`
   return line.replace(/\S+@\S+/g, "[redacted]").replace(/[\w+=-]{16,}/g, "[redacted]").slice(0, 300).replace(/\.$/, "")
 }

@@ -86,32 +86,6 @@ function basePath(name: string): string {
   return join(remoteRoot(), "worktrees", `${name}.base`)
 }
 
-/** The branches an attempt asked for; the cache keeps them while the attempt exists. */
-function manifestPath(name: string): string {
-  return join(remoteRoot(), "worktrees", `${name}.branches`)
-}
-
-interface Manifest {
-  repo: string
-  generation: number
-  branches: Record<string, string>
-}
-
-/** What the attempts now on this cache asked for. */
-function liveManifests(repo: string): Manifest[] {
-  const suffix = ".branches"
-  return readdirSync(join(remoteRoot(), "worktrees"))
-    .filter((file) => file.endsWith(suffix) && !abandoned(file.slice(0, -suffix.length)))
-    .flatMap((file) => {
-      try {
-        const manifest = JSON.parse(readFileSync(join(remoteRoot(), "worktrees", file), "utf8")) as Manifest
-        return manifest.repo === repo ? [manifest] : []
-      } catch {
-        return [] // removed by its attempt's cleanup meanwhile
-      }
-    })
-}
-
 function renewLease(name: string): void {
   try {
     writeFileSync(leasePath(name), String(Date.now()))
@@ -248,8 +222,8 @@ async function prepare(req: PrepareRequest, payload: Buffer, signal: AbortSignal
   const name = requireSafe("name", req.name, SAFE_NAME)
   const base = requireSafe("base", req.base, SHA)
   if (!Number.isSafeInteger(req.generation) || req.generation <= 0) throw new HelperError("bad_request", `invalid generation: ${JSON.stringify(req.generation)}`)
-  const branches = req.branches ?? {}
-  for (const [branch, sha] of Object.entries(branches)) {
+  const branches = Object.entries(req.branches ?? {})
+  for (const [branch, sha] of branches) {
     requireSafe("branch commit", sha, SHA)
     // Branch names come from `git for-each-ref refs/heads` on the run's side; refuse anything else.
     if (typeof branch !== "string" || !branch || branch.startsWith("-") || branch.includes("..") || /[\s~^:?*[\\]/.test(branch)) {
@@ -281,8 +255,8 @@ async function prepare(req: PrepareRequest, payload: Buffer, signal: AbortSignal
   return { path }
 }
 
-/** Fetch the run's bundle into the cache and set the branches its live attempts asked for. */
-async function syncCache(repo: string, name: string, base: string, branches: Record<string, string>, generation: number, payload: Buffer): Promise<void> {
+/** Fetch the run's bundle into the cache and mirror its branches there. */
+async function syncCache(repo: string, name: string, base: string, branches: Array<[string, string]>, generation: number, payload: Buffer): Promise<void> {
   if (!existsSync(join(repo, "HEAD"))) {
     mkdirSync(repo, { recursive: true })
     await git(repo, ["init", "--bare", "-q"])
@@ -300,32 +274,35 @@ async function syncCache(repo: string, name: string, base: string, branches: Rec
       if (scratch) await git(repo, ["update-ref", "--stdin"], scratch + "\n").catch(() => {})
     }
   }
-  const wantedCommits = [...new Set([base, ...Object.values(branches)])]
+  const wantedCommits = [...new Set([base, ...branches.map(([, s]) => s)])]
   const found = await git(repo, ["cat-file", "--batch-check=%(objecttype)"], wantedCommits.map((sha) => `${sha}^{commit}`).join("\n") + "\n")
   found.split("\n").forEach((type, i) => {
     if (type !== "commit") throw new HelperError("base_missing", `commit ${wantedCommits[i]} is not in ${repo} after the transfer`)
   })
-  // The cache holds only branches its live attempts asked for, so a name an agent did not ask for
-  // fails there instead of resolving to an old tip. This attempt sets only its own, and leaves one a
-  // live attempt read later than it did, so a delayed prepare cannot rewind it. Branches checked out by
-  // live worktrees (the internal omegacode/* ones, or any an agent switched to) are never touched.
-  const others = liveManifests(repo)
-  const held = new Set([...others.flatMap((m) => Object.keys(m.branches)), ...Object.keys(branches)])
-  const newer = new Set(others.filter((m) => m.generation > generation).flatMap((m) => Object.keys(m.branches)))
-  await git(repo, ["worktree", "prune"]).catch(() => {})
-  const listing = await git(repo, ["worktree", "list", "--porcelain"])
-  const checkedOut = new Set(listing.split("\n").filter((l) => l.startsWith("branch refs/heads/")).map((l) => l.slice("branch refs/heads/".length)))
-  const keep = (branch: string): boolean => branch.startsWith("omegacode/") || checkedOut.has(branch)
-  const current = await git(repo, ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"])
-  const deletes = (current ? current.split("\n") : []).filter((branch) => !keep(branch) && !held.has(branch)).map((branch) => `delete refs/heads/${branch}`)
-  // A have ref per commit, so a branch deleted here is not sent again when a later agent asks for it.
-  const updates = wantedCommits.map((sha) => `update refs/omegacode/have/${sha} ${sha}`)
-  for (const [branch, sha] of Object.entries(branches)) if (!keep(branch) && !newer.has(branch)) updates.push(`update refs/heads/${branch} ${sha}`)
+  const deletes: string[] = []
+  const updates = [`update refs/omegacode/have/${base} ${base}`]
+  // Mirror the run's branches so later agents can name earlier agents' branches, but only from
+  // a newer snapshot than the last one applied: a delayed older prepare must not rewind or
+  // delete a branch a running agent already reads. Branches checked out by live worktrees
+  // (the internal omegacode/* ones, or any an agent switched to) are never touched.
+  const applied = Number(await git(repo, ["config", "--get", "omegacode.generation"]).catch(() => "0"))
+  if (generation > applied) {
+    await git(repo, ["worktree", "prune"]).catch(() => {})
+    const listing = await git(repo, ["worktree", "list", "--porcelain"])
+    const checkedOut = new Set(listing.split("\n").filter((l) => l.startsWith("branch refs/heads/")).map((l) => l.slice("branch refs/heads/".length)))
+    const keep = (branch: string): boolean => branch.startsWith("omegacode/") || checkedOut.has(branch)
+    const wanted = new Map(branches.filter(([branch]) => !keep(branch)))
+    const current = await git(repo, ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"])
+    for (const branch of current ? current.split("\n") : []) {
+      if (!keep(branch) && !wanted.has(branch)) deletes.push(`delete refs/heads/${branch}`)
+    }
+    for (const [branch, sha] of wanted) updates.push(`update refs/heads/${branch} ${sha}`)
+  }
   // Deletes go first, in their own transaction: a branch renamed between `feat` and `feat/x`
   // cannot be deleted and created in one (git refuses the directory/file conflict).
   if (deletes.length > 0) await git(repo, ["update-ref", "--stdin"], deletes.join("\n") + "\n")
   await git(repo, ["update-ref", "--stdin"], updates.join("\n") + "\n")
-  writeFileSync(manifestPath(name), JSON.stringify({ repo, generation, branches } satisfies Manifest))
+  if (generation > applied) await git(repo, ["config", "omegacode.generation", String(generation)])
 }
 
 /** No live agent and no lease renewal for ABANDONED_MS: the run that owned it died. */
@@ -429,7 +406,6 @@ async function removeAttempt(repo: string, name: string): Promise<void> {
   await git(repo, ["update-ref", "-d", `refs/omegacode/out/${name}`]).catch(() => {})
   rmSync(leasePath(name), { force: true })
   rmSync(basePath(name), { force: true })
-  rmSync(manifestPath(name), { force: true })
   rmSync(pidPath(name), { force: true })
 }
 
@@ -495,8 +471,6 @@ async function collect(req: CollectRequest, send: (line: ReplyBody, bytes?: Buff
     const ref = `refs/omegacode/out/${name}`
     const file = join(remoteRoot(), "worktrees", `${name}.out.bundle`)
     await git(path, ["update-ref", ref, head])
-    // Kept after cleanup, so a later agent here that asks for this branch is not sent it.
-    await git(path, ["update-ref", `refs/omegacode/have/${head}`, head])
     await git(path, ["bundle", "create", "-q", file, ref, `^${base}`])
     try {
       const bytes = readFileSync(file)

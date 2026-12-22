@@ -223,7 +223,7 @@ export class Instaboxes {
       const env = shown.environment
       if (shown.thread?.archivedAt) throw new Error(`holder thread ${threadId} was archived`)
       if (env?.status === "error" || env?.status === "destroyed") throw new Error(`thread VM of ${threadId} is ${env.status}${env.statusMessage ? `: ${env.statusMessage}` : ""}`)
-      if (!env && shown.thread?.status === "error") throw new Error(`thread VM of ${threadId} was not created: ${await provisioningError(threadId, signal) ?? failureText(shown)}`)
+      if (!env && shown.thread?.status === "error") throw new Error(`thread VM of ${threadId} was not created: ${failureText(shown)}`)
       if (env?.status === "ready" && env.hostId) {
         if (shown.thread?.status === "error") process.stderr.write(`omegacode: instabox ${name}: the holder thread's ${holder.provider} turn failed (${failureText(shown)}); the per-route sign-in checks decide whether agents can run there\n`)
         hostId = env.hostId
@@ -285,13 +285,6 @@ function failureText(shown: ThreadShow): string {
   if (!failure) return "no failure detail; see the holder thread"
   const message = (failure as { message?: unknown; error?: { message?: unknown } }).message ?? (failure as { error?: { message?: unknown } }).error?.message
   return typeof message === "string" ? message.split("\n")[0]! : JSON.stringify(failure).slice(0, 300)
-}
-
-/** Why BB could not bring a holder's VM up, from its event log: `thread show` says only "provisioning". */
-async function provisioningError(threadId: string, signal: AbortSignal): Promise<string | undefined> {
-  const events = (await bb(["thread", "log", threadId, "--all", "--json"], signal).catch(() => [])) as Array<{ type?: string; data?: { message?: string; detail?: string } }>
-  const error = events.findLast((e) => e.type === "system/error")?.data
-  return (error?.detail || error?.message)?.trim().replace(/\s*\n\s*/g, " ").slice(0, 500)
 }
 
 function recordPath(runId: string, nonce: string): string {

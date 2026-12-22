@@ -280,7 +280,8 @@ export class Instaboxes {
     await bb(["thread", "archive", threadId, "--json"], signal, 2 * 60_000)
     const until = Date.now() + GONE_TIMEOUT_MS
     for (;;) {
-      const env = ((await bb(["thread", "show", threadId, "--json"], signal)) as ThreadShow).environment
+      // One failed read proves nothing either way: keep asking until the time is up.
+      const env = ((await bb(["thread", "show", threadId, "--json"], signal).catch(() => undefined)) as ThreadShow | undefined)?.environment
       if (env?.hostLifecycle === "removed") break
       if (Date.now() > until) throw new Error(`the lost thread VM of ${threadId} was still ${env?.hostLifecycle ?? "of unknown state"} after ${GONE_TIMEOUT_MS / 60_000} minutes`)
       await sleep(POLL_MS, undefined, { signal })

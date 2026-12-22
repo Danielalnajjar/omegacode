@@ -37,6 +37,8 @@ declare global {
     worktree?: boolean | string
     /** Run this agent and its isolated checkout on another BB machine listed in meta.machines. */
     machine?: string
+    /** With machine: the local branches to send there, so the agent can use them by name. */
+    branches?: string[]
     /** Pin a stable resume cache key; otherwise the chained key is used. */
     key?: string
     /** Hard cap on agent turns (provider-enforced where supported). */

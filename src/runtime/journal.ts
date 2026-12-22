@@ -48,7 +48,8 @@ export interface JournalResult {
   type: "result"
   key: string
   index: number
-  status: AgentStatus
+  /** `skipped`: ended by `omegacode skip`; its null result replays, as a completed one does. */
+  status: AgentStatus | "skipped"
   /** The agent's return value: final text, or the validated structured object. */
   result: unknown
   usage: AgentUsage
@@ -66,7 +67,7 @@ export type JournalEntry = { type: "origin"; origin: DispatchOrigin } | JournalM
 export interface LoadedJournal {
   origin?: DispatchOrigin
   meta?: JournalMeta
-  /** key -> result (last one wins on duplicates). Only `completed` results are replayable. */
+  /** key -> result (last one wins on duplicates). Only `completed` and `skipped` results are replayable. */
   results: Map<string, JournalResult>
   /**
    * key -> display index, from started AND result entries (so an interrupted agent that never

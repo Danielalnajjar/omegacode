@@ -201,6 +201,10 @@ export class ClaudeWorker implements Worker {
         ? { agent: spec.claudeAgent, settingSources: ["user"] as const }
         : { settingSources: [] }),
       settings: { autoMemoryEnabled: false },
+      // Opus 5.6 returns empty thinking text unless a summary is requested; adaptive is already the default mode.
+      thinking: { type: "adaptive", display: "summarized" },
+      // Nobody can answer: canUseTool would approve the question with no answer in it.
+      disallowedTools: ["AskUserQuestion"],
       permissionMode: "default",
       abortController: abort,
       env: buildClaudeWorkerEnv(env ?? process.env),
@@ -229,6 +233,7 @@ export class ClaudeWorker implements Worker {
     let stalledError: AgentError | undefined
     let stream: AsyncIterator<SDKMessage> | undefined
     let streamCompleted = false
+    let sawResponse = false
     try {
       // The CLI normally ends the stream with a `result` message carrying the final text, usage,
       // and structured output. When background tasks (Monitor / Bash run_in_background) straddle
@@ -274,6 +279,11 @@ export class ClaudeWorker implements Worker {
           break
         }
         const message = step.value
+        if (message.type === "stream_event" && !sawResponse) {
+          // The provider has begun answering, though thinking may stay silent for minutes (startup watchdog).
+          sawResponse = true
+          ctx.onProgress({ kind: "phase", phase: "claude-response" })
+        }
         if (message.type === "system" && (message.subtype === "model_refusal_no_fallback"
           || (message.subtype === "model_refusal_fallback" && message.direction === "retry" && message.scope !== "local"))) {
           throw new AgentError({ provider: "claude-code", code: "model_refusal", message: "Claude refused the request for safety", usage: observedUsage })
@@ -452,16 +462,17 @@ export function checkTool(sandbox: Sandbox, cwd: string, toolName: string, input
     return undefined
   }
 
-  if (toolName === "Bash") {
+  // Monitor runs its `command` in the same shell as Bash; one without a command (a WebSocket) is refused in read-only mode.
+  if (toolName === "Bash" || toolName === "Monitor") {
     const command = typeof input.command === "string" ? input.command : ""
     if (sandbox === "read-only") {
-      return isReadOnlyBash(command) ? undefined : `Bash command not allowed in read-only mode: ${command}`
+      return isReadOnlyBash(command) ? undefined : `${toolName} command not allowed in read-only mode: ${command}`
     }
     // workspace-write: Claude has no OS sandbox, so arbitrary shell can't be hard-confined the
     // way file tools are. Catch the unambiguous escapes (redirect targets / well-known write
     // programs naming paths outside cwd); the file-tool gate carries the hard boundary.
     const escape = bashWriteOutsideCwd(cwd, command)
-    if (escape) return `Bash writes outside the workspace: ${escape}`
+    if (escape) return `${toolName} writes outside the workspace: ${escape}`
     return undefined
   }
 

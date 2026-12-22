@@ -214,6 +214,7 @@ test("Claude enables partial messages so thinking stream_event deltas keep the s
   assert.equal(seenOptions?.includePartialMessages, true)
   assert.equal(res.text, "final")
   assert.deepEqual(events, [
+    { kind: "phase", phase: "claude-response" },
     { kind: "reasoning", text: "step 0step 1step 2step 3" },
     { kind: "text", text: "final" },
   ])

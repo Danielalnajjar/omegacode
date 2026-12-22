@@ -33,11 +33,11 @@ export const MODELS: Models = Object.freeze(Object.assign(Object.create(null), {
   /** Codex (OpenAI) Luna. */
   luna: "gpt-6-luna",
   /** Claude Code Opus; the Claude preflight probe's default. */
-  opus: "claude-opus-5-5",
+  opus: "claude-opus-5-6",
   /** Claude Code Fable. */
   fable: "claude-fable-5-2",
   /** Claude Code Sonnet. */
-  sonnet: "claude-sonnet-5-5",
+  sonnet: "claude-sonnet-5-6",
   /** Claude Code Haiku. */
   haiku: "claude-haiku-5-5",
   /** Grok CLI / Cursor ACP Grok 4.7. */

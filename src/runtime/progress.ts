@@ -60,10 +60,6 @@ export class TerminalRenderer {
             this.running.delete(e.index)
             this.write(`  ${C.red("✗")} [${e.index}] ${e.label} ${C.red("— " + (e.error ?? "failed"))}\n`)
           }
-        } else if (e.state === "skipped" && !this.finished.has(e.index)) {
-          this.finished.add(e.index)
-          this.running.delete(e.index)
-          this.write(C.dim(`  - [${e.index}] ${e.label} — skipped\n`))
         }
         this.maybeWorktree(e)
         break

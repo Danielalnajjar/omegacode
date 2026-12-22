@@ -157,7 +157,6 @@ omegacode run <name> --resume <runId>     # resume — only the changed suffix r
 omegacode run <name> --detach --json      # launch in background and print run metadata immediately
 omegacode status <runId> --json           # read native status from events.jsonl + heartbeat
 omegacode wait <runId> --json             # wait for terminal native JSON
-omegacode skip <runId> <label|index>      # end one agent; its agent() returns null, the rest go on
 omegacode doctor                          # check all provider binaries + minimum versions
 omegacode guide                           # print the full authoring guide
 ```
@@ -180,16 +179,10 @@ the flag. On expiry OmegaCode aborts that provider call and raises non-retryable
 continue, and the failed agent is recorded in the journal, transcript, and events.
 Run cancellation remains a distinct interruption.
 
-`omegacode skip <runId> <label|index>`, run on the machine that owns the run, ends one
-agent: its processes stop (allow about ten seconds), its `agent()` returns null, and nothing retries it, including a
-later `--resume`. Its edits are kept on its branch or worktree, as a failed agent's are. It
-names a started agent; a queued one can be skipped once it starts.
-
 Claude Code also has a 30-minute no-message watchdog on its SDK query stream,
-matching the Codex and Grok silence guards. It aborts the query and raises
+matching the Codex and Grok silence guards. It aborts the query and raises retryable
 `AgentError` code `turn_stalled`, naming the silence interval; each incoming SDK
-message resets the interval. On any provider, a stalled agent is retried from the start
-only if it is read-only or has reported no tool use; otherwise it fails and its edits stay. The programmatic `ClaudeWorker` option
+message resets the interval. The programmatic `ClaudeWorker` option
 `stallTimeoutMs` overrides it (`0` disables it). The wall-clock limit still applies
 when messages keep arriving.
 

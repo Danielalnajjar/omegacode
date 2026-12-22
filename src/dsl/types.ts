@@ -51,11 +51,6 @@ interface AgentOptsBase {
    * label). The name must be listed in meta.machines. See docs/adr/0003-remote-machine-agents.md.
    */
   machine?: string
-  /**
-   * With `machine`: the local branches to send there, so the agent can use them by name. Only its
-   * starting commit (HEAD) travels otherwise. A local agent already sees every branch.
-   */
-  branches?: string[]
   /** Pin a stable resume cache key; otherwise the chained key is used. */
   key?: string
   /** Hard cap on agent turns (provider-enforced where supported). */

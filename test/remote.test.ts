@@ -380,11 +380,11 @@ test("a delayed older branch manifest neither rewinds nor deletes the machine's 
 test("a branch renamed from feat to feat/x still mirrors to the machine", async () => {
   await withFixture(async (f) => {
     git(f.repo, ["branch", "feat"])
-    const first = await runWorkflow({ file: workflow(f, `return await agent("nothing", { machine: "Far", branches: ["feat"] })`), quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: f.transport })
+    const first = await runWorkflow({ file: workflow(f, `return await agent("nothing", { machine: "Far" })`), quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: f.transport })
     assert.equal(first.status, "completed", first.error)
     git(f.repo, ["branch", "-D", "feat"])
     git(f.repo, ["branch", "feat/x"])
-    const second = await runWorkflow({ file: workflow(f, `return await agent("commit:y.txt", { machine: "Far", branches: ["feat/x"] })`), quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: f.transport })
+    const second = await runWorkflow({ file: workflow(f, `return await agent("commit:y.txt", { machine: "Far" })`), quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: f.transport })
     assert.equal(second.status, "completed", second.error)
     const cache = join(f.farHome, "remote", "repos", readdirSync(join(f.farHome, "remote", "repos"))[0]!)
     assert.equal(git(cache, ["for-each-ref", "--format=%(refname)", "refs/heads/feat", "refs/heads/feat/"]), "refs/heads/feat/x")
@@ -421,7 +421,7 @@ test("the next setup on a machine removes worktrees left by a run that died, and
     const next = await runWorkflow({ file: workflow(f, `return await agent("nothing again", { machine: "Far" })`), quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: f.transport })
     assert.equal(next.status, "completed", next.error)
     const left = readdirSync(join(f.farHome, "remote", "worktrees")).sort()
-    assert.deepEqual(left, ["recent-1", "recent-1.base", "recent-1.branches", "recent-1.lease"])
+    assert.deepEqual(left, ["recent-1", "recent-1.base", "recent-1.lease"])
     const cache = join(f.farHome, "remote", "repos", `${repoKey}.git`)
     assert.equal(git(cache, ["for-each-ref", "--format=%(refname)", "refs/heads/omegacode/"]), "refs/heads/omegacode/recent-1")
     // crashed-1 held nothing beyond its base, so nothing was kept for it.

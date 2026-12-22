@@ -31,9 +31,9 @@ export interface PrepareRequest {
   /** This attempt's worktree name, `<runId>-<index>-<nonce>`; its internal branch is `omegacode/<name>`. */
   name: string
   base: string
-  /** When the run read its branches; where two attempts ask for one branch, the newer reading wins. */
+  /** When the run took its branch snapshot; the machine applies a manifest only if it is newer. */
   generation: number
-  /** The branches this agent asked for and their tips, so their names resolve on the machine. */
+  /** The run repository's branches: the cache's branches are set to these, so names resolve there. */
   branches: Record<string, string>
   /** Bundle bytes following this line (0 when the machine already has every object). */
   payloadBytes: number

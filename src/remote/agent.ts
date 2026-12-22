@@ -20,8 +20,12 @@ import { PROTOCOL_VERSION, type CollectReply, type HaveReply, type HelloReply, t
 
 const exec = promisify(execFile)
 
-/** Checkout transfer calls are bounded (and by the agent's deadline); a stuck one is a lost connection. */
-const TRANSFER_TIMEOUT_MS = 10 * 60_000
+/**
+ * Checkout transfer calls are bounded (and by the agent's deadline); a stuck one is a lost connection.
+ * InstaBox can pause a machine for about 40 minutes and bring it back with its connections intact, so
+ * a silent transfer gets longer than that. A silent `run` has no limit but the agent's deadline.
+ */
+const TRANSFER_TIMEOUT_MS = 60 * 60_000
 const CLEANUP_TIMEOUT_MS = 2 * 60_000
 const HELLO_TIMEOUT_MS = 30_000
 /** How long an aborted `run` may take to report before its ssh is killed. */

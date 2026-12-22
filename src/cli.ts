@@ -10,7 +10,8 @@ import { newRunId, runWorkflow, type RunOverrides } from "./runtime/run.js"
 import { compileWorkflowBody, parseWorkflow, WorkflowSyntaxError } from "./runtime/sandbox.js"
 import { listWorkflows, resolveWorkflowName, WorkflowNotFoundError } from "./runtime/registry.js"
 import { dataRoot, Journal, JournalNotFoundError, listRunIds, ResumePreconditionError, runDir } from "./runtime/journal.js"
-import { expectedLogPath, isValidRunId, listRuns, loadRunStatus, parseEvents, type AgentCounts, type RunStatusSnapshot } from "./runtime/run-store.js"
+import { expectedLogPath, isValidRunId, listRuns, loadRunStatus, parseEvents, type AgentCounts, type AgentSnapshot, type RunStatusSnapshot } from "./runtime/run-store.js"
+import { requestSkip } from "./runtime/skip.js"
 import { WorkflowError } from "./runtime/primitives.js"
 import { MachineError } from "./remote/machines.js"
 import { parseTtl, type InstaboxOptions } from "./remote/instabox.js"
@@ -175,6 +176,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       return cmdStatus(flags)
     case "wait":
       return cmdWait(flags)
+    case "skip":
+      return cmdSkip(flags)
     case "otel-export":
       return cmdOtelExport(flags)
     case "serve":
@@ -696,6 +699,11 @@ function appendValue(args: string[], name: string, value: string | number | null
   args.push(`--${name}`, String(value))
 }
 
+/** How long `skip` waits for the run to confirm; the run looks for requests every second. */
+const SKIP_CONFIRM_MS = 30_000
+
+const isTerminalAgent = (a: AgentSnapshot): boolean => a.state === "done" || a.state === "failed" || a.state === "skipped"
+
 async function cmdStatus(flags: Flags): Promise<void> {
   const runId = (flags._ as string[])[1]
   if (!runId) return commandError(flags, "usage: omegacode status <runId> [--json]")
@@ -703,6 +711,40 @@ async function cmdStatus(flags: Flags): Promise<void> {
   const snapshot = await loadRunStatus(runId)
   if (!snapshot) return commandError(flags, `run not found: ${runId}`)
   writeStatus(snapshot, flags)
+}
+
+/** End one agent of a live run: its agent() returns null, and the rest of the run goes on. */
+async function cmdSkip(flags: Flags): Promise<void> {
+  const [, runId, name] = flags._ as string[]
+  if (!runId || !name) return commandError(flags, "usage: omegacode skip <runId> <agent label | index> [--json]")
+  if (!isValidRunId(runId)) return commandError(flags, `invalid runId: ${runId}`)
+  const snapshot = await loadRunStatus(runId)
+  if (!snapshot) return commandError(flags, `run not found: ${runId}`)
+  if (snapshot.status !== "started") return commandError(flags, `run ${runId} is ${snapshot.status}; only a live run's agents can be skipped`)
+  const list = (agents: AgentSnapshot[]) => agents.map((a) => `  [${a.index}] ${a.label} (${a.state})`).join("\n")
+  const live = snapshot.agents.filter((a) => a.state === "running" || a.state === "sending-checkout")
+  const matches = live.filter((a) => a.label === name || String(a.index) === name)
+  if (matches.length !== 1) {
+    return commandError(flags, matches.length === 0
+      ? `no started, unfinished agent "${name}" in ${runId}; those that can be skipped:\n${list(live) || "  none"}`
+      : `"${name}" names ${matches.length} agents; use an index:\n${list(matches)}`)
+  }
+  let agent = matches[0]!
+  requestSkip(runId, agent.index)
+  const report = (message: string): void => {
+    process.stdout.write(flags.json === true ? JSON.stringify({ runId, index: agent.index, label: agent.label, state: agent.state }) + "\n" : message + "\n")
+  }
+  const where = `[${agent.index}] ${agent.label}`
+  const until = Date.now() + SKIP_CONFIRM_MS
+  while (Date.now() < until) {
+    await sleep(500)
+    const now = await loadRunStatus(runId)
+    agent = now?.agents.find((a) => a.index === agent.index) ?? agent
+    if (agent.state === "skipped") return report(`skipped ${where}; its agent() returns null`)
+    if (isTerminalAgent(agent)) return commandError(flags, `${where} was already finishing: ${agent.state}`)
+    if (now?.status !== "started") return commandError(flags, `run ${runId} ended (${now?.status}) before ${where} was skipped`)
+  }
+  commandError(flags, `${where} has not stopped after ${SKIP_CONFIRM_MS / 1000}s; the request stands, check omegacode status ${runId}`)
 }
 
 async function cmdWait(flags: Flags): Promise<void> {
@@ -791,7 +833,7 @@ function writeStatus(snapshot: RunStatusSnapshot, flags: Flags): void {
     return
   }
   process.stdout.write(`${snapshot.runId}  ${snapshot.status}\n`)
-  process.stdout.write(`agents: ${snapshot.agentCounts.done} done, ${snapshot.agentCounts.failed} failed, ${snapshot.agentCounts.unfinished} unfinished\n`)
+  process.stdout.write(`agents: ${snapshot.agentCounts.done} done, ${snapshot.agentCounts.failed} failed, ${snapshot.agentCounts.unfinished} unfinished${snapshot.agentCounts.skipped > 0 ? `, ${snapshot.agentCounts.skipped} skipped` : ""}\n`)
   process.stdout.write(`runDir: ${snapshot.runDir}\n`)
   if (snapshot.workflowFile) process.stdout.write(`workflow: ${snapshot.workflowFile}\n`)
   if (snapshot.error) process.stdout.write(`error: ${snapshot.error}\n`)
@@ -1122,6 +1164,7 @@ Usage:
   omegacode serve [--port 4123] [--host h] [--idle-shutdown]   Live read-only web viewer of all runs
   omegacode status <runId> [--json]             Read native status from events.jsonl + heartbeat
   omegacode wait <runId> [--json] [--poll-ms N] [--timeout-ms N] [--stale-debounce-ms N]   Wait for a terminal native status
+  omegacode skip <runId> <label|index> [--json]   End one agent of a live run; its agent() returns null, the rest go on
   omegacode otel-export <runId> [--endpoint <url|->]   Export OTLP/HTTP JSON (default: stdout)
   omegacode runs [--prune --keep <N>] [--prune-stale]   List runs (--prune old, --prune-stale dead)
   omegacode workflows [--json]                  List saved/named workflows (project, user, builtin)

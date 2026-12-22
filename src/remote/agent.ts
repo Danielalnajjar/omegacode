@@ -1,5 +1,5 @@
-// A remote agent from the run's side (ADR 0003): RemoteCheckout moves the run's commit and
-// branches to the machine and the agent's commits back, and RemoteWorker runs the turn there
+// A remote agent from the run's side (ADR 0003): RemoteCheckout moves the run's commit and the
+// branches the agent asked for to the machine and the agent's commits back, and RemoteWorker runs the turn there
 // behind the ordinary Worker interface, so the runtime's journal, schema, retry and event paths
 // stay the local ones.
 
@@ -102,6 +102,8 @@ export interface RemoteCheckoutArgs {
   index: number
   /** The local branch that receives the agent's commits. */
   branch: string
+  /** Local branches the agent asked to have on the machine. */
+  branches: string[]
   /** Serializes this run's mutations of the local repository (the runtime's worktree mutex). */
   lock: LocalGitLock
 }
@@ -135,7 +137,7 @@ export class RemoteCheckout {
     return `${this.a.machine.label}:${this.path}`
   }
 
-  /** Send the run's HEAD and branches to the machine and add this attempt's worktree there. */
+  /** Send the run's HEAD and the requested branches to the machine and add this attempt's worktree there. */
   static async prepare(a: RemoteCheckoutArgs, signal: AbortSignal): Promise<RemoteCheckout> {
     // A fresh name per attempt: a worktree kept after a failed collection is never reused.
     const name = `${a.runId}-${a.index}-${randomBytes(3).toString("hex")}`
@@ -151,17 +153,19 @@ export class RemoteCheckout {
       const generation = nextGeneration()
       const base = await git(a.gitRoot, ["rev-parse", "HEAD"])
       const listed = await git(a.gitRoot, ["for-each-ref", "--format=%(objectname) %(refname:strip=2)", "refs/heads/"])
-      const branches: Record<string, string> = {}
-      for (const line of listed ? listed.split("\n") : []) {
+      const local = new Map((listed ? listed.split("\n") : []).map((line) => {
         const space = line.indexOf(" ")
-        branches[line.slice(space + 1)] = line.slice(0, space)
-      }
-      const expectedTip = branches[a.branch] ?? ZERO_SHA
+        return [line.slice(space + 1), line.slice(0, space)] as const
+      }))
+      const missing = a.branches.filter((name) => !local.has(name))
+      if (missing.length > 0) throw new Error(`no local branch named ${missing.join(", ")} in ${a.gitRoot}`)
+      const branches = Object.fromEntries(a.branches.map((name) => [name, local.get(name)!]))
+      const expectedTip = local.get(a.branch) ?? ZERO_SHA
       const dir = mkdtempSync(join(tmpdir(), "omegacode-bundle-"))
       try {
         await git(a.gitRoot, ["update-ref", bundleRef, base])
         const file = join(dir, "out.bundle")
-        const created = await git(a.gitRoot, ["bundle", "create", "-q", file, "--branches", bundleRef, ...negatives]).then(() => true, (err: { stderr?: string }) => {
+        const created = await git(a.gitRoot, ["bundle", "create", "-q", file, bundleRef, ...a.branches.map((name) => `refs/heads/${name}`), ...negatives]).then(() => true, (err: { stderr?: string }) => {
           // The machine already has every object; the branch manifest alone moves the names.
           if (String(err.stderr).includes("empty bundle")) return false
           throw err

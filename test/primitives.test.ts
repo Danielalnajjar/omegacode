@@ -1093,7 +1093,7 @@ test("a valid Claude profile is trimmed and prepared exactly once for a correcti
     assert.deepEqual(JSON.parse(JSON.stringify(out)), { answer: 1 })
     assert.equal(preparations, 1)
     assert.equal(attempts.length, 2)
-    assert.match(attempts[1]!.instructions ?? "", /previous response did not match/)
+    assert.match(attempts[1]!.instructions ?? "", /did not match the required JSON schema/)
     assert.equal(readFileSync(join(b.home, "runs", "run_test", "journal.jsonl"), "utf8").includes("profile-a"), false)
     assert.equal(readFileSync(agentTranscriptPath("run_test", 1), "utf8").includes("profile-a"), false)
   } finally {
@@ -1289,6 +1289,30 @@ test("L6: usage from a retried attempt is kept when a later attempt succeeds", a
     assert.equal(entry.usage.outputTokens, 8)
   } finally {
     b.cleanup()
+  }
+})
+
+test("a stalled agent that has used tools is not restarted, unless it is read-only", async () => {
+  for (const [sandbox, attempts] of [["workspace-write", 1], ["read-only", 2]] as const) {
+    let calls = 0
+    const b = build({
+      defaults: { sandbox },
+      hooks: {
+        run: async (_spec, ctx) => {
+          if (calls++ > 0) return { text: "ok", status: "completed", usage: emptyUsage() }
+          ctx.onProgress({ kind: "tool", name: "Edit" })
+          throw new AgentError({ provider: "claude-code", code: "turn_stalled", message: "stalled", retryable: true })
+        },
+      },
+    })
+    try {
+      const run = runBody(b, `return await agent("p")`)
+      if (attempts === 1) await assert.rejects(run, /not retried, because it had already used tools/)
+      else await run
+      assert.equal(calls, attempts)
+    } finally {
+      b.cleanup()
+    }
   }
 })
 

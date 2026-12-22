@@ -3,7 +3,7 @@ import type { ReactNode } from "react"
 import { ClaudeIcon } from "@/components/icons/ClaudeIcon"
 import { OpenAiIcon } from "@/components/icons/OpenAiIcon"
 import { Icon } from "@/components/ui/icon"
-import type { AgentState, ProviderId, RunStatus } from "@/lib/types"
+import { isActiveAgent, type AgentState, type ProviderId, type RunStatus } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
 /**
@@ -12,7 +12,7 @@ import { cn } from "@/lib/utils"
  * (used by the run list, where a check per row would be a sea — phases collapse, so they show it).
  */
 export function StatusGlyph({ state, className, quiet }: { state: AgentState | RunStatus; className?: string; quiet?: boolean }) {
-  if (state === "running" || state === "started" || state === "sending-checkout") {
+  if (state === "started" || isActiveAgent(state)) {
     return <Icon name="Spinner" className={cn("size-3.5 animate-spin text-muted-foreground", className)} aria-label={state === "sending-checkout" ? "sending checkout" : "in progress"} />
   }
   if (state === "failed" || state === "interrupted") {

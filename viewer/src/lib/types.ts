@@ -70,4 +70,6 @@ export type ChatChunk =
   | { t: number; kind: "status"; state: "running" | "done" | "failed"; error?: string; cached?: boolean }
 
 export const isTerminalRun = (s: RunStatus): boolean => s === "completed" || s === "failed" || s === "interrupted" || s === "stale"
+/** Holds a slot: its checkout is on the way or its turn is running. */
+export const isActiveAgent = (s: AgentState | RunStatus): boolean => s === "running" || s === "sending-checkout"
 export const isTerminalAgent = (s: AgentState): boolean => s === "done" || s === "failed" || s === "skipped"

@@ -264,8 +264,6 @@ const describe = (batch) => batch.map((c) => `${c.name} (${c.provider}/${c.model
 
 const completed = []
 const attempted = []
-// Default challengers passed over, with why; empty when the first choices ran.
-const fellBackFrom = []
 if (cfg.challengers != null) {
   log(`checking premises with ${describe(selected)}`)
   attempted.push(...selected)
@@ -285,7 +283,6 @@ if (cfg.challengers != null) {
       if (pause) {
         held = pause
         heldNames.add(entry.name)
-        fellBackFrom.push(`${entry.name} (held)`)
         continue
       }
       families.add(entry.family)
@@ -296,11 +293,7 @@ if (cfg.challengers != null) {
     log(`${attempted.length ? "falling back on" : "checking premises with"} ${describe(batch)}`)
     attempted.push(...batch)
     const wave = await parallel(batch.map((c) => () => challenge(c)))
-    wave.forEach((result, i) => {
-      if (result) return completed.push(result)
-      failedFamilies.add(batch[i].family)
-      fellBackFrom.push(`${batch[i].name} (failed)`)
-    })
+    wave.forEach((result, i) => (result ? completed.push(result) : failedFamilies.add(batch[i].family)))
   }
   if (completed.length === 0 && held) throw held
   if (completed.length > 0 && completed.length < count) {
@@ -313,7 +306,12 @@ const failed = attempted.filter((s) => !completed.some((c) => c.challenger === s
 if (failed.length > 0) log(`warning: challenger(s) failed: ${failed.join(", ")}`)
 for (const c of completed) log(`${c.challenger}: ${c.verdict} (${c.challengedPremises.length} premise(s) challenged)`)
 
-const fallbackNote = fellBackFrom.length > 0 ? `Fell back: ${fellBackFrom.join(", ")} did not run.\n\n` : ""
+// Default challengers passed over. Read from the routed order, because a resume tries completed seats first.
+const ran = (name) => completed.some((c) => c.challenger === name)
+const routed = cfg.challengers != null ? [] : DEFAULT_CHALLENGERS.filter((c) => !isExcluded(c)).map((c) => c.name)
+const tried = completed.length < count ? routed.length : routed.findLastIndex(ran)
+const fellBackFrom = routed.filter((name, i) => i < tried && !ran(name))
+const fallbackNote = fellBackFrom.length > 0 ? `Fell back: no result from ${fellBackFrom.join(", ")}.\n\n` : ""
 
 const dedupeStrings = (arr) => [...new Set(arr.map((s) => s.trim()).filter(Boolean))]
 

@@ -1297,7 +1297,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
     assert.equal((fallback.result as { verdict: string }).verdict, "sound")
     const providers = fallback.calls.map((call) => call.opts?.provider)
     assert.deepEqual(providers, ["acp-antigravity", "claude-code"])
-    assert.deepEqual((fallback.result as { fellBackFrom: string[] }).fellBackFrom, ["Gemini Neon (failed)"])
+    assert.deepEqual((fallback.result as { fellBackFrom: string[] }).fellBackFrom, ["Gemini Neon"])
   })
 })
 
@@ -1374,6 +1374,7 @@ test("Crew lift after a pinned synthesis hold reuses the completed default panel
   crew.set("open")
   const resumed = await run(paused.runId)
   assert.equal(resumed.status, "completed", resumed.error)
+  assert.deepEqual((resumed.result as { fellBackFrom: string[] }).fellBackFrom, ["Gemini Neon"])
   assert.deepEqual(starts.slice().sort(), ["acp-antigravity", "claude-code", "codex"])
 })
 

@@ -153,6 +153,68 @@ test("each declared instabox gets one holder VM, agents' commits come back, and 
   assert.ok(ssh.length > 0 && ssh.every((argv) => argv.length === 2 && / remote [a-z]+$/.test(argv[1]!)), JSON.stringify(ssh))
 })
 
+/** Resolves once the run's repository holds a commit the agent made on its VM and has not finished with. */
+async function commitArrived(f: Fixture): Promise<void> {
+  for (let i = 0; i < 600; i++) {
+    if (git(f.repo, ["for-each-ref", "refs/omegacode/progress/"])) return
+    await new Promise((r) => setTimeout(r, 50))
+  }
+  assert.fail("no commit arrived while the agent worked")
+}
+
+test("a lost VM is removed and replaced, and its agents continue from the commits they had sent", async (t) => {
+  const f = setup(t)
+  const file = workflow(f, `return await parallel([
+    () => agent("resumable:one.txt", { machine: "instabox-1", worktree: "feat/one" }),
+    () => agent("resumable:two.txt", { machine: "instabox-1", worktree: "feat/two" }),
+  ])`, `["instabox-1"]`)
+  const running = runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: { max: 1, ttlMs: 600_000 }, lostGraceMs: 0 })
+  await commitArrived(f)
+  while (git(f.repo, ["for-each-ref", "refs/omegacode/progress/"]).split("\n").length < 2) await new Promise((r) => setTimeout(r, 50))
+  assert.equal(git(f.repo, ["branch", "--list", "feat/*"]), "", "the branch waits for the agent to finish")
+  writeFileSync(join(threads(f)[0]!.vm.home, "lost"), "")
+  const outcome = await running
+  assert.equal(outcome.status, "completed", outcome.error)
+  assert.deepEqual(outcome.agentCounts, { done: 2, failed: 0, unfinished: 0, skipped: 0 })
+  // One replacement for both agents, created only after the lost VM was archived and gone.
+  assert.equal(threads(f).length, 2)
+  const order = bbCalls(f).filter((c) => c[0] === "thread" && (c[1] === "spawn" || c[1] === "archive")).map((c) => c[1])
+  assert.deepEqual(order, ["spawn", "archive", "spawn", "archive"])
+  assert.ok(threads(f).every((h) => h.archivedAt !== null))
+  assert.deepEqual(vmLog(threads(f)[1]!, "calls.log").sort(), ["resumable:one.txt", "resumable:two.txt"])
+  assert.deepEqual(git(f.repo, ["log", "--format=%s", "main..feat/one"]).split("\n"), ["add second-one.txt", "add one.txt"])
+  assert.match(git(f.repo, ["show", "feat/one:second-one.txt"]), /An earlier session of this task was cut off/)
+  assert.equal(git(f.repo, ["for-each-ref", "refs/omegacode/"]), "")
+})
+
+test("a VM that answers again keeps its agent and checkout; only the turn is repeated", async (t) => {
+  const f = setup(t)
+  const file = workflow(f, `return await agent("resumable:one.txt", { machine: "instabox-1", worktree: "feat/one" })`, `["instabox-1"]`)
+  const running = runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed })
+  await commitArrived(f)
+  writeFileSync(join(threads(f)[0]!.vm.home, "dropped"), "")
+  const outcome = await running
+  assert.equal(outcome.status, "completed", outcome.error)
+  assert.equal(threads(f).length, 1)
+  assert.deepEqual(vmLog(threads(f)[0]!, "calls.log"), ["resumable:one.txt", "resumable:one.txt"])
+  assert.deepEqual(git(f.repo, ["log", "--format=%s", "main..feat/one"]).split("\n"), ["add second-one.txt", "add one.txt"])
+})
+
+test("when a lost VM cannot be replaced, the agent fails and its commits are still on its branch", async (t) => {
+  const f = setup(t)
+  const file = workflow(f, `return await agent("resumable:one.txt", { machine: "instabox-1", worktree: "feat/one" })`, `["instabox-1"]`)
+  const running = runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed, lostGraceMs: 0 })
+  await commitArrived(f)
+  process.env.FAKE_BB_SPAWN_FAIL = "instabox-1"
+  writeFileSync(join(threads(f)[0]!.vm.home, "lost"), "")
+  const outcome = await running
+  execFileSync("pkill", ["-f", `instabox-reap ${outcome.runId}`])
+  assert.equal(outcome.status, "failed")
+  assert.match(outcome.error!, /instabox-1 could not be replaced: .*spawn failed/)
+  assert.deepEqual(git(f.repo, ["log", "--format=%s", "main..feat/one"]).split("\n"), ["add one.txt"])
+  assert.ok(threads(f).every((h) => h.archivedAt !== null))
+})
+
 test("a resume creates a VM only for an instabox whose agents are not replayed from the journal", async (t) => {
   const f = setup(t)
   const file = workflow(f, `return await parallel([

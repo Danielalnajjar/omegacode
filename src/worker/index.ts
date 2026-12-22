@@ -44,8 +44,8 @@ export class AgentError extends Error {
   readonly retryable: boolean
   /** Tokens the failed turn consumed, when the provider reported them — failed turns still bill. */
   readonly usage?: AgentUsage
-  constructor(args: { provider: ProviderId; code: string; message: string; retryable?: boolean; usage?: AgentUsage }) {
-    super(args.message)
+  constructor(args: { provider: ProviderId; code: string; message: string; retryable?: boolean; usage?: AgentUsage; cause?: unknown }) {
+    super(args.message, args.cause === undefined ? undefined : { cause: args.cause })
     this.name = "AgentError"
     this.provider = args.provider
     this.code = args.code

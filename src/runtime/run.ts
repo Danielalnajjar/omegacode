@@ -4,6 +4,7 @@
 import { createHash, randomBytes } from "node:crypto"
 import { readFileSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
 import { DEFAULTS, type Effort, type ProviderId, type RunDefaults, type Sandbox } from "../dsl/types.js"
 import { DefaultWorkerFactory } from "../worker/factory.js"
 import { MUSE_DEFAULT_STALL_TIMEOUT_MS } from "../worker/muse.js"
@@ -29,11 +30,14 @@ import { TerminalRenderer } from "./progress.js"
 import { runInSandbox } from "./sandbox.js"
 import { countAgentStates, isValidRunId, type AgentCounts } from "./run-store.js"
 import { resolveRunModes } from "./run-modes.js"
-import { planMachines } from "../remote/agent.js"
+import { answersHello, planMachines } from "../remote/agent.js"
 import { sshTransport, type RemoteTransport } from "../remote/client.js"
-import { defaultMachineSources, MachineError, type MachinePlan, type MachineSources } from "../remote/machines.js"
+import { defaultMachineSources, MachineError, type MachinePlan, type MachineSources, type RemoteMachine } from "../remote/machines.js"
 import { instaboxNames, Instaboxes, instaboxSizes, isInstaboxName, type HolderRoute, type InstaboxOptions, type InstaboxSize } from "../remote/instabox.js"
 import { launchProblem, readLocalPlace, threadTemplate, type LocalPlace } from "./launchability.js"
+
+const LOST_GRACE_MS = 60_000
+const LOST_POLL_MS = 2_000
 
 export interface RunOverrides {
   provider?: ProviderId
@@ -79,6 +83,8 @@ export interface RunOptions {
   execTimeoutMs?: number
   /** How remote agents are reached (default: ssh). Tests substitute a local process. */
   remoteTransport?: RemoteTransport
+  /** How long a VM the run created may take to answer again before it is replaced (default 60 s). */
+  lostGraceMs?: number
   /** Where machine names resolve (default: Crew's table and the live `bb machine list`). */
   machineSources?: MachineSources
   /** Allows instabox-N machine names: thread VMs this run creates and deletes (CLI flags only). */
@@ -285,7 +291,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   let deadline: number | undefined
   // Read once, on the first local agent: a run with only remote or replayed agents never reads it.
   let localPlace: Promise<LocalPlace | undefined> | undefined
-  const provisionBoxes = async (names: string[]): Promise<void> => {
+  const provisionBoxes = async (names: string[], signal = ac.signal): Promise<void> => {
     // The TTL runs from the start of the first provisioning, so a slow VM cannot outlive it.
     if (deadline === undefined) {
       deadline = Date.now() + opts.instabox!.ttlMs!
@@ -294,7 +300,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
         ac.abort()
       }, deadline - Date.now())
     }
-    const created = await instaboxes.provision(names, sources, holder!, deadline, ac.signal)
+    const created = await instaboxes.provision(names, sources, holder!, deadline, signal)
     machines.extend(await planMachines(names, remoteTransport, sources, created))
   }
   // A resume creates each VM only when an agent that is not replayed from the journal needs it.
@@ -318,6 +324,28 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       return created
     },
   } : undefined
+  // One recovery per lost VM, shared by every agent that was on it.
+  const recoveries = new Map<string, Promise<void>>()
+  const recoveryStop = new AbortController()
+  const recoverMachine = (machine: RemoteMachine): Promise<void> | undefined => {
+    // Only a VM this run created is its to replace; its label is the declared name.
+    const name = machine.label
+    if (!boxes.includes(name)) return undefined
+    const current = machines.resolve(name)
+    if (current !== "local" && current.hostId !== machine.hostId) return Promise.resolve()
+    let recovery = recoveries.get(machine.hostId)
+    if (!recovery) {
+      const signal = AbortSignal.any([ac.signal, recoveryStop.signal])
+      recovery = (async () => {
+        if (await comesBack(machine, sources, remoteTransport, opts.lostGraceMs ?? LOST_GRACE_MS, signal)) return
+        events.emit({ type: "log", message: `instabox ${name}: ${machine.hostId} did not come back; removing it and creating a replacement` })
+        await instaboxes.retire(name, signal)
+        await provisionBoxes([name], signal)
+      })().finally(() => recoveries.delete(machine.hostId))
+      recoveries.set(machine.hostId, recovery)
+    }
+    return recovery
+  }
   const runtime = new Runtime({
     gate, runId, defaults, factory, journal, loaded, events, args: opts.args, seed, baseTimeMs, signal: ac.signal, declaredPhases: parsed.meta.phases,
     observeStartCriticalAgent: opts.resumeRunId === undefined ? (agent) => {
@@ -335,6 +363,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     onProviderProgress: noteProviderProgress,
     machines,
     deferredMachines,
+    recoverMachine,
     signinChecks: !modes.fake && opts.signinChecks !== false,
     localLaunch: modes.fake ? undefined : async (spec) => {
       localPlace ??= readLocalPlace(sources, threadTemplate())
@@ -409,6 +438,9 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     clearInterval(heartbeat)
     clearInterval(skipPoll)
     clearTimeout(ttlTimer)
+    // A replacement no agent waits for any more must not be created after the release below.
+    recoveryStop.abort()
+    await Promise.allSettled(recoveries.values())
     for (const problem of await instaboxes.release()) {
       process.stderr.write(`omegacode: ${problem}\n`)
       events.emit({ type: "log", message: problem })
@@ -422,6 +454,23 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   }
 
   return { runId, result, status, agentCounts: countAgentStates(agentStates.values()), error, errorCode }
+}
+
+/**
+ * Whether a VM whose connection was lost answers again within `graceMs`. BB is asked first: a call to
+ * a suspended VM could wake it, and the agent on it, while it is being replaced.
+ */
+async function comesBack(machine: RemoteMachine, sources: MachineSources, transport: RemoteTransport, graceMs: number, signal: AbortSignal): Promise<boolean> {
+  const until = Date.now() + graceMs
+  for (;;) {
+    const live = await sources.liveMachines().catch((err: Error) => err)
+    if (Array.isArray(live) && live.some((m) => m.id === machine.hostId && m.status === "connected") && await answersHello(machine, transport)) return true
+    if (Date.now() > until) {
+      if (!Array.isArray(live)) throw live
+      return false
+    }
+    await delay(LOST_POLL_MS, undefined, { signal })
+  }
 }
 
 async function writePreflightFailure(runId: string, workflowFile: string, err: unknown): Promise<void> {

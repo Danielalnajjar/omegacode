@@ -50,6 +50,8 @@ const LOCK_OWNERLESS_MS = 30_000
 /** A worktree whose lease has not been renewed for this long belongs to a run that died. */
 const ABANDONED_MS = 24 * 60 * 60_000
 const LEASE_RENEW_MS = 60_000
+/** How often a running agent's HEAD is read, to send the run its new commits. */
+const COMMIT_POLL_MS = 30_000
 /** How long an aborted runner may take to stop before its process group is killed. */
 const STOP_GRACE_MS = 5_000
 /** How long `collect`/`cleanup` wait for a recorded supervisor before killing its group. */
@@ -79,6 +81,11 @@ function pidPath(name: string): string {
 /** Renewed by prepare, a running agent and collect; a stale lease marks an abandoned worktree. */
 function leasePath(name: string): string {
   return join(remoteRoot(), "worktrees", `${name}.lease`)
+}
+
+/** The bundle of a running agent's commits, while it is being sent. */
+function progressPath(name: string): string {
+  return join(remoteRoot(), "worktrees", `${name}.progress.bundle`)
 }
 
 /** The commit an attempt started from, so a sweep can tell whether it holds work. */
@@ -430,6 +437,7 @@ async function removeAttempt(repo: string, name: string): Promise<void> {
   rmSync(leasePath(name), { force: true })
   rmSync(basePath(name), { force: true })
   rmSync(manifestPath(name), { force: true })
+  rmSync(progressPath(name), { force: true })
   rmSync(pidPath(name), { force: true })
 }
 
@@ -582,8 +590,10 @@ async function runTurn(req: RunRequest, abort: AbortController, send: (line: Rep
  * The `run` supervisor: start the runner in its own process group, relay its progress, and write
  * the terminal line only after every process in that group has exited (ADR 0003, Stopping).
  */
-async function supervise(req: RunRequest, abort: AbortController, send: (line: ReplyBody) => void): Promise<ReplyBody> {
+async function supervise(req: RunRequest, abort: AbortController, send: (line: ReplyBody, bytes?: Buffer) => void, commitPollMs: number): Promise<ReplyBody> {
   const name = checkRunRequest(req)
+  // A run that lost its connection starts the agent again here: never beside the earlier one.
+  await stopRecordedRun(name)
   const child = spawn(process.execPath, [...process.execArgv, ...process.argv.slice(1)], {
     detached: true,
     stdio: ["pipe", "pipe", "inherit"],
@@ -594,6 +604,7 @@ async function supervise(req: RunRequest, abort: AbortController, send: (line: R
   renewLease(name)
   const lease = setInterval(() => renewLease(name), LEASE_RENEW_MS)
   lease.unref()
+  const stopSharing = shareCommits(name, send, commitPollMs)
   // The run enforces the time limit too; this one holds when the link is gone without an EOF.
   let timedOut = false
   const limit = req.timeoutMs === undefined ? undefined : setTimeout(() => {
@@ -632,6 +643,7 @@ async function supervise(req: RunRequest, abort: AbortController, send: (line: R
   else abort.signal.addEventListener("abort", () => void stop(), { once: true })
   await closed
   clearInterval(lease)
+  await stopSharing()
   if (limit) clearTimeout(limit)
   // The runner's own exit is not enough: anything it started must be gone too.
   if (group && alive(group, true)) {
@@ -651,6 +663,39 @@ async function supervise(req: RunRequest, abort: AbortController, send: (line: R
   return { t: "error", code: "remote_runner_exited", message: `the agent process on this machine exited without a result (exit ${child.exitCode ?? child.signalCode})` }
 }
 
+/**
+ * Send the run a bundle of the agent's commits whenever its HEAD has moved, so they outlive this
+ * machine. Only reads the checkout: no ref, index or file of it is written. Returns how to stop.
+ */
+function shareCommits(name: string, send: (line: ReplyBody, bytes?: Buffer) => void, pollMs: number): () => Promise<void> {
+  const path = worktreePath(name)
+  const file = progressPath(name)
+  let sent: string | undefined
+  let sharing: Promise<void> | undefined
+  const share = async (): Promise<void> => {
+    try {
+      const base = readFileSync(basePath(name), "utf8").trim()
+      const head = await git(path, ["rev-parse", "HEAD"])
+      if (head === (sent ?? base)) return
+      await git(path, ["bundle", "create", "-q", file, "HEAD", `^${base}`])
+      const bytes = readFileSync(file)
+      send({ t: "bytes", bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") }, bytes)
+      sent = head
+    } catch {
+      // nothing beyond the base, or the agent is moving HEAD: the next poll or `collect` has it
+    } finally {
+      rmSync(file, { force: true })
+      sharing = undefined
+    }
+  }
+  const timer = setInterval(() => { sharing ??= share() }, pollMs)
+  timer.unref()
+  return async () => {
+    clearInterval(timer)
+    await sharing
+  }
+}
+
 function stripTag(line: ReplyLine): ReplyBody {
   const { ocr: _ocr, ...body } = line
   return body as ReplyBody
@@ -660,6 +705,8 @@ export interface RemoteMainOpts {
   factory?: RemoteFactory
   /** This machine's BB host id, reported by `hello` so the run can confirm where SSH landed. */
   hostId?: () => Promise<string | undefined>
+  /** How often a running agent's new commits are sent (default 30 s). */
+  commitPollMs?: number
 }
 
 /** Entry point for `omegacode remote <command>`. Exits after the terminal line is flushed. */
@@ -746,7 +793,7 @@ export async function remoteMain(command: string | undefined, opts: RemoteMainOp
           value = await runTurn(request as RunRequest, abort, send, opts.factory ?? defaultRemoteFactory)
           break
         }
-        await finish(await supervise(request as RunRequest, abort, send))
+        await finish(await supervise(request as RunRequest, abort, send, opts.commitPollMs ?? COMMIT_POLL_MS))
         process.exit(0)
       case "collect":
         value = await collect(request as CollectRequest, send)

@@ -25,6 +25,8 @@ const NAME = /^instabox-[1-9][0-9]{0,2}$/i
 const MAX_TTL_MS = 24 * 3_600_000
 const READY_TIMEOUT_MS = 15 * 60_000
 const POLL_MS = 2_000
+/** How long BB may take to remove a lost VM; no replacement starts before it is gone. */
+const GONE_TIMEOUT_MS = 15 * 60_000
 /** A live run past its TTL keeps its VMs this long: salvage collection takes up to 2 minutes. */
 const REAP_GRACE_MS = 5 * 60_000
 /** After the run is gone, a holder spawn it had in flight may still appear for this long. */
@@ -154,7 +156,7 @@ export class Instaboxes {
     await Promise.all(this.checks)
     this.started ??= this.start(project, sources, deadline, signal)
     const providers = await this.started
-    this.record!.names.push(...names)
+    this.record!.names.push(...names.filter((name) => !this.record!.names.includes(name)))
     for (const name of names) this.record!.sizes[name] = this.sizes[name] ?? null
     writeRecord(this.runId, this.nonce, this.record!)
     const settled = await Promise.allSettled(names.map((name) => this.create(name, holder, providers, signal)))
@@ -267,6 +269,29 @@ export class Instaboxes {
     return { ssh: `${user.trim()}@${dns}`, sshCommand: ["tailscale", "ssh"] }
   }
 
+  /**
+   * Archive one lost VM's holder and wait until BB has removed the VM, so its agents cannot run on
+   * beside their replacements. `provision` can then create the name again, within the same limits.
+   */
+  async retire(name: string, signal: AbortSignal): Promise<void> {
+    const record = this.record!
+    const threadId = record.threads[name]
+    if (!threadId) return
+    await bb(["thread", "archive", threadId, "--json"], signal, 2 * 60_000)
+    const until = Date.now() + GONE_TIMEOUT_MS
+    for (;;) {
+      const env = ((await bb(["thread", "show", threadId, "--json"], signal)) as ThreadShow).environment
+      if (env?.hostLifecycle === "removed") break
+      if (Date.now() > until) throw new Error(`the lost thread VM of ${threadId} was still ${env?.hostLifecycle ?? "of unknown state"} after ${GONE_TIMEOUT_MS / 60_000} minutes`)
+      await sleep(POLL_MS, undefined, { signal })
+    }
+    record.archived.push(threadId)
+    // With no holder recorded, the reaper keeps looking for a replacement whose spawn is in flight.
+    delete record.threads[name]
+    delete record.terminals[name]
+    writeRecord(this.runId, this.nonce, record)
+  }
+
   /** Archive every holder thread this attempt created; returns what could not be released. */
   async release(): Promise<string[]> {
     if (!this.record) return []
@@ -277,7 +302,7 @@ export class Instaboxes {
 
 interface ThreadShow {
   thread?: { status?: string; archivedAt?: number | null; runtime?: { failure?: unknown }; failedTurn?: unknown }
-  environment?: { hostId?: string; status?: string; statusMessage?: string | null } | null
+  environment?: { hostId?: string; status?: string; statusMessage?: string | null; hostLifecycle?: string } | null
 }
 
 function failureText(shown: ThreadShow): string {

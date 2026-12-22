@@ -38,10 +38,12 @@ import { AgentTranscript } from "./transcript.js"
 import { Semaphore } from "./semaphore.js"
 import { createWorktree, findGitRoot, teardownWorktree, type Worktree } from "./worktree.js"
 import { RemoteCheckout, remoteSignin, RemoteWorker, type CollectResult } from "../remote/agent.js"
-import type { RemoteTransport } from "../remote/client.js"
+import { RemoteConnectionError, type RemoteTransport } from "../remote/client.js"
 import { MachineError, MachinePlan, providerUnavailable, type RemoteMachine } from "../remote/machines.js"
 import { checkSignin, signinCall, SigninError, signinRoute } from "./preflight.js"
 
+/** How many lost connections to machines the run created one agent() call recovers from. */
+const MAX_LOST_CONNECTIONS = 2
 /** How long a failed or interrupted remote agent may take to hand back its commits. */
 const REMOTE_SALVAGE_TIMEOUT_MS = 2 * 60_000
 
@@ -135,6 +137,11 @@ export interface RuntimeOpts {
   machines?: MachinePlan
   /** On resume, instabox names whose VMs are created only when an agent not replayed from the journal needs one. */
   deferredMachines?: { names: string[]; provision(name: string): Promise<void> }
+  /**
+   * For a machine this run created whose connection was lost: resolves once it answers again, or is
+   * gone and `machines` names its replacement. Undefined for any other machine.
+   */
+  recoverMachine?: (machine: RemoteMachine) => Promise<void> | undefined
   remote?: { transport: RemoteTransport; fake: boolean; claudeModel?: string }
   /** Check each route's sign-in before its first agent (off for --fake: the fake worker has no login). */
   signinChecks?: boolean
@@ -632,9 +639,11 @@ export class Runtime {
 
       let worktree: (Worktree & { gitRoot: string }) | undefined
       let remote: RemoteCheckout | undefined
+      /** The checkout on a machine that was lost and replaced; the next one continues from it. */
+      let lost: RemoteCheckout | undefined
       let collected: CollectResult | undefined
       let claudeProfileLabel: string | undefined
-      const runSpec = { ...spec }
+      let runSpec = { ...spec }
       const transcript = transcriptForSetup!
       // The deadline is shared by preparation, backoff and both model turns. A worker that ignores
       // abort cannot hold the runtime open; its late resolution cannot enter the success path.
@@ -661,10 +670,13 @@ export class Runtime {
             throw err
           }
         }
-        if (machine) {
-          const setup = this.setupRemote(runSpec, machine, opts?.worktree, branches, index, agentAbort.signal)
+        const prepareCheckout = async (on: RemoteMachine): Promise<RemoteCheckout> => {
+          const setupAt = Date.now()
+          const setup = this.setupRemote(runSpec, on, opts?.worktree, branches, index, agentAbort.signal, lost)
           try {
-            remote = await withinDeadline(setup)
+            const ready = await withinDeadline(setup)
+            this.log(`[${label}] checkout ready on ${on.label}: sent ${(ready.sentBytes / 1e6).toFixed(1)} MB in ${((Date.now() - setupAt) / 1000).toFixed(1)}s`)
+            return ready
           } catch (err) {
             void setup.then((late) => {
               this.remoteBranches.delete(late.branch)
@@ -672,166 +684,211 @@ export class Runtime {
             }).catch(() => {})
             throw err
           }
-          this.log(`[${label}] checkout ready on ${machine.label}: sent ${(remote.sentBytes / 1e6).toFixed(1)} MB in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`)
-          emitStarted("running")
         }
-        const worker = remote && machine
-          ? new RemoteWorker({
-            machine,
-            transport: this.o.remote!.transport,
-            provider: runSpec.provider,
-            name: remote.name,
-            fake: this.o.remote!.fake,
-            claudeModel: this.o.remote!.claudeModel,
-            ...(this.o.defaults.agentTimeoutMs > 0 ? { deadlineAt: startedAt + this.o.defaults.agentTimeoutMs } : {}),
-          })
-          : this.o.factory.get(runSpec.provider, runSpec.serviceTier, runSpec.codexExecutionProfile)
-        let sawProviderProgress = false
-        let usedTool = false
-        const noteProviderProgress = () => {
-          if (sawProviderProgress) return
-          sawProviderProgress = true
-          this.o.onProviderProgress?.(index)
+        const receiveCommits = (checkout: RemoteCheckout) => (bundle: Buffer) => {
+          const first = checkout.received === undefined
+          checkout.receive(bundle).then(
+            () => { if (first) this.log(`[${label}] commits are arriving from ${checkout.where} on ${checkout.progressRef}`) },
+            (err: Error) => this.log(`[${label}] could not keep commits sent from ${checkout.where}: ${err.message}`),
+          )
         }
-        const workerCtx = {
-          gate,
-          signal: agentAbort.signal,
-          onProgress: (e: WorkerProgress) => {
-            if (agentAbort.signal.aborted) return
-            if (isProviderProgress(e)) noteProviderProgress()
-            switch (e.kind) {
-              case "text":
-                transcript.write({ kind: "text", text: e.text })
-                break
-              case "reasoning":
-                transcript.write({ kind: "reasoning", text: e.text })
-                break
-              case "tool":
-                usedTool = true
-                transcript.write({ kind: "tool", id: e.id, name: e.name, input: e.input })
-                this.o.events.emit({
-                  type: "agent",
-                  ...where,
-                  index,
-                  phaseIndex,
-                  phaseTitle,
-                  label,
-                  provider: spec.provider,
-                  model: spec.model,
-                  state: "running",
-                  lastTool: e.name,
-                  ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
-                })
-                break
-              case "tool-result":
-                // Muse reports only results. (codex-thread-cleanup is not the model's.)
-                if (e.name !== "codex-thread-cleanup") usedTool = true
-                transcript.write({ kind: "tool-result", id: e.id, name: e.name, output: e.output, isError: e.isError })
-                break
-              case "usage":
-                this.o.events.emit({
-                  type: "agent",
-                  ...where,
-                  index,
-                  phaseIndex,
-                  phaseTitle,
-                  label,
-                  provider: spec.provider,
-                  model: spec.model,
-                  state: "running",
-                  inputTokens: e.usage.inputTokens,
-                  outputTokens: e.usage.outputTokens,
-                  cacheReadInputTokens: e.usage.cacheReadInputTokens,
-                  cacheCreationInputTokens: e.usage.cacheCreationInputTokens,
-                  ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
-                })
-                break
-              case "claude-profile": {
-                const name = e.label.trim()
-                if (!name) break
-                claudeProfileLabel = name
-                this.o.events.emit({
-                  type: "agent",
-                  ...where,
-                  index,
-                  phaseIndex,
-                  phaseTitle,
-                  label,
-                  provider: spec.provider,
-                  model: spec.model,
-                  state: "running",
-                  claudeProfileLabel,
-                })
-                break
+        const runTurn = async () => {
+          const worker = remote && machine
+            ? new RemoteWorker({
+              machine,
+              transport: this.o.remote!.transport,
+              provider: runSpec.provider,
+              name: remote.name,
+              fake: this.o.remote!.fake,
+              claudeModel: this.o.remote!.claudeModel,
+              onCommits: receiveCommits(remote),
+              ...(this.o.defaults.agentTimeoutMs > 0 ? { deadlineAt: startedAt + this.o.defaults.agentTimeoutMs } : {}),
+            })
+            : this.o.factory.get(runSpec.provider, runSpec.serviceTier, runSpec.codexExecutionProfile)
+          let sawProviderProgress = false
+          let usedTool = false
+          const noteProviderProgress = () => {
+            if (sawProviderProgress) return
+            sawProviderProgress = true
+            this.o.onProviderProgress?.(index)
+          }
+          const workerCtx = {
+            gate,
+            signal: agentAbort.signal,
+            onProgress: (e: WorkerProgress) => {
+              if (agentAbort.signal.aborted) return
+              if (isProviderProgress(e)) noteProviderProgress()
+              switch (e.kind) {
+                case "text":
+                  transcript.write({ kind: "text", text: e.text })
+                  break
+                case "reasoning":
+                  transcript.write({ kind: "reasoning", text: e.text })
+                  break
+                case "tool":
+                  usedTool = true
+                  transcript.write({ kind: "tool", id: e.id, name: e.name, input: e.input })
+                  this.o.events.emit({
+                    type: "agent",
+                    ...where,
+                    index,
+                    phaseIndex,
+                    phaseTitle,
+                    label,
+                    provider: spec.provider,
+                    model: spec.model,
+                    state: "running",
+                    lastTool: e.name,
+                    ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
+                  })
+                  break
+                case "tool-result":
+                  // Muse reports only results. (codex-thread-cleanup is not the model's.)
+                  if (e.name !== "codex-thread-cleanup") usedTool = true
+                  transcript.write({ kind: "tool-result", id: e.id, name: e.name, output: e.output, isError: e.isError })
+                  break
+                case "usage":
+                  this.o.events.emit({
+                    type: "agent",
+                    ...where,
+                    index,
+                    phaseIndex,
+                    phaseTitle,
+                    label,
+                    provider: spec.provider,
+                    model: spec.model,
+                    state: "running",
+                    inputTokens: e.usage.inputTokens,
+                    outputTokens: e.usage.outputTokens,
+                    cacheReadInputTokens: e.usage.cacheReadInputTokens,
+                    cacheCreationInputTokens: e.usage.cacheCreationInputTokens,
+                    ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
+                  })
+                  break
+                case "claude-profile": {
+                  const name = e.label.trim()
+                  if (!name) break
+                  claudeProfileLabel = name
+                  this.o.events.emit({
+                    type: "agent",
+                    ...where,
+                    index,
+                    phaseIndex,
+                    phaseTitle,
+                    label,
+                    provider: spec.provider,
+                    model: spec.model,
+                    state: "running",
+                    claudeProfileLabel,
+                  })
+                  break
+                }
               }
+            },
+          }
+          this.o.onProviderDispatch?.(index, spec.provider, () => expireAgent(new AgentError({
+            provider: spec.provider,
+            code: "agent_start_stalled",
+            message: "Start-critical agent did not reach authenticated provider work before its startup deadline.",
+          })))
+          const prepared = runSpec.claudeProfile !== undefined && worker.prepareAgentCall
+            ? await withinDeadline(worker.prepareAgentCall(runSpec, workerCtx))
+            : undefined
+          if (runSpec.claudeProfile !== undefined && !prepared) {
+            throw new AgentError({ provider: runSpec.provider, code: "claude_profile_unavailable", message: `Claude profile ${runSpec.claudeProfile} cannot be prepared by this worker; no fallback occurred` })
+          }
+          const runAttempt = async (attemptSpec: AgentSpec) => {
+            if (gate?.origin) await gate.check(attemptSpec, agentAbort.signal, true)
+            try {
+              return await (prepared ? prepared(attemptSpec, workerCtx) : worker.runAgent(attemptSpec, workerCtx))
+            } catch (err) {
+              // A retry starts the whole task again in a new session, over whatever this one changed.
+              if (err instanceof AgentError && err.code === "turn_stalled" && err.retryable && usedTool && attemptSpec.sandbox !== "read-only") {
+                throw new AgentError({ provider: err.provider, code: err.code, message: `${err.message}; not retried, because it had already used tools and may have changed files`, usage: err.usage })
+              }
+              throw err
             }
-          },
-        }
-        this.o.onProviderDispatch?.(index, spec.provider, () => expireAgent(new AgentError({
-          provider: spec.provider,
-          code: "agent_start_stalled",
-          message: "Start-critical agent did not reach authenticated provider work before its startup deadline.",
-        })))
-        const prepared = runSpec.claudeProfile !== undefined && worker.prepareAgentCall
-          ? await withinDeadline(worker.prepareAgentCall(runSpec, workerCtx))
-          : undefined
-        if (runSpec.claudeProfile !== undefined && !prepared) {
-          throw new AgentError({ provider: runSpec.provider, code: "claude_profile_unavailable", message: `Claude profile ${runSpec.claudeProfile} cannot be prepared by this worker; no fallback occurred` })
-        }
-        const runAttempt = async (attemptSpec: AgentSpec) => {
-          if (gate?.origin) await gate.check(attemptSpec, agentAbort.signal, true)
+          }
+          // Wrap the worker call in withRetry so a retryable AgentError (429/overload) backs off
+          // instead of killing the agent and usually the whole run.
+          let result = await withinDeadline(withRetry(() => runAttempt(runSpec), agentAbort.signal, {
+            beforeProviderProgress: (failure) => {
+              if (hasProviderUsage(failure.usage)) noteProviderProgress()
+              return !sawProviderProgress
+            },
+            onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
+              // A retried attempt still billed; keep its usage so the journal and budget see every attempt.
+              if (error.usage) attemptUsage = addUsage(attemptUsage, error.usage)
+              this.o.events.emit({ type: "log", message: `[${label}] retrying after ${error.code} (attempt ${attempt}/${maxAttempts}, backoff ${delayMs}ms): ${error.message}` })
+            },
+          }))
+          attemptUsage = addUsage(attemptUsage, result.usage)
+          let value: unknown
           try {
-            return await (prepared ? prepared(attemptSpec, workerCtx) : worker.runAgent(attemptSpec, workerCtx))
-          } catch (err) {
-            // A retry starts the whole task again in a new session, over whatever this one changed.
-            if (err instanceof AgentError && err.code === "turn_stalled" && err.retryable && usedTool && attemptSpec.sandbox !== "read-only") {
-              throw new AgentError({ provider: err.provider, code: err.code, message: `${err.message}; not retried, because it had already used tools and may have changed files`, usage: err.usage })
-            }
-            throw err
-          }
-        }
-        // Wrap the worker call in withRetry so a retryable AgentError (429/overload) backs off
-        // instead of killing the agent and usually the whole run.
-        let result = await withinDeadline(withRetry(() => runAttempt(runSpec), agentAbort.signal, {
-          beforeProviderProgress: (failure) => {
-            if (hasProviderUsage(failure.usage)) noteProviderProgress()
-            return !sawProviderProgress
-          },
-          onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
-            // A retried attempt still billed; keep its usage so the journal and budget see every attempt.
-            if (error.usage) attemptUsage = addUsage(attemptUsage, error.usage)
-            this.o.events.emit({ type: "log", message: `[${label}] retrying after ${error.code} (attempt ${attempt}/${maxAttempts}, backoff ${delayMs}ms): ${error.message}` })
-          },
-        }))
-        attemptUsage = addUsage(attemptUsage, result.usage)
-        let value: unknown
-        try {
-          value = this.finalizeResult(spec, result)
-        } catch (err) {
-          // One corrective retry on a missing or schema-invalid structured result (DESIGN §6.3).
-          if (spec.schema && err instanceof WorkflowError && isStructuredOutputFailure(err)) {
-            this.o.events.emit({ type: "log", message: `[${label}] structured output retry: ${err.message}` })
-            const corrective = {
-              ...runSpec,
-              instructions: `${runSpec.instructions ?? ""}\n\nAn earlier session ran this task, but its final answer did not match the required JSON schema (${err.message}). You cannot see that session. Any file changes it made are still in place, so check them before repeating work. Finish with ONLY a JSON value that exactly matches the schema.`.trim(),
-            }
-            result = await withinDeadline(withRetry(() => runAttempt(corrective), agentAbort.signal, {
-              onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
-                if (error.usage) attemptUsage = addUsage(attemptUsage, error.usage)
-                this.o.events.emit({ type: "log", message: `[${label}] corrective retry after ${error.code} (attempt ${attempt}/${maxAttempts}, backoff ${delayMs}ms): ${error.message}` })
-              },
-            }))
-            attemptUsage = addUsage(attemptUsage, result.usage)
             value = this.finalizeResult(spec, result)
-          } else {
-            throw err
+          } catch (err) {
+            // One corrective retry on a missing or schema-invalid structured result (DESIGN §6.3).
+            if (spec.schema && err instanceof WorkflowError && isStructuredOutputFailure(err)) {
+              this.o.events.emit({ type: "log", message: `[${label}] structured output retry: ${err.message}` })
+              const corrective = {
+                ...runSpec,
+                instructions: `${runSpec.instructions ?? ""}\n\nAn earlier session ran this task, but its final answer did not match the required JSON schema (${err.message}). You cannot see that session. Any file changes it made are still in place, so check them before repeating work. Finish with ONLY a JSON value that exactly matches the schema.`.trim(),
+              }
+              result = await withinDeadline(withRetry(() => runAttempt(corrective), agentAbort.signal, {
+                onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
+                  if (error.usage) attemptUsage = addUsage(attemptUsage, error.usage)
+                  this.o.events.emit({ type: "log", message: `[${label}] corrective retry after ${error.code} (attempt ${attempt}/${maxAttempts}, backoff ${delayMs}ms): ${error.message}` })
+                },
+              }))
+              attemptUsage = addUsage(attemptUsage, result.usage)
+              value = this.finalizeResult(spec, result)
+            } else {
+              throw err
+            }
+          }
+          return { result, value }
+        }
+        let turn: Awaited<ReturnType<typeof runTurn>> | undefined
+        for (let losses = 0; ;) {
+          try {
+            if (machine && !remote) {
+              // Replaced while this agent was queued, or since it lost its connection.
+              const current = this.resolveMachine(opts, spec)!
+              if (current.hostId !== machine.hostId) {
+                machine = current
+                await withinDeadline(this.signinBarrier(spec, machine))
+              }
+              remote = await prepareCheckout(machine)
+            }
+            if (losses > 0) {
+              runSpec.instructions = `${runSpec.instructions ?? ""}\n\nAn earlier session of this task was cut off when the connection to its machine was lost. You cannot see that session. This checkout has the commits that were saved from it, so check git log and git status and continue from there instead of repeating work.`.trim()
+            }
+            if (machine) emitStarted("running")
+            turn ??= await runTurn()
+            // A remote agent succeeds only once its commits are in this repository (ADR 0003): a
+            // journaled success whose work never arrived would replay as done on every resume.
+            // Collection is awaited, not raced: the deadline aborts its transfer, and a publish that
+            // has begun settles before any failure is journaled or a salvage collection starts.
+            if (remote) collected = await this.collectRemote(remote, runSpec.provider, agentAbort.signal)
+            break
+          } catch (err) {
+            if (!machine || agentAbort.signal.aborted || !lostConnection(err) || ++losses > MAX_LOST_CONNECTIONS) throw err
+            const recovery = this.o.recoverMachine?.(machine)
+            if (!recovery) throw err
+            this.log(`[${label}] lost ${machine.label}: ${(err as Error).message}`)
+            emitStarted("sending-checkout")
+            await withinDeadline(recovery).catch((failure: Error) => {
+              if (agentAbort.signal.aborted) throw failure
+              throw new AgentError({ provider: spec.provider, code: "remote_connection_lost", message: `${(err as Error).message}; ${machine!.label} could not be replaced: ${failure.message}` })
+            })
+            if (this.resolveMachine(opts, spec)?.hostId === machine.hostId) continue
+            lost = remote ?? lost
+            remote = undefined
+            turn = undefined
+            runSpec = { ...spec }
           }
         }
-        // A remote agent succeeds only once its commits are in this repository (ADR 0003): a
-        // journaled success whose work never arrived would replay as done on every resume.
-        // Collection is awaited, not raced: the deadline aborts its transfer, and a publish that
-        // has begun settles before any failure is journaled or a salvage collection starts.
-        if (remote) collected = await this.collectRemote(remote, runSpec.provider, agentAbort.signal)
+        const { result, value } = turn
         const durationMs = Date.now() - startedAt
         this.totalUsage = addUsage(this.totalUsage, attemptUsage)
         const branch = remote ? collected?.branch : worktree?.branch
@@ -927,19 +984,25 @@ export class Runtime {
       } finally {
         clearDeadline()
         await transcript.close().catch(() => {})
-        if (remote) {
+        const checkout = remote ?? lost
+        if (checkout) {
           // A failed or interrupted agent still hands back what it committed, as a local worktree
           // is preserved; if that fails, the remote worktree stays for inspection.
-          if (!collected) {
+          if (remote && !collected) {
             collected = await this.collectRemote(remote, spec.provider, AbortSignal.timeout(REMOTE_SALVAGE_TIMEOUT_MS)).catch((err: Error) => {
               this.log(`[${label}] could not collect from ${remote!.where}; its worktree is kept there: ${err.message}`)
               return undefined
             })
           }
-          if (collected) {
+          if (remote && collected) {
             await remote.cleanup().catch((err: Error) => this.log(`[${label}] cleanup of ${remote!.where} failed: ${err.message}`))
           }
-          this.remoteBranches.delete(remote.branch)
+          // Its machine cannot be reached: the commits it sent while working still get their branch.
+          collected ??= await checkout.publishReceived().catch((err: Error) => {
+            this.log(`[${label}] ${err.message}`)
+            return undefined
+          })
+          this.remoteBranches.delete(checkout.branch)
           if (collected?.changed) {
             this.o.events.emit({
               type: "agent",
@@ -1099,11 +1162,12 @@ export class Runtime {
     return placed
   }
 
-  private async setupRemote(spec: AgentSpec, machine: RemoteMachine, wt: boolean | string | undefined, branches: string[], index: number, signal: AbortSignal): Promise<RemoteCheckout> {
+  private async setupRemote(spec: AgentSpec, machine: RemoteMachine, wt: boolean | string | undefined, branches: string[], index: number, signal: AbortSignal, continues?: RemoteCheckout): Promise<RemoteCheckout> {
     const gitRoot = await findGitRoot(spec.cwd)
     if (!gitRoot) throw new WorkflowError(`machine: ${machine.label} requires the cwd to be a git repository`)
     const branch = typeof wt === "string" ? wt : `aw/${this.o.runId}-${index}`
-    if (this.remoteBranches.has(branch)) {
+    // A checkout that continues a lost one already holds the branch.
+    if (!continues && this.remoteBranches.has(branch)) {
       throw new AgentError({ provider: spec.provider, code: "unsupported_option", message: `branch ${branch} is already the target of another running agent in this run` })
     }
     this.remoteBranches.add(branch)
@@ -1117,11 +1181,12 @@ export class Runtime {
         index,
         branch,
         branches,
+        ...(continues ? { continues } : {}),
         lock: (fn) => this.worktreeMutex.run(fn),
       }, signal)
     } catch (err) {
-      this.remoteBranches.delete(branch)
-      throw new AgentError({ provider: spec.provider, code: "remote_checkout_failed", message: `could not prepare a checkout on ${machine.label}: ${(err as Error).message}` })
+      if (!continues) this.remoteBranches.delete(branch)
+      throw new AgentError({ provider: spec.provider, code: "remote_checkout_failed", message: `could not prepare a checkout on ${machine.label}: ${(err as Error).message}`, cause: err })
     }
     spec.cwd = checkout.path
     // As for a local worktree, an explicit `worktree` makes the checkout writable; an implied one
@@ -1135,7 +1200,7 @@ export class Runtime {
     try {
       return await checkout.collect(signal)
     } catch (err) {
-      throw new AgentError({ provider, code: "remote_collect_failed", message: `could not bring the agent's changes back from ${checkout.where}: ${(err as Error).message}` })
+      throw new AgentError({ provider, code: "remote_collect_failed", message: `could not bring the agent's changes back from ${checkout.where}: ${(err as Error).message}`, cause: err })
     }
   }
 
@@ -1229,6 +1294,11 @@ function isProviderProgress(event: WorkerProgress): boolean {
       // A local phase change or profile label does not mean the provider has begun work.
       return false
   }
+}
+
+/** The connection to the agent's machine ended, rather than the machine reporting a failure. */
+function lostConnection(err: unknown): boolean {
+  return err instanceof AgentError && err.cause instanceof RemoteConnectionError
 }
 
 function isControlFlow(err: unknown): boolean {

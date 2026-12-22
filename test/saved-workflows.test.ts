@@ -1374,7 +1374,7 @@ test("Crew lift after a pinned synthesis hold reuses the completed default panel
   crew.set("open")
   const resumed = await run(paused.runId)
   assert.equal(resumed.status, "completed", resumed.error)
-  assert.deepEqual((resumed.result as { fellBackFrom: string[] }).fellBackFrom, ["Gemini Neon"])
+  assert.deepEqual([...(resumed.result as { fellBackFrom: string[] }).fellBackFrom], ["Gemini Neon"])
   assert.deepEqual(starts.slice().sort(), ["acp-antigravity", "claude-code", "codex"])
 })
 

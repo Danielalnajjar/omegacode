@@ -244,7 +244,7 @@ export class Instaboxes {
     signal.throwIfAborted()
     const route = await this.route(hostId, signal)
     this.log(`instabox ${name}: thread VM ${hostId} (holder ${threadId}), ${size ? `size ${size}` : "the project's default size"}`)
-    return { hostId, label: name, ...route, ...(providers ? { providers } : {}) }
+    return { hostId, label: name, bbThreadId: threadId, ...route, ...(providers ? { providers } : {}) }
   }
 
   /**

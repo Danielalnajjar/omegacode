@@ -203,7 +203,7 @@ test("resolver passes metacharacters as one literal profile-id argument without 
   )
 })
 
-test("resolver reports missing and arbitrary nonzero commands as unavailable without output leakage", async () => {
+test("resolver reports missing and arbitrary nonzero commands with their reason and no credential", async () => {
   const previousPath = process.env.PATH
   const emptyPath = mkdtempSync(join(tmpdir(), "omega-profile-missing-resolver-"))
   process.env.PATH = emptyPath
@@ -216,13 +216,11 @@ test("resolver reports missing and arbitrary nonzero commands as unavailable wit
     rmSync(emptyPath, { recursive: true, force: true })
   }
 
-  await withResolverFixture(`process.stderr.write("TOP-SECRET-NONZERO"); process.exit(42);`, async (_root, resolve) => {
+  await withResolverFixture(`process.stderr.write("Dedicated home is unavailable (sk-ant-oat01-SECRET_x9 a@example.com).\\nmore"); process.exit(42);`, async (_root, resolve) => {
     await assert.rejects(resolve("profile-a", new AbortController().signal), (error: unknown) =>
       error instanceof AgentError
       && error.code === "claude_profile_unavailable"
-      && /resolver command failed/.test(error.message)
-      && !error.message.includes("TOP-SECRET-NONZERO")
-      && !error.message.includes("profile-a"))
+      && error.message.includes("resolver command failed: Dedicated home is unavailable ([redacted] [redacted]. Repair it"))
   })
 })
 

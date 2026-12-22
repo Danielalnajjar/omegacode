@@ -12,8 +12,8 @@ import { cn } from "@/lib/utils"
  * (used by the run list, where a check per row would be a sea — phases collapse, so they show it).
  */
 export function StatusGlyph({ state, className, quiet }: { state: AgentState | RunStatus; className?: string; quiet?: boolean }) {
-  if (state === "running" || state === "started") {
-    return <Icon name="Spinner" className={cn("size-3.5 animate-spin text-muted-foreground", className)} aria-label="in progress" />
+  if (state === "running" || state === "started" || state === "sending-checkout") {
+    return <Icon name="Spinner" className={cn("size-3.5 animate-spin text-muted-foreground", className)} aria-label={state === "sending-checkout" ? "sending checkout" : "in progress"} />
   }
   if (state === "failed" || state === "interrupted") {
     return <Icon name="CircleX" className={cn("size-3.5 text-destructive", className)} aria-label="failed" />

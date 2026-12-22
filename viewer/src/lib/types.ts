@@ -2,7 +2,7 @@
 
 export type ProviderId = "codex" | "claude-code" | (string & {})
 export type RunStatus = "started" | "completed" | "failed" | "interrupted" | "unknown" | "stale"
-export type AgentState = "queued" | "running" | "done" | "failed" | "skipped"
+export type AgentState = "queued" | "sending-checkout" | "running" | "done" | "failed" | "skipped"
 
 export interface AgentSnapshot {
   index: number

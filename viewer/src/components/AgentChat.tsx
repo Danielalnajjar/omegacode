@@ -28,7 +28,7 @@ export function AgentChat({ agent, runStatus }: { agent?: AgentSnapshot; runStat
   // Run-level deadman (H19): a SIGKILLed/finished run's agents may never receive a terminal chunk,
   // so an agent stuck "running" inside a dead run renders the run's fate, not a live spinner.
   const runDead = runStatus !== undefined && isTerminalRun(runStatus)
-  const glyphState = runDead && state === "running" ? runStatus : state
+  const glyphState = runDead && (state === "running" || state === "sending-checkout") ? runStatus : state
   const stats = [
     agent?.outputTokens ? `${fmtTokens((agent.inputTokens ?? 0) + agent.outputTokens)} tok` : null,
     fmtDuration(agent?.durationMs),

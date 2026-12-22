@@ -22,6 +22,8 @@ export interface MachineEntry {
   ssh?: string
   /** The ssh client to use instead of `ssh`: `["tailscale", "ssh"]` for an instabox, or `omegacode remote-relay` from inside a thread VM. */
   sshCommand?: string[]
+  /** An instabox's holder thread, set as BB_THREAD_ID there: `bb` picks the machine to look a Claude profile up on by its caller's thread. */
+  bbThreadId?: string
   /** Set on a thread-VM template row (thread VM, Incus thread); `ready: false` marks a template Crew does not place on. */
   threadVm?: { environmentProviderId?: string; ready?: boolean }
 }
@@ -52,6 +54,7 @@ export interface RemoteMachine {
   ssh: string
   providers?: string[]
   sshCommand?: string[]
+  bbThreadId?: string
 }
 
 export interface LiveMachine {
@@ -105,6 +108,12 @@ async function bbJson(args: string[]): Promise<unknown> {
   return JSON.parse(stdout)
 }
 
+/** BB data directories of a machine enrolled with a BB server elsewhere. */
+export function enrolledDataDirs(): string[] {
+  const machinesDir = join(homedir(), ".bb-machines")
+  return existsSync(machinesDir) ? readdirSync(machinesDir).map((name) => join(machinesDir, name)).filter((dir) => existsSync(join(dir, "host-id"))) : []
+}
+
 export const defaultMachineSources: MachineSources = {
   tablePath: defaultTablePath,
   async liveMachines() {
@@ -127,14 +136,9 @@ export const defaultMachineSources: MachineSources = {
     } catch {
       // fall through to the host-id files
     }
-    const candidates = [join(homedir(), ".bb", "host-id")]
-    const machinesDir = join(homedir(), ".bb-machines")
-    if (existsSync(machinesDir)) {
-      for (const name of readdirSync(machinesDir)) candidates.push(join(machinesDir, name, "host-id"))
-    }
-    for (const file of candidates) {
+    for (const dir of [join(homedir(), ".bb"), ...enrolledDataDirs()]) {
       try {
-        const id = readFileSync(file, "utf8").trim()
+        const id = readFileSync(join(dir, "host-id"), "utf8").trim()
         if (id) return id
       } catch {
         // next candidate
@@ -224,7 +228,7 @@ export async function resolveMachines(names: string[], sources: MachineSources =
       problems.push(`machine "${name}" (${entry.label}) has no "ssh" target in ${tablePath}, so it cannot run remote agents`)
       continue
     }
-    byName.set(name.trim().toLowerCase(), { hostId: entry.hostId, label: entry.label, ssh: entry.ssh, ...(entry.providers ? { providers: entry.providers } : {}), ...(entry.sshCommand ? { sshCommand: entry.sshCommand } : {}) })
+    byName.set(name.trim().toLowerCase(), { hostId: entry.hostId, label: entry.label, ssh: entry.ssh, ...(entry.providers ? { providers: entry.providers } : {}), ...(entry.sshCommand ? { sshCommand: entry.sshCommand } : {}), ...(entry.bbThreadId ? { bbThreadId: entry.bbThreadId } : {}) })
   }
   if (problems.length > 0) throw new MachineError(problems.join("; "))
   return new MachinePlan(byName)

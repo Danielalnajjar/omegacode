@@ -18,7 +18,11 @@ export const PROTOCOL_VERSION = 1
 export const REMOTE_COMMANDS = ["hello", "have", "prepare", "run", "collect", "cleanup", "signin"] as const
 export type RemoteCommand = (typeof REMOTE_COMMANDS)[number]
 
-export interface HaveRequest { repoKey: string }
+export interface HaveRequest {
+  repoKey: string
+  /** The repository's first root commit, by which a machine without a cache finds its own checkout of it. */
+  root: string
+}
 /** Commit ids at the cache's ref tips, newest first; the run negates the ones it has. */
 export interface HaveReply { tips: string[] }
 
@@ -78,7 +82,7 @@ export interface HelloReply {
  */
 export const REQUEST_KEYS: Record<RemoteCommand, readonly string[]> = {
   hello: [],
-  have: ["repoKey"],
+  have: ["repoKey", "root"],
   prepare: ["repoKey", "name", "base", "generation", "branches", "payloadBytes", "payloadSha256"],
   run: ["origin", "spec", "name", "fake", "claudeModel", "timeoutMs"],
   collect: ["repoKey", "name", "base", "index"],

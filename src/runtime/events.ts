@@ -4,7 +4,8 @@
 
 import type { ProviderId } from "../dsl/types.js"
 
-export type AgentState = "queued" | "running" | "done" | "failed" | "skipped"
+/** `sending-checkout`: a remote agent has its slot and its repository is on the way; `running` follows. */
+export type AgentState = "queued" | "sending-checkout" | "running" | "done" | "failed" | "skipped"
 export type RunErrorCode = "provider_held" | "agent_start_stalled" | "agent_restart_failed" | "signin_failed"
 
 export type WorkflowEvent =

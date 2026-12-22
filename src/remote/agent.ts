@@ -48,7 +48,7 @@ export async function planMachines(names: string[], transport: RemoteTransport, 
     try {
       hello = (await remoteCall({ machine, transport, command: "hello", request: {}, timeoutMs: HELLO_TIMEOUT_MS, abortGraceMs: 0, anyProtocol: true })) as HelloReply
     } catch (err) {
-      problems.push(`machine ${machine.label} is unreachable as \`ssh ${machine.ssh}\` running \`${remoteCommandLine("hello")}\`: ${(err as Error).message}`)
+      problems.push(`machine ${machine.label} is unreachable as \`ssh ${machine.ssh}\` running \`${remoteCommandLine("hello", machine.bbThreadId)}\`: ${(err as Error).message}`)
       return
     }
     if (hello?.protocol !== PROTOCOL_VERSION) {
@@ -82,12 +82,12 @@ async function negations(gitRoot: string, tips: string[]): Promise<string[]> {
  * One cache repository per source repository on each machine: its name, first root commit, and a
  * hash of this host and its Git directory, so two clones never fight over the cache's branches.
  */
-export async function repoKey(gitRoot: string): Promise<string> {
-  const roots = (await git(gitRoot, ["rev-list", "--max-parents=0", "HEAD"])).split("\n").sort()
+async function cacheIdentity(gitRoot: string): Promise<{ key: string; root: string }> {
+  const root = (await git(gitRoot, ["rev-list", "--max-parents=0", "HEAD"])).split("\n").sort()[0]!
   const commonDir = realpathSync(resolve(gitRoot, await git(gitRoot, ["rev-parse", "--git-common-dir"])))
   const source = createHash("sha256").update(`${hostname()}\0${commonDir}`).digest("hex").slice(0, 8)
   const name = basename(gitRoot).replace(/[^A-Za-z0-9._-]/g, "_").replace(/^[._-]+/, "") || "repo"
-  return `${name}-${roots[0]!.slice(0, 12)}-${source}`
+  return { key: `${name}-${root.slice(0, 12)}-${source}`, root }
 }
 
 export interface LocalGitLock {
@@ -123,6 +123,8 @@ export class RemoteCheckout {
     /** The local branch's tip when the agent started (ZERO_SHA when absent): the publish's expected old value. */
     private readonly expectedTip: string,
     readonly path: string,
+    /** Bundle bytes sent to the machine; 0 when it already had every commit. */
+    readonly sentBytes: number,
   ) {}
 
   get branch(): string {
@@ -137,10 +139,10 @@ export class RemoteCheckout {
   static async prepare(a: RemoteCheckoutArgs, signal: AbortSignal): Promise<RemoteCheckout> {
     // A fresh name per attempt: a worktree kept after a failed collection is never reused.
     const name = `${a.runId}-${a.index}-${randomBytes(3).toString("hex")}`
-    const key = await repoKey(a.gitRoot)
+    const { key, root } = await cacheIdentity(a.gitRoot)
     const call = (command: "have" | "prepare", request: unknown, payload?: Buffer) =>
       remoteCall({ machine: a.machine, transport: a.transport, command, request, payload, signal, timeoutMs: TRANSFER_TIMEOUT_MS, abortGraceMs: 0 })
-    const { tips } = (await call("have", { repoKey: key })) as HaveReply
+    const { tips } = (await call("have", { repoKey: key, root })) as HaveReply
     // Negate every tip the machine reported that this repository also has, so only missing
     // history travels. A tip unknown here is skipped; the bundle is then merely larger.
     const negatives = await negations(a.gitRoot, tips)
@@ -187,7 +189,7 @@ export class RemoteCheckout {
       await cleanupAttempt(a.machine, a.transport, key, name).catch(() => {})
       throw err
     }
-    return new RemoteCheckout(a, key, name, base, expectedTip, prepared.path)
+    return new RemoteCheckout(a, key, name, base, expectedTip, prepared.path, payload?.length ?? 0)
   }
 
   /**

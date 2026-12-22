@@ -5,7 +5,7 @@
 
 import { execFile, spawn } from "node:child_process"
 import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { promisify } from "node:util"
 import { parseOrigin, ProviderGate } from "../runtime/provider-gate.js"
@@ -13,7 +13,7 @@ import { dataRoot } from "../runtime/journal.js"
 import { DefaultWorkerFactory } from "../worker/factory.js"
 import { AgentError, AgentInterrupted, type WorkerFactory, type WorkerProgress } from "../worker/index.js"
 import { buildId, packageVersion } from "./build.js"
-import { defaultMachineSources } from "./machines.js"
+import { defaultMachineSources, enrolledDataDirs } from "./machines.js"
 import { ttyMain } from "./relay.js"
 import {
   AGENT_SPEC_KEYS,
@@ -172,8 +172,46 @@ async function withLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * Start a missing cache from this machine's own BB checkout of the repository, so the run sends only
+ * the commits that checkout lacks. The clone hard-links (or copies) every object and keeps no
+ * alternates, so the cache outlives the checkout, which is only read.
+ */
+async function seedCache(repo: string, root: string): Promise<void> {
+  const checkouts = join(process.env.BB_DATA_DIR ?? "", "checkouts")
+  if (!process.env.BB_DATA_DIR || !existsSync(checkouts)) return
+  const staged = `${repo}.seed`
+  mkdirSync(dirname(repo), { recursive: true })
+  for (const name of readdirSync(checkouts)) {
+    const checkout = join(checkouts, name)
+    try {
+      await git(checkout, ["cat-file", "-e", `${root}^{commit}`])
+      // A partial clone lacks objects its refs claim.
+      if (await git(checkout, ["config", "--get-regexp", "^remote\\..*\\.promisor$"]).catch(() => "")) continue
+      const tips = await git(checkout, ["for-each-ref", "--format=update refs/omegacode/have/%(objectname) %(objectname)", "refs/heads/", "refs/remotes/"])
+      if (!tips) continue
+      rmSync(staged, { recursive: true, force: true })
+      await git(dirname(repo), ["clone", "-q", "--bare", "--no-tags", "--dissociate", checkout, staged])
+      await git(staged, ["remote", "remove", "origin"])
+      await git(staged, ["update-ref", "--stdin"], [...new Set(tips.split("\n"))].join("\n") + "\n")
+      renameSync(staged, repo)
+      return
+    } catch {
+      // not this repository, or not readable: the run then sends what is missing
+    }
+  }
+  rmSync(staged, { recursive: true, force: true })
+}
+
 async function have(req: HaveRequest): Promise<HaveReply> {
-  const repo = repoPath(requireSafe("repoKey", req.repoKey, SAFE_NAME))
+  const repoKey = requireSafe("repoKey", req.repoKey, SAFE_NAME)
+  const root = requireSafe("root", req.root, SHA)
+  const repo = repoPath(repoKey)
+  if (!existsSync(join(repo, "HEAD"))) {
+    await withLock(`repo-${repoKey}`, async () => {
+      if (!existsSync(join(repo, "HEAD"))) await seedCache(repo, root)
+    })
+  }
   if (!existsSync(join(repo, "HEAD"))) return { tips: [] }
   const out = await git(repo, ["for-each-ref", "--sort=-committerdate", "--format=%(objectname)", "refs/heads/", "refs/omegacode/have/"])
   return { tips: [...new Set(out ? out.split("\n") : [])].slice(0, MAX_TIPS) }
@@ -617,6 +655,9 @@ export async function remoteMain(command: string | undefined, opts: RemoteMainOp
     await finish({ t: "error", code: "bad_request", message: `unknown remote command: ${command}` })
     process.exit(0)
   }
+  // A non-interactive SSH session has no BB variables; without this one `bb` looks for a server on this machine.
+  const dataDir = process.env.BB_DATA_DIR || enrolledDataDirs()[0]
+  if (dataDir) process.env.BB_DATA_DIR = dataDir
   const abort = new AbortController()
   let request: unknown
   let payload: Buffer = Buffer.alloc(0)

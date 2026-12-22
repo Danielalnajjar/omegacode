@@ -38,7 +38,7 @@ export interface AgentCounts {
 export function countAgentStates(states: Iterable<AgentState>): AgentCounts {
   const counts: AgentCounts = { done: 0, failed: 0, unfinished: 0, skipped: 0 }
   for (const state of states) {
-    if (state === "queued" || state === "running") counts.unfinished++
+    if (state === "queued" || state === "sending-checkout" || state === "running") counts.unfinished++
     else counts[state]++
   }
   return counts

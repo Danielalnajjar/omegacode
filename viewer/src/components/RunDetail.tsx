@@ -6,6 +6,7 @@ import { fmtClock, fmtCost, fmtDuration, fmtTokens } from "@/lib/format"
 import {
   type AgentSnapshot,
   type AgentState,
+  isActiveAgent,
   isTerminalAgent,
   isTerminalRun,
   type PhaseSnapshot,
@@ -19,7 +20,7 @@ import { cn } from "@/lib/utils"
  * (SIGKILL / crash). Surface the run's fate instead of a perpetual live spinner (H19).
  */
 function agentGlyphState(state: AgentState, runStatus: RunStatus): AgentState | RunStatus {
-  return state === "running" && isTerminalRun(runStatus) ? runStatus : state
+  return isActiveAgent(state) && isTerminalRun(runStatus) ? runStatus : state
 }
 
 /** Re-render every second while `active`, for live elapsed clocks. */
@@ -34,7 +35,7 @@ function useTick(active: boolean): number {
 }
 
 function rollup(agents: AgentSnapshot[]): AgentState {
-  if (agents.some((a) => a.state === "running")) return "running"
+  if (agents.some((a) => isActiveAgent(a.state))) return "running"
   if (agents.some((a) => a.state === "failed")) return "failed"
   if (agents.length > 0 && agents.every((a) => isTerminalAgent(a.state))) return "done"
   return "queued"
@@ -55,7 +56,7 @@ function AgentRow({
     agent.claudeProfileLabel,
     agent.model,
     agent.outputTokens ? `${fmtTokens((agent.inputTokens ?? 0) + agent.outputTokens)} tok` : null,
-    agent.lastTool,
+    agent.state === "sending-checkout" ? "sending checkout" : agent.lastTool,
     fmtDuration(agent.durationMs),
     fmtCost(agent.costUsd),
   ].filter(Boolean)

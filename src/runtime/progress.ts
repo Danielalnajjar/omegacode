@@ -41,7 +41,9 @@ export class TerminalRenderer {
         this.write(C.dim(`❯ ${e.message}\n`))
         break
       case "agent":
-        if (e.state === "running") {
+        if (e.state === "sending-checkout") {
+          this.write(C.dim(`  · [${e.index}] ${e.label} (${this.who(e)}) sending checkout to ${e.machine}…\n`))
+        } else if (e.state === "running") {
           if (!this.running.has(e.index)) {
             this.running.add(e.index)
             this.write(C.dim(`  · [${e.index}] ${e.label} (${this.who(e)})…\n`))

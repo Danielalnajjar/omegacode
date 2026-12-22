@@ -15,17 +15,17 @@ export type RemoteTransport = (machine: RemoteMachine, command: RemoteCommand) =
 /** SSH options: never prompt, and notice a dead link within about a minute. */
 export const SSH_OPTIONS = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
 
-export function remoteCommandLine(command: RemoteCommand | "tty"): string {
+export function remoteCommandLine(command: RemoteCommand | "tty", bbThreadId?: string): string {
   // Run through the remote login shell so the machine's own PATH (mise, ~/.local/bin) applies.
-  return `${process.env.OMEGACODE_REMOTE_COMMAND || "omegacode"} remote ${command}`
+  return `${bbThreadId ? `BB_THREAD_ID=${bbThreadId} ` : ""}${process.env.OMEGACODE_REMOTE_COMMAND || "omegacode"} remote ${command}`
 }
 
 export const sshTransport: RemoteTransport = (machine, command) => {
   // `tailscale ssh` hands every argument after the destination to ssh as the remote command, so it
   // gets the command alone; Tailscale sets its own host-key and proxy options.
   const [bin, ...args] = machine.sshCommand
-    ? [...machine.sshCommand, machine.ssh, remoteCommandLine(command)]
-    : ["ssh", ...SSH_OPTIONS, machine.ssh, "--", remoteCommandLine(command)]
+    ? [...machine.sshCommand, machine.ssh, remoteCommandLine(command, machine.bbThreadId)]
+    : ["ssh", ...SSH_OPTIONS, machine.ssh, "--", remoteCommandLine(command, machine.bbThreadId)]
   return spawn(bin!, args, { stdio: ["pipe", "pipe", "pipe"] })
 }
 

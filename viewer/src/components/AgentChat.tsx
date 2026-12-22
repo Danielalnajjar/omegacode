@@ -8,7 +8,7 @@ import { useStickyBottomScroll } from "@/components/timeline/useStickyBottomScro
 import { useAgentStream } from "@/lib/hooks"
 import { fmtCost, fmtDuration, fmtTokens } from "@/lib/format"
 import { toThreadFeed } from "@/lib/to-thread-events"
-import { type AgentSnapshot, isTerminalAgent, isTerminalRun, type RunStatus } from "@/lib/types"
+import { type AgentSnapshot, isActiveAgent, isTerminalAgent, isTerminalRun, type RunStatus } from "@/lib/types"
 
 export function AgentChat({ agent, runStatus }: { agent?: AgentSnapshot; runStatus?: RunStatus }) {
   const { id, index } = useParams<{ id: string; index: string }>()
@@ -28,7 +28,7 @@ export function AgentChat({ agent, runStatus }: { agent?: AgentSnapshot; runStat
   // Run-level deadman (H19): a SIGKILLed/finished run's agents may never receive a terminal chunk,
   // so an agent stuck "running" inside a dead run renders the run's fate, not a live spinner.
   const runDead = runStatus !== undefined && isTerminalRun(runStatus)
-  const glyphState = runDead && state === "running" ? runStatus : state
+  const glyphState = runDead && isActiveAgent(state) ? runStatus : state
   const stats = [
     agent?.outputTokens ? `${fmtTokens((agent.inputTokens ?? 0) + agent.outputTokens)} tok` : null,
     fmtDuration(agent?.durationMs),

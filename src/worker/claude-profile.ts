@@ -42,6 +42,16 @@ export function assertNoClaudeProfileAuthConflict(env: NodeJS.ProcessEnv): void 
 export interface OmegaProfile { profileId: string; label: string; configDir: string; claudeCodeExecutable: string }
 export type ClaudeProfileResolver = (profileId: string, signal: AbortSignal) => Promise<OmegaProfile>
 
+/**
+ * Why `bb` failed: its first stderr line, else its exit code. An address, and any unbroken run of 16
+ * or more token characters, is masked, so no credential can reach a log through it.
+ */
+function bbFailure(error: ExecFileException, stderr: string): string {
+  const line = stderr.split("\n").map((l) => l.replace(/[\x00-\x1f\x7f]/g, "").trim()).find(Boolean)
+  if (!line) return typeof error.code === "string" ? error.code : `exit ${error.code ?? error.signal}`
+  return line.replace(/\S+@\S+/g, "[redacted]").replace(/[\w+=-]{16,}/g, "[redacted]").slice(0, 300).replace(/\.$/, "")
+}
+
 const RESOLVER_TIMEOUT_MS = 10_000
 const RESOLVER_RETRY_DELAYS_MS = [1_000, 2_000]
 
@@ -84,7 +94,7 @@ function resolveClaudeProfileOnce(profileId: string, signal: AbortSignal, runExe
       if (signal.aborted || outcome.error?.code === "ABORT_ERR") return reject(new AgentInterrupted())
       if (outcome.error?.killed && outcome.error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return reject(new ResolverTimeout())
       if (outcome.error) {
-        const cause = outcome.error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "resolver output exceeded its limit" : "resolver command failed"
+        const cause = outcome.error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "resolver output exceeded its limit" : `resolver command failed: ${bbFailure(outcome.error, outcome.stderr)}`
         return reject(unavailable(cause))
       }
       try {
@@ -130,10 +140,10 @@ export function pickClaudeProfile(signal: AbortSignal, runExecFile: typeof execF
     try {
       runExecFile("bb", ["subscription", "resolve-omega", "--auto", "--job", "opus", "--json"], {
         shell: false, signal, killSignal: "SIGKILL", maxBuffer: 64 * 1024, timeout: RESOLVER_TIMEOUT_MS, encoding: "utf8",
-      }, (error, stdout) => {
+      }, (error, stdout, stderr) => {
         if (signal.aborted || error?.code === "ABORT_ERR") return reject(new AgentInterrupted())
         if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return resolve(null)
-        if (error) return reject(unavailable(error.killed ? "the picker timed out" : "the picker failed"))
+        if (error) return reject(unavailable(error.killed ? "the picker timed out" : `the picker failed: ${bbFailure(error, stderr)}`))
         try {
           const profileId: unknown = (JSON.parse(stdout) as Record<string, unknown>).profileId
           if (typeof profileId !== "string" || !profileId.trim() || profileId.trim() !== profileId) throw new Error()

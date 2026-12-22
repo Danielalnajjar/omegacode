@@ -544,6 +544,8 @@ export class Runtime {
         throw new WorkflowError(`token budget exceeded (${this.totalUsage.outputTokens} / ${budgetTotal} output tokens)`)
       }
       const startedAt = Date.now()
+      const emitStarted = (state: "sending-checkout" | "running") =>
+        this.o.events.emit({ type: "agent", ...where, index, phaseIndex, phaseTitle, label, provider: spec.provider, model: spec.model, state, startedAt })
       const agentAbort = new AbortController()
       let deadlineTimer: ReturnType<typeof setTimeout> | undefined
       let timeoutError: AgentError | undefined
@@ -578,7 +580,7 @@ export class Runtime {
             }))
           }, this.o.defaults.agentTimeoutMs)
         }
-        this.o.events.emit({ type: "agent", ...where, index, phaseIndex, phaseTitle, label, provider: spec.provider, model: spec.model, state: "running", startedAt })
+        emitStarted(machine ? "sending-checkout" : "running")
         this.o.journal.append({
           type: "started",
           key,
@@ -644,6 +646,8 @@ export class Runtime {
             }).catch(() => {})
             throw err
           }
+          this.log(`[${label}] checkout ready on ${machine.label}: sent ${(remote.sentBytes / 1e6).toFixed(1)} MB in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`)
+          emitStarted("running")
         }
         const worker = remote && machine
           ? new RemoteWorker({

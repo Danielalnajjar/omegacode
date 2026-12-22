@@ -305,29 +305,27 @@ async function syncCache(repo: string, name: string, base: string, branches: Rec
   found.split("\n").forEach((type, i) => {
     if (type !== "commit") throw new HelperError("base_missing", `commit ${wantedCommits[i]} is not in ${repo} after the transfer`)
   })
-  // The cache's branches are what its live attempts asked for, so a name an agent did not ask for
-  // fails there instead of resolving to an old tip. Applied oldest reading first: a delayed older
-  // prepare cannot rewind a branch, and none is deleted under an agent that reads it. Branches checked
-  // out by live worktrees (the internal omegacode/* ones, or any an agent switched to) are never touched.
-  const manifest: Manifest = { repo, generation, branches }
-  const wanted = new Map<string, string>()
-  for (const m of [...liveManifests(repo), manifest].sort((a, b) => a.generation - b.generation)) {
-    for (const [branch, sha] of Object.entries(m.branches)) wanted.set(branch, sha)
-  }
+  // The cache holds only branches its live attempts asked for, so a name an agent did not ask for
+  // fails there instead of resolving to an old tip. This attempt sets only its own, and leaves one a
+  // live attempt read later than it did, so a delayed prepare cannot rewind it. Branches checked out by
+  // live worktrees (the internal omegacode/* ones, or any an agent switched to) are never touched.
+  const others = liveManifests(repo)
+  const held = new Set([...others.flatMap((m) => Object.keys(m.branches)), ...Object.keys(branches)])
+  const newer = new Set(others.filter((m) => m.generation > generation).flatMap((m) => Object.keys(m.branches)))
   await git(repo, ["worktree", "prune"]).catch(() => {})
   const listing = await git(repo, ["worktree", "list", "--porcelain"])
   const checkedOut = new Set(listing.split("\n").filter((l) => l.startsWith("branch refs/heads/")).map((l) => l.slice("branch refs/heads/".length)))
   const keep = (branch: string): boolean => branch.startsWith("omegacode/") || checkedOut.has(branch)
   const current = await git(repo, ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"])
-  const deletes = (current ? current.split("\n") : []).filter((branch) => !keep(branch) && !wanted.has(branch)).map((branch) => `delete refs/heads/${branch}`)
+  const deletes = (current ? current.split("\n") : []).filter((branch) => !keep(branch) && !held.has(branch)).map((branch) => `delete refs/heads/${branch}`)
   // A have ref per commit, so a branch deleted here is not sent again when a later agent asks for it.
   const updates = wantedCommits.map((sha) => `update refs/omegacode/have/${sha} ${sha}`)
-  for (const [branch, sha] of wanted) if (!keep(branch)) updates.push(`update refs/heads/${branch} ${sha}`)
+  for (const [branch, sha] of Object.entries(branches)) if (!keep(branch) && !newer.has(branch)) updates.push(`update refs/heads/${branch} ${sha}`)
   // Deletes go first, in their own transaction: a branch renamed between `feat` and `feat/x`
   // cannot be deleted and created in one (git refuses the directory/file conflict).
   if (deletes.length > 0) await git(repo, ["update-ref", "--stdin"], deletes.join("\n") + "\n")
   await git(repo, ["update-ref", "--stdin"], updates.join("\n") + "\n")
-  writeFileSync(manifestPath(name), JSON.stringify(manifest))
+  writeFileSync(manifestPath(name), JSON.stringify({ repo, generation, branches } satisfies Manifest))
 }
 
 /** No live agent and no lease renewal for ABANDONED_MS: the run that owned it died. */

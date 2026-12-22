@@ -722,11 +722,11 @@ async function cmdSkip(flags: Flags): Promise<void> {
   if (!snapshot) return commandError(flags, `run not found: ${runId}`)
   if (snapshot.status !== "started") return commandError(flags, `run ${runId} is ${snapshot.status}; only a live run's agents can be skipped`)
   const list = (agents: AgentSnapshot[]) => agents.map((a) => `  [${a.index}] ${a.label} (${a.state})`).join("\n")
-  const live = snapshot.agents.filter((a) => !isTerminalAgent(a))
+  const live = snapshot.agents.filter((a) => a.state === "running" || a.state === "sending-checkout")
   const matches = live.filter((a) => a.label === name || String(a.index) === name)
   if (matches.length !== 1) {
     return commandError(flags, matches.length === 0
-      ? `no unfinished agent "${name}" in ${runId}; unfinished agents:\n${list(live) || "  none"}`
+      ? `no started, unfinished agent "${name}" in ${runId}; those that can be skipped:\n${list(live) || "  none"}`
       : `"${name}" names ${matches.length} agents; use an index:\n${list(matches)}`)
   }
   let agent = matches[0]!
@@ -735,7 +735,6 @@ async function cmdSkip(flags: Flags): Promise<void> {
     process.stdout.write(flags.json === true ? JSON.stringify({ runId, index: agent.index, label: agent.label, state: agent.state }) + "\n" : message + "\n")
   }
   const where = `[${agent.index}] ${agent.label}`
-  if (agent.state === "queued") return report(`${where} is queued; it will be skipped when its turn comes, without starting`)
   const until = Date.now() + SKIP_CONFIRM_MS
   while (Date.now() < until) {
     await sleep(500)

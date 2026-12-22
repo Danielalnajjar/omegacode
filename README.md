@@ -181,15 +181,15 @@ continue, and the failed agent is recorded in the journal, transcript, and event
 Run cancellation remains a distinct interruption.
 
 `omegacode skip <runId> <label|index>`, run on the machine that owns the run, ends one
-agent: its processes stop, its `agent()` returns null, and nothing retries it, including a
-later `--resume`. Its edits are kept on its branch or worktree, as a failed agent's are. A
-queued agent is skipped when its turn comes, without starting.
+agent: its processes stop (allow about ten seconds), its `agent()` returns null, and nothing retries it, including a
+later `--resume`. Its edits are kept on its branch or worktree, as a failed agent's are. It
+names a started agent; a queued one can be skipped once it starts.
 
 Claude Code also has a 30-minute no-message watchdog on its SDK query stream,
 matching the Codex and Grok silence guards. It aborts the query and raises
 `AgentError` code `turn_stalled`, naming the silence interval; each incoming SDK
 message resets the interval. On any provider, a stalled agent is retried from the start
-only if it is read-only or has used no tool; otherwise it fails and its edits stay. The programmatic `ClaudeWorker` option
+only if it is read-only or has reported no tool use; otherwise it fails and its edits stay. The programmatic `ClaudeWorker` option
 `stallTimeoutMs` overrides it (`0` disables it). The wall-clock limit still applies
 when messages keep arriving.
 

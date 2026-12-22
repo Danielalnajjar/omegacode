@@ -1,5 +1,5 @@
 // How `omegacode skip`, a separate process, reaches the run that owns an agent: one empty file per
-// agent index in the run directory, which the run polls and removes.
+// agent index in the run directory, which the run polls.
 
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
@@ -12,14 +12,16 @@ export function requestSkip(runId: string, index: number): void {
   writeFileSync(join(skipDir(runId), String(index)), "")
 }
 
-/** The agent indices asked to end since the last call. */
-export function takeSkipRequests(runId: string): number[] {
-  let names: string[]
+/** The agent indices this attempt of the run was asked to end; one stays listed after it has ended. */
+export function skipRequests(runId: string): number[] {
   try {
-    names = readdirSync(skipDir(runId))
+    return readdirSync(skipDir(runId)).map(Number)
   } catch {
     return []
   }
-  for (const name of names) rmSync(join(skipDir(runId), name), { force: true })
-  return names.map(Number)
+}
+
+/** A request names an agent of one attempt, so a resume starts with none. */
+export function clearSkipRequests(runId: string): void {
+  rmSync(skipDir(runId), { recursive: true, force: true })
 }

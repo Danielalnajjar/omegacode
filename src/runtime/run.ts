@@ -7,7 +7,7 @@ import { join, resolve } from "node:path"
 import { DEFAULTS, type Effort, type ProviderId, type RunDefaults, type Sandbox } from "../dsl/types.js"
 import { DefaultWorkerFactory } from "../worker/factory.js"
 import { MUSE_DEFAULT_STALL_TIMEOUT_MS } from "../worker/muse.js"
-import { takeSkipRequests } from "./skip.js"
+import { clearSkipRequests, skipRequests } from "./skip.js"
 import { providerHeld } from "./provider-gate.js"
 import { runGate } from "./bb-origin.js"
 import { type EventListener, FileEventSink } from "./event-sink.js"
@@ -170,8 +170,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   const baseTimeMs = loaded.meta?.createdAt ?? Date.now()
 
   ensureRunDir(runId)
-  // A request left by an earlier attempt named an agent of that attempt.
-  takeSkipRequests(runId)
+  clearSkipRequests(runId)
   const journal = new Journal(runId)
   const gate = runGate(runId, baseTimeMs, journal, loaded)
   if (!loaded.meta) {
@@ -348,7 +347,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     },
     remote: { transport: remoteTransport, fake: modes.fake, claudeModel: opts.overrides?.claudeModel ?? (defaults.provider === "claude-code" ? defaults.model : undefined) },
   })
-  const skipPoll = setInterval(() => takeSkipRequests(runId).forEach((index) => runtime.skip(index)), SKIP_POLL_MS)
+  const skipPoll = setInterval(() => skipRequests(runId).forEach((index) => runtime.skip(index)), SKIP_POLL_MS)
   skipPoll.unref()
   try {
     if (boxes.length > 0 && !deferredMachines) {

@@ -10,6 +10,7 @@
 // finish in. now()/random() also draw from per-branch substreams.
 
 import { AsyncLocalStorage } from "node:async_hooks"
+import { setTimeout as delay } from "node:timers/promises"
 import type {
   AgentOpts,
   AgentResult,
@@ -43,6 +44,13 @@ import { checkSignin, signinCall, SigninError, signinRoute } from "./preflight.j
 
 /** How long a failed or interrupted remote agent may take to hand back its commits. */
 const REMOTE_SALVAGE_TIMEOUT_MS = 2 * 60_000
+
+/**
+ * How long a skipped local agent's processes get to stop before its agent() returns: past every worker's
+ * kill grace (the Claude SDK's is the longest, 2 s to SIGTERM and 5 s more to SIGKILL), so nothing the
+ * workflow does next runs beside it. A remote agent's collection waits for its processes itself.
+ */
+const SKIP_STOP_MS = 8_000
 
 export class WorkflowError extends Error {}
 
@@ -188,8 +196,7 @@ export class Runtime {
   // In-flight agent() promises so the run loop can await settlement and a fire-and-forget agent()
   // (launched without `await`) can't turn into an unhandledRejection crash after "completed".
   private readonly inFlight = new Set<Promise<unknown>>()
-  /** Agents asked to end (see skip), and how to end each one that holds a slot. */
-  private readonly skipRequests = new Set<number>()
+  /** How to end each agent that holds a slot, by display index (see skip). */
   private readonly skippable = new Map<number, () => void>()
   /** One sign-in check per route, shared by every agent on it (see signedIn). */
   private readonly signins = new Map<string, Promise<void>>()
@@ -441,9 +448,8 @@ export class Runtime {
     return p
   }
 
-  /** End one agent, by display index: now if it has started, otherwise when it gets its slot. */
+  /** End a started agent, by display index; one that has not started, or has settled, is left alone. */
   skip(index: number): void {
-    this.skipRequests.add(index)
     this.skippable.get(index)?.()
   }
 
@@ -474,7 +480,7 @@ export class Runtime {
     const isolated = opts?.machine !== undefined ? opts.worktree || true : opts?.worktree
     const key = opts?.key
       ? explicitKey(opts.key)
-      : chainKey(ctx.branchKey, localIndex, promptStr, keyedSpec(spec, isolated))
+      : chainKey(ctx.branchKey, localIndex, promptStr, { ...keyedSpec(spec, isolated), ...(branches.length > 0 ? { branches } : {}) })
     if (opts?.key) {
       // Explicit keys must be unique within a run, or two calls collide on the same journal slot and
       // the earlier call replays the later call's result on resume (last-write-wins). Fail fast.
@@ -590,7 +596,6 @@ export class Runtime {
         this.o.signal.addEventListener("abort", onRunAbort, { once: true })
         if (this.o.signal.aborted) onRunAbort()
         this.skippable.set(index, () => expireAgent(new AgentSkipped()))
-        if (this.skipRequests.has(index)) expireAgent(new AgentSkipped())
         if (this.o.defaults.agentTimeoutMs > 0) {
           deadlineTimer = setTimeout(() => {
             if (this.o.signal.aborted) return onRunAbort()
@@ -639,8 +644,6 @@ export class Runtime {
       // Tracked so the post-teardown worktree event (below) can re-state the right terminal state.
       let outcome: "done" | "failed" | "skipped" = "failed"
       try {
-        // Ended before it began: start no checkout and no provider.
-        if (agentAbort.signal.aborted) await deadline
         if (unlaunchable !== undefined) throw new AgentError({ provider: spec.provider, code: "provider_unavailable", message: unlaunchable })
         const gate = this.o.gate
         if (gate?.origin) await withinDeadline(gate.check(runSpec, agentAbort.signal))
@@ -721,6 +724,8 @@ export class Runtime {
                 })
                 break
               case "tool-result":
+                // Muse reports only results. (codex-thread-cleanup is not the model's.)
+                if (e.name !== "codex-thread-cleanup") usedTool = true
                 transcript.write({ kind: "tool-result", id: e.id, name: e.name, output: e.output, isError: e.isError })
                 break
               case "usage":
@@ -877,6 +882,7 @@ export class Runtime {
         // The deadline, not that provider's AgentInterrupted, is the terminal cause.
         const err = expired ?? caught
         const skipped = err instanceof AgentSkipped
+        if (skipped && !machine) await delay(SKIP_STOP_MS, undefined, { signal: this.o.signal }).catch(() => {})
         const durationMs = Date.now() - startedAt
         const message = err instanceof Error ? err.message : String(err)
         // Failed turns still bill (L6): fold the provider-reported usage of the failing attempt into

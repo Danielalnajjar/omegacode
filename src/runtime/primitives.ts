@@ -53,6 +53,13 @@ export class WorkflowError extends Error {}
  */
 export class AgentFailedError extends WorkflowError {}
 
+/** `omegacode skip` ended this agent: agent() returns null, and nothing retries it. */
+class AgentSkipped extends Error {
+  constructor() {
+    super("ended by omegacode skip")
+  }
+}
+
 /** Valid values for the enum-typed spec fields, validated at spec resolution (H14). */
 export const SPEC_ENUMS = {
   provider: PROVIDER_IDS,
@@ -181,6 +188,9 @@ export class Runtime {
   // In-flight agent() promises so the run loop can await settlement and a fire-and-forget agent()
   // (launched without `await`) can't turn into an unhandledRejection crash after "completed".
   private readonly inFlight = new Set<Promise<unknown>>()
+  /** Agents asked to end (see skip), and how to end each one that holds a slot. */
+  private readonly skipRequests = new Set<number>()
+  private readonly skippable = new Map<number, () => void>()
   /** One sign-in check per route, shared by every agent on it (see signedIn). */
   private readonly signins = new Map<string, Promise<void>>()
   /** One local launch check per provider, shared by every agent that asks for it. */
@@ -431,6 +441,12 @@ export class Runtime {
     return p
   }
 
+  /** End one agent, by display index: now if it has started, otherwise when it gets its slot. */
+  skip(index: number): void {
+    this.skipRequests.add(index)
+    this.skippable.get(index)?.()
+  }
+
   /** Wait for every in-flight agent() to settle. Rejections are already surfaced via events/journal. */
   async settle(): Promise<void> {
     while (this.inFlight.size > 0) {
@@ -446,6 +462,7 @@ export class Runtime {
     const localIndex = ctx.agentIndex++
     const promptStr = String(prompt)
     const spec = this.resolveSpec(promptStr, opts)
+    const branches = requestedBranches(opts, spec.provider)
     const deferred = this.deferredMachine(opts)
     let machine = deferred ? undefined : this.resolveMachine(opts, spec)
     const where = machine ? { machine: machine.label } : deferred ? { machine: deferred } : {}
@@ -483,9 +500,10 @@ export class Runtime {
     const phaseTitle = phaseRef?.title
 
     // Resume replay: a COMPLETED journal entry short-circuits the worker. A journaled failure must
-    // NOT replay as success — re-run it (it may be a transient that now succeeds).
+    // NOT replay as success — re-run it (it may be a transient that now succeeds). A skipped agent
+    // replays its null: whoever ended it did not want it run again.
     const cached = this.o.loaded.results.get(key)
-    if (cached && cached.status === "completed") {
+    if (cached && (cached.status === "completed" || cached.status === "skipped")) {
       this.o.events.emit({
         type: "agent",
         ...where,
@@ -495,7 +513,7 @@ export class Runtime {
         label,
         provider: cached.provider,
         model: spec.model,
-        state: "done",
+        state: cached.status === "completed" ? "done" : "skipped",
         cached: true,
         durationMs: cached.durationMs,
         resultPreview: preview(cached.result),
@@ -548,12 +566,12 @@ export class Runtime {
         this.o.events.emit({ type: "agent", ...where, index, phaseIndex, phaseTitle, label, provider: spec.provider, model: spec.model, state, startedAt })
       const agentAbort = new AbortController()
       let deadlineTimer: ReturnType<typeof setTimeout> | undefined
-      let timeoutError: AgentError | undefined
+      let expired: AgentError | AgentSkipped | undefined
       let rejectDeadline!: (reason: Error) => void
       const deadline = new Promise<never>((_resolve, reject) => { rejectDeadline = reject })
       void deadline.catch(() => {})
-      const expireAgent = (error: AgentError) => {
-        timeoutError = error
+      const expireAgent = (error: AgentError | AgentSkipped) => {
+        expired ??= error
         agentAbort.abort()
         rejectDeadline(error)
       }
@@ -563,6 +581,7 @@ export class Runtime {
       }
       const clearDeadline = () => {
         if (deadlineTimer) clearTimeout(deadlineTimer)
+        this.skippable.delete(index)
         this.o.signal.removeEventListener("abort", onRunAbort)
       }
       let transcriptForSetup: AgentTranscript | undefined
@@ -570,6 +589,8 @@ export class Runtime {
       try {
         this.o.signal.addEventListener("abort", onRunAbort, { once: true })
         if (this.o.signal.aborted) onRunAbort()
+        this.skippable.set(index, () => expireAgent(new AgentSkipped()))
+        if (this.skipRequests.has(index)) expireAgent(new AgentSkipped())
         if (this.o.defaults.agentTimeoutMs > 0) {
           deadlineTimer = setTimeout(() => {
             if (this.o.signal.aborted) return onRunAbort()
@@ -616,8 +637,10 @@ export class Runtime {
       // Usage accumulates across the corrective-retry attempt(s) — do not lose the first attempt's.
       let attemptUsage = emptyUsage()
       // Tracked so the post-teardown worktree event (below) can re-state the right terminal state.
-      let succeeded = false
+      let outcome: "done" | "failed" | "skipped" = "failed"
       try {
+        // Ended before it began: start no checkout and no provider.
+        if (agentAbort.signal.aborted) await deadline
         if (unlaunchable !== undefined) throw new AgentError({ provider: spec.provider, code: "provider_unavailable", message: unlaunchable })
         const gate = this.o.gate
         if (gate?.origin) await withinDeadline(gate.check(runSpec, agentAbort.signal))
@@ -636,7 +659,7 @@ export class Runtime {
           }
         }
         if (machine) {
-          const setup = this.setupRemote(runSpec, machine, opts?.worktree, index, agentAbort.signal)
+          const setup = this.setupRemote(runSpec, machine, opts?.worktree, branches, index, agentAbort.signal)
           try {
             remote = await withinDeadline(setup)
           } catch (err) {
@@ -661,6 +684,7 @@ export class Runtime {
           })
           : this.o.factory.get(runSpec.provider, runSpec.serviceTier, runSpec.codexExecutionProfile)
         let sawProviderProgress = false
+        let usedTool = false
         const noteProviderProgress = () => {
           if (sawProviderProgress) return
           sawProviderProgress = true
@@ -680,6 +704,7 @@ export class Runtime {
                 transcript.write({ kind: "reasoning", text: e.text })
                 break
               case "tool":
+                usedTool = true
                 transcript.write({ kind: "tool", id: e.id, name: e.name, input: e.input })
                 this.o.events.emit({
                   type: "agent",
@@ -750,7 +775,15 @@ export class Runtime {
         }
         const runAttempt = async (attemptSpec: AgentSpec) => {
           if (gate?.origin) await gate.check(attemptSpec, agentAbort.signal, true)
-          return prepared ? prepared(attemptSpec, workerCtx) : worker.runAgent(attemptSpec, workerCtx)
+          try {
+            return await (prepared ? prepared(attemptSpec, workerCtx) : worker.runAgent(attemptSpec, workerCtx))
+          } catch (err) {
+            // A retry starts the whole task again in a new session, over whatever this one changed.
+            if (err instanceof AgentError && err.code === "turn_stalled" && err.retryable && usedTool && attemptSpec.sandbox !== "read-only") {
+              throw new AgentError({ provider: err.provider, code: err.code, message: `${err.message}; not retried, because it had already used tools and may have changed files`, usage: err.usage })
+            }
+            throw err
+          }
         }
         // Wrap the worker call in withRetry so a retryable AgentError (429/overload) backs off
         // instead of killing the agent and usually the whole run.
@@ -775,7 +808,7 @@ export class Runtime {
             this.o.events.emit({ type: "log", message: `[${label}] structured output retry: ${err.message}` })
             const corrective = {
               ...runSpec,
-              instructions: `${runSpec.instructions ?? ""}\n\nYour previous response did not match the required JSON schema (${err.message}). Respond again with ONLY a JSON value that exactly matches the schema.`.trim(),
+              instructions: `${runSpec.instructions ?? ""}\n\nAn earlier session ran this task, but its final answer did not match the required JSON schema (${err.message}). You cannot see that session. Any file changes it made are still in place, so check them before repeating work. Finish with ONLY a JSON value that exactly matches the schema.`.trim(),
             }
             result = await withinDeadline(withRetry(() => runAttempt(corrective), agentAbort.signal, {
               onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
@@ -837,12 +870,13 @@ export class Runtime {
           resultPreview: preview(value),
           ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
         })
-        succeeded = true
+        outcome = "done"
         return value as T
       } catch (caught) {
         // A provider may reject on the abort event before Promise.race observes the deadline.
         // The deadline, not that provider's AgentInterrupted, is the terminal cause.
-        const err = timeoutError ?? caught
+        const err = expired ?? caught
+        const skipped = err instanceof AgentSkipped
         const durationMs = Date.now() - startedAt
         const message = err instanceof Error ? err.message : String(err)
         // Failed turns still bill (L6): fold the provider-reported usage of the failing attempt into
@@ -854,13 +888,14 @@ export class Runtime {
           type: "result",
           key,
           index,
-          status: err instanceof AgentInterrupted ? "interrupted" : "failed",
+          status: skipped ? "skipped" : err instanceof AgentInterrupted ? "interrupted" : "failed",
           result: null,
           usage: attemptUsage,
           provider: spec.provider,
           durationMs,
           ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
         })
+        if (skipped) outcome = "skipped"
         transcript.write({ kind: "status", state: "failed", error: message })
         this.o.events.emit({
           type: "agent",
@@ -871,7 +906,7 @@ export class Runtime {
           label,
           provider: spec.provider,
           model: spec.model,
-          state: "failed",
+          state: outcome,
           durationMs,
           inputTokens: attemptUsage.inputTokens,
           outputTokens: attemptUsage.outputTokens,
@@ -881,6 +916,7 @@ export class Runtime {
           error: message,
           ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
         })
+        if (skipped) return null as T
         throw err instanceof AgentError || err instanceof AgentInterrupted ? err : new AgentFailedError(`agent failed: ${message}`)
       } finally {
         clearDeadline()
@@ -908,7 +944,7 @@ export class Runtime {
               label,
               provider: spec.provider,
               model: spec.model,
-              state: succeeded ? "done" : "failed",
+              state: outcome,
               worktreeBranch: collected.branch,
               ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
             })
@@ -932,7 +968,7 @@ export class Runtime {
               label,
               provider: spec.provider,
               model: spec.model,
-              state: succeeded ? "done" : "failed",
+              state: outcome,
               worktreeBranch: teardown.preservedBranch,
               worktreePath: teardown.preservedPath,
               ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
@@ -1057,7 +1093,7 @@ export class Runtime {
     return placed
   }
 
-  private async setupRemote(spec: AgentSpec, machine: RemoteMachine, wt: boolean | string | undefined, index: number, signal: AbortSignal): Promise<RemoteCheckout> {
+  private async setupRemote(spec: AgentSpec, machine: RemoteMachine, wt: boolean | string | undefined, branches: string[], index: number, signal: AbortSignal): Promise<RemoteCheckout> {
     const gitRoot = await findGitRoot(spec.cwd)
     if (!gitRoot) throw new WorkflowError(`machine: ${machine.label} requires the cwd to be a git repository`)
     const branch = typeof wt === "string" ? wt : `aw/${this.o.runId}-${index}`
@@ -1074,6 +1110,7 @@ export class Runtime {
         runId: this.o.runId,
         index,
         branch,
+        branches,
         lock: (fn) => this.worktreeMutex.run(fn),
       }, signal)
     } catch (err) {
@@ -1180,7 +1217,8 @@ function isProviderProgress(event: WorkerProgress): boolean {
     case "phase":
       // Codex has finished its working turn; ACP workers have received answer bytes
       // they must buffer or emit before publishing the verified result.
-      return event.phase === "extraction" || event.phase === "cursor-response" || event.phase === "antigravity-response"
+      // Claude's stream has opened: Opus can then think for minutes before any text or tool call.
+      return event.phase === "extraction" || event.phase === "claude-response" || event.phase === "cursor-response" || event.phase === "antigravity-response"
     default:
       // A local phase change or profile label does not mean the provider has begun work.
       return false
@@ -1189,6 +1227,16 @@ function isProviderProgress(event: WorkerProgress): boolean {
 
 function isControlFlow(err: unknown): boolean {
   return providerHeld(err) || err instanceof AgentInterrupted || (err instanceof WorkflowError && !(err instanceof AgentFailedError))
+}
+
+/** The local branches agent({ branches }) asks to have on its machine. */
+function requestedBranches(opts: AgentOpts | undefined, provider: AgentSpec["provider"]): string[] {
+  const raw: unknown = opts?.branches
+  if (raw === undefined) return []
+  if (!Array.isArray(raw) || raw.some((name) => typeof name !== "string" || !name)) {
+    throw new AgentError({ provider, code: "unsupported_option", message: "branches must be an array of local branch names" })
+  }
+  return [...new Set(raw as string[])]
 }
 
 function isStructuredOutputFailure(err: WorkflowError): boolean {

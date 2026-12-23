@@ -12,7 +12,7 @@
 // $FAKE_BB_ARCHIVE_FAIL set, archiving fails. The first VM named $FAKE_BB_STUCK stays in "provisioning". A VM whose home has a `lost` file is disconnected, as a suspended one is.
 // `terminal send --stdin` and `terminal wait --since-seq` reach it, with byte offsets as sequences.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { randomBytes } from "node:crypto"
 import { spawn } from "node:child_process"
 import { dirname, join } from "node:path"
@@ -51,12 +51,15 @@ if (args[0] === "terminal" && args[1] === "wait") {
 }
 
 // Concurrent calls share state.json: hold a directory lock while reading and writing it.
+// A call takes milliseconds, so a lock older than 5 s belongs to a call that was killed.
 const lock = join(dir, "state.lock")
 for (;;) {
   try {
     mkdirSync(lock)
     break
   } catch {
+    const since = statSync(lock, { throwIfNoEntry: false })?.mtimeMs
+    if (since !== undefined && Date.now() - since > 5000) rmSync(lock, { recursive: true, force: true })
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)
   }
 }
@@ -168,7 +171,7 @@ if (noun === "status") {
 } else {
   failure = `fake bb does not support: ${args.join(" ")}`
 }
-rmdirSync(lock)
+rmSync(lock, { recursive: true, force: true })
 if (failure) {
   out({ ok: false, error: { code: failure.startsWith("HTTP 503") ? "http_503" : "not_found", message: failure } })
   process.exitCode = 1

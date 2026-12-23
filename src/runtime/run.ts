@@ -331,7 +331,6 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     }
   }
   /** Give a name that got no VM the machine of one that did: the largest, then the one standing in for fewest. */
-  const standIns = new Map<string, number>()
   const leaveOut = async (name: string, reason: unknown): Promise<void> => {
     if (creationSignal.aborted) throw reason
     await instaboxes.abandon(name, creationSignal).catch((err: unknown) => {
@@ -345,8 +344,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       creationSignal.throwIfAborted()
     }
     const size = (box: string) => INSTABOX_SIZES.indexOf(sizes[box] ?? "default")
-    const [to] = [...up].sort((a, b) => size(b) - size(a) || (standIns.get(a) ?? 0) - (standIns.get(b) ?? 0))
-    standIns.set(to!, (standIns.get(to!) ?? 0) + 1)
+    const [to] = [...up].sort((a, b) => size(b) - size(a) || machines.standsInFor(a) - machines.standsInFor(b))
     machines.standIn(name, to!)
     events.emit({ type: "log", message: `instabox ${name}: left out, its agents run on ${to}: ${errorMessage(reason)}` })
   }
@@ -389,7 +387,13 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
         if (await comesBack(machine, sources, remoteTransport, opts.lostGraceMs ?? LOST_GRACE_MS, creationSignal)) return
         events.emit({ type: "log", message: `instabox ${name}: ${machine.hostId} did not come back; removing it and creating a replacement` })
         up.delete(name)
-        await place(name, instaboxes.retire(name, creationSignal).then(() => createBox(name)))
+        const gone = instaboxes.retire(name, creationSignal)
+        const creation = gone.then(() => createBox(name))
+        creation.catch(() => {})
+        creations.set(name, creation)
+        // While it may still run its agents, they fail here instead of running a second time elsewhere.
+        await gone
+        await place(name, creation)
       })().finally(() => recoveries.delete(machine.hostId))
       recoveries.set(machine.hostId, recovery)
     }

@@ -37,6 +37,8 @@ const REAP_GRACE_MS = 5 * 60_000
 /** After the run is gone, a holder spawn it had in flight may still appear for this long. */
 const RESCAN_MS = 10 * 60_000
 const RESCAN_EVERY_MS = 30_000
+/** How long a spawn BB gave no answer to may take to show its holder thread, before the name is created again. */
+const UNANSWERED_MS = 60_000
 const PAGE = 200
 const MAX_PAGES = 50
 
@@ -134,6 +136,8 @@ export class Instaboxes {
   private started?: Promise<string[] | undefined>
   private project?: Promise<string>
   private readonly checks: Promise<void>[] = []
+  /** Names whose last spawn BB neither accepted nor refused: it may have a holder nobody recorded. */
+  private readonly unanswered = new Set<string>()
 
   /** sizes: meta.instaboxSizes from instaboxSizes(); log: one line per VM created, for the run's events. */
   constructor(
@@ -213,7 +217,10 @@ export class Instaboxes {
       ...(record.parent ? ["--parent-self"] : []),
       "--provider", holder.provider, "--model", holder.model,
       "--prompt", "Reply with the single word OK.", "--json",
-    ], signal, 5 * 60_000)) as { id?: string }
+    ], signal, 5 * 60_000).catch((err: unknown) => {
+      if (!(err instanceof BbRefusal)) this.unanswered.add(name)
+      throw err
+    })) as { id?: string }
     if (typeof spawned?.id !== "string") throw new Error("bb thread spawn returned no thread id")
     const threadId = spawned.id
     record.threads[name] = threadId
@@ -276,7 +283,13 @@ export class Instaboxes {
   async abandon(name: string, signal: AbortSignal): Promise<string | undefined> {
     const record = this.record!
     // A spawn whose answer was lost left a holder only its title names.
-    const threadId = record.threads[name] ??= (await throughBbOutage(() => titledThreads(record, (title) => title === record.prefix + name), signal))[0]!
+    for (const until = Date.now() + UNANSWERED_MS; !record.threads[name]; await sleep(POLL_MS, undefined, { signal })) {
+      const [found] = await throughBbOutage(() => titledThreads(record, (title) => title === record.prefix + name), signal)
+      if (found) record.threads[name] = found
+      else if (!this.unanswered.has(name) || Date.now() > until) break
+    }
+    this.unanswered.delete(name)
+    const threadId = record.threads[name]
     if (!threadId) return undefined
     await bbWaiting(["thread", "archive", threadId, "--json"], signal, 2 * 60_000)
     if (!record.archived.includes(threadId)) record.archived.push(threadId)
@@ -392,17 +405,21 @@ async function titledThreads(record: InstaboxRecord, matches: (title: string) =>
   throw new Error(`more than ${MAX_PAGES * PAGE} threads to search`)
 }
 
+/** BB answered a call with an error of its own, so it did not carry it out. */
+class BbRefusal extends Error {}
+
 async function bb(args: string[], signal?: AbortSignal, timeoutMs = 60_000): Promise<unknown> {
   let stdout: string
   try {
     ;({ stdout } = await exec(process.env.BB_CLI || "bb", args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, signal }))
   } catch (err) {
     const e = err as { stdout?: string; stderr?: string; message: string }
-    const message = `\`bb ${args.slice(0, 2).join(" ")}\` failed: ${bbError(e.stdout) ?? (e.stderr?.trim() || e.message).split("\n")[0]}`
-    throw isBbOutage(e.stdout, e.stderr) ? new BbOutage(message) : new Error(message)
+    const refusal = bbError(e.stdout)
+    const message = `\`bb ${args.slice(0, 2).join(" ")}\` failed: ${refusal ?? (e.stderr?.trim() || e.message).split("\n")[0]}`
+    throw isBbOutage(e.stdout, e.stderr) ? new BbOutage(message) : refusal ? new BbRefusal(message) : new Error(message)
   }
   const failed = bbError(stdout)
-  if (failed) throw new Error(`\`bb ${args.slice(0, 2).join(" ")}\` failed: ${failed}`)
+  if (failed) throw new BbRefusal(`\`bb ${args.slice(0, 2).join(" ")}\` failed: ${failed}`)
   return JSON.parse(stdout)
 }
 

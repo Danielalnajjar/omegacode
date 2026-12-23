@@ -321,6 +321,31 @@ test("a VM stuck in provisioning holds up only its own agents, and is replaced a
   assert.ok(threads(f).every((h) => h.archivedAt !== null))
 })
 
+test("a spawn BB took without answering is archived before the name is created again", async (t) => {
+  const f = setup(t, { FAKE_BB_SPAWN_UNANSWERED: "instabox-1" })
+  const file = workflow(f, `return await agent("commit:one.txt", { machine: "instabox-1" })`, `["instabox-1"]`)
+  const outcome = await runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed })
+  assert.equal(outcome.status, "completed", outcome.error)
+  const order = bbCalls(f).filter((c) => c[0] === "thread" && (c[1] === "spawn" || c[1] === "archive")).map((c) => c[1])
+  assert.deepEqual(order, ["spawn", "archive", "spawn", "archive"])
+  assert.ok(threads(f).every((h) => h.archivedAt !== null))
+})
+
+test("an agent on a lost VM that cannot be removed fails instead of running again on another", async (t) => {
+  const f = setup(t)
+  const file = workflow(f, `return await agent("resumable:one.txt", { machine: "instabox-1", worktree: "feat/one" })`)
+  const running = runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed, lostGraceMs: 0 })
+  await commitArrived(f)
+  process.env.FAKE_BB_ARCHIVE_FAIL = "1"
+  const lost = threads(f).find((h) => h.title.endsWith("instabox-1"))!
+  writeFileSync(join(lost.vm.home, "lost"), "")
+  const outcome = await running
+  execFileSync("pkill", ["-f", `instabox-reap ${outcome.runId}`])
+  assert.equal(outcome.status, "failed")
+  assert.match(outcome.error!, /instabox-1 could not be replaced: .*archive failed/)
+  assert.deepEqual(threads(f).filter((h) => h !== lost && h.title.endsWith("instabox-2")).flatMap((h) => vmLog(h, "calls.log")), [])
+})
+
 test("a run whose every VM fails twice ends, naming each one", async (t) => {
   const f = setup(t, { FAKE_BB_SPAWN_FAIL: "1" })
   const file = workflow(f, `return await agent("commit:one.txt", { machine: "instabox-1" })`, `["instabox-1", "instabox-11"]`)

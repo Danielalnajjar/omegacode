@@ -170,9 +170,7 @@ export class MachinePlan {
   }
 
   resolve(name: string): RemoteMachine | "local" {
-    let key = name.trim().toLowerCase()
-    for (let to = this.standIns.get(key); to !== undefined; to = this.standIns.get(key)) key = to
-    const found = this.byName.get(key)
+    const found = this.byName.get(this.standInFor(name.trim().toLowerCase()))
     if (found === undefined) {
       const declared = [...this.byName.keys()]
       throw new MachineError(
@@ -185,6 +183,17 @@ export class MachinePlan {
   /** Add machines validated after the run started (instabox VMs). */
   extend(other: MachinePlan): void {
     for (const [name, machine] of other.byName) this.byName.set(name, machine)
+  }
+
+  /** The name whose machine takes this name's agents: itself, or the end of its chain of stand-ins. */
+  private standInFor(name: string): string {
+    for (let to = this.standIns.get(name); to !== undefined; to = this.standIns.get(name)) name = to
+    return name
+  }
+
+  /** How many other names' agents `name`'s machine takes. */
+  standsInFor(name: string): number {
+    return [...this.standIns.keys()].filter((other) => this.standInFor(other) === name).length
   }
 
   /** Let `to`'s machine take the agents that name `name`. */

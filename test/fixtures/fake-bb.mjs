@@ -8,7 +8,8 @@
 // spawn of a title ending in it. `plugin rpc call thread-vm availability` answers available unless
 // $FAKE_BB_XLARGE_UNAVAILABLE holds a refusal reason for size xlarge. A terminal created with --id
 // on a VM runs its --command there (fake-terminal.mjs), as OmegaCode's relay terminals need;
-// The first VM named $FAKE_BB_STUCK stays in "provisioning". A VM whose home has a `lost` file is disconnected, as a suspended one is.
+// BB takes the first spawn named $FAKE_BB_SPAWN_UNANSWERED but its answer is lost; with
+// $FAKE_BB_ARCHIVE_FAIL set, archiving fails. The first VM named $FAKE_BB_STUCK stays in "provisioning". A VM whose home has a `lost` file is disconnected, as a suspended one is.
 // `terminal send --stdin` and `terminal wait --since-seq` reach it, with byte offsets as sequences.
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs"
@@ -95,8 +96,10 @@ if (noun === "status") {
   const thread = { id, title: flag("--title"), projectId: flag("--project"), parentThreadId: null, visibility: flag("--visibility"), environmentProvider: flag("--environment-provider"), provider: flag("--provider"), model: flag("--model") ?? null, status: "pending", archivedAt: null, shows: 0, vm }
   thread.stuck = process.env.FAKE_BB_STUCK !== undefined && thread.title.endsWith(process.env.FAKE_BB_STUCK) && !state.threads.some((t) => t.title === thread.title)
   state.threads.push(thread)
+  const unanswered = process.env.FAKE_BB_SPAWN_UNANSWERED !== undefined && thread.title.endsWith(process.env.FAKE_BB_SPAWN_UNANSWERED) && state.threads.filter((t) => t.title === thread.title).length === 1
   save()
-  out({ id, status: thread.status, title: thread.title, projectId: thread.projectId, environmentId: null })
+  if (unanswered) failure = "HTTP 503: no answer"
+  else out({ id, status: thread.status, title: thread.title, projectId: thread.projectId, environmentId: null })
 } else if (noun === "thread" && verb === "show") {
   const thread = state.threads.find((t) => t.id === args[2])
   if (!thread) failure = `thread ${args[2]} not found`
@@ -116,6 +119,8 @@ if (noun === "status") {
   const offset = Number(flag("--offset") ?? 0)
   const limit = Number(flag("--limit") ?? 200)
   out(state.threads.filter((t) => !t.archivedAt).slice(offset, offset + limit).map((t) => ({ id: t.id, title: t.title, status: t.status, archivedAt: t.archivedAt })))
+} else if (noun === "thread" && verb === "archive" && process.env.FAKE_BB_ARCHIVE_FAIL) {
+  failure = "archive failed"
 } else if (noun === "thread" && verb === "archive") {
   const thread = state.threads.find((t) => t.id === args[2])
   if (!thread) failure = `thread ${args[2]} not found`
@@ -165,6 +170,6 @@ if (noun === "status") {
 }
 rmdirSync(lock)
 if (failure) {
-  out({ ok: false, error: { code: "not_found", message: failure } })
+  out({ ok: false, error: { code: failure.startsWith("HTTP 503") ? "http_503" : "not_found", message: failure } })
   process.exitCode = 1
 }

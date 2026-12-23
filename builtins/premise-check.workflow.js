@@ -1,6 +1,6 @@
 // Built-in: read-only skeptical premise check for plans, proposals, and architecture changes.
-// Default challenger order mirrors shared/routes/routes.json second-opinion ordering (Gemini Neon,
-// Gemini Carbon, Cursor Grok 4.7, Muse Ember 1.1, Muse Wonder Full, Codex Astra, Claude Opus).
+// Default challengers are shared/routes/routes.json second-opinion, in order: Gemini Neon, Claude Opus,
+// Codex Astra, with no fourth choice.
 // Run with: omegacode run premise-check --args '{"plan": "<plan text or workspace path>", "count": 1}'
 
 export const meta = {
@@ -26,12 +26,8 @@ const PROVIDER_DEFAULTS = {
 // Ordered per routes.json second-opinion; when count > 1, one challenger per distinct family is chosen.
 const DEFAULT_CHALLENGERS = [
   { provider: "acp-antigravity", ...PROVIDER_DEFAULTS["acp-antigravity"] },
-  { family: "gemini", name: "Gemini Carbon", provider: "acp-antigravity", model: models.geminiCarbon, effort: "high" },
-  { provider: "acp-cursor", ...PROVIDER_DEFAULTS["acp-cursor"] },
-  { provider: "muse", ...PROVIDER_DEFAULTS.muse },
-  { family: "muse", name: "Muse Wonder", provider: "muse", model: models.museWonderFull, effort: "xhigh" },
-  { provider: "codex", ...PROVIDER_DEFAULTS.codex },
   { provider: "claude-code", ...PROVIDER_DEFAULTS["claude-code"] },
+  { provider: "codex", ...PROVIDER_DEFAULTS.codex },
 ]
 
 const normalizeFamily = (raw) => {
@@ -310,6 +306,13 @@ const failed = attempted.filter((s) => !completed.some((c) => c.challenger === s
 if (failed.length > 0) log(`warning: challenger(s) failed: ${failed.join(", ")}`)
 for (const c of completed) log(`${c.challenger}: ${c.verdict} (${c.challengedPremises.length} premise(s) challenged)`)
 
+// Default challengers passed over. Read from the routed order, because a resume tries completed seats first.
+const ran = (name) => completed.some((c) => c.challenger === name)
+const routed = cfg.challengers != null ? [] : DEFAULT_CHALLENGERS.filter((c) => !isExcluded(c)).map((c) => c.name)
+const tried = completed.length < count ? routed.length : routed.findLastIndex(ran)
+const fellBackFrom = routed.filter((name, i) => i < tried && !ran(name))
+const fallbackNote = fellBackFrom.length > 0 ? `Fell back: no result from ${fellBackFrom.join(", ")}.\n\n` : ""
+
 const dedupeStrings = (arr) => [...new Set(arr.map((s) => s.trim()).filter(Boolean))]
 
 if (completed.length === 1) {
@@ -324,6 +327,7 @@ if (completed.length === 1) {
           .map((p) => `- [${p.severity}] ${p.premise} — ${p.risk} (evidence: ${p.evidence}; check: ${p.checkToRun})`)
           .join("\n")
   const report =
+    fallbackNote +
     `Premise check by ${only.challenger} (${only.provider}/${only.model}) — verdict: ${only.verdict}.\n\n` +
     `${only.summary}\n\n${premiseLines}`
   return {
@@ -340,6 +344,7 @@ if (completed.length === 1) {
     challengedPremises,
     missingConstraints: dedupeStrings(only.missingConstraints),
     alternatives: dedupeStrings(only.alternatives),
+    fellBackFrom,
     report,
   }
 }
@@ -407,5 +412,6 @@ return {
     .sort((a, b) => (SEVERITY_RANK[a.severity] ?? 99) - (SEVERITY_RANK[b.severity] ?? 99)),
   missingConstraints: dedupeStrings(synthesis.missingConstraints || []),
   alternatives: dedupeStrings(synthesis.alternatives || []),
-  report: synthesis.report,
+  fellBackFrom,
+  report: fallbackNote + synthesis.report,
 }

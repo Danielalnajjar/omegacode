@@ -286,7 +286,7 @@ describe("Phase 3 saved builtins", () => {
       [["Challenge", "acp-antigravity", MODELS.geminiNeon]],
     )
 
-    // With count=2 and gemini+grok skipped, must pick Muse (one per family) and Codex (NOT two Muse variants)
+    // With count=2 and gemini excluded, the two remaining routed families fill the panel.
     const two = await runBuiltinFake("premise-check", {
       plan: "Rebuild cluster pool",
       excludeFamilies: ["gemini"],
@@ -299,13 +299,13 @@ describe("Phase 3 saved builtins", () => {
     assert.deepEqual(
       challengers.map((d) => [d.provider, d.model]),
       [
-        ["muse", MODELS.museEmber],
+        ["claude-code", MODELS.opus],
         ["codex", MODELS.astra],
       ],
     )
     const synth = two.dispatched.filter((d) => d.phaseTitle === "Synthesize")
     assert.equal(synth.length, 1)
-    assert.equal(synth[0]!.provider, "muse")
+    assert.equal(synth[0]!.provider, "claude-code")
 
     const badPlan = await runBuiltinFake("premise-check", {})
     assert.equal(badPlan.status, "failed")
@@ -1264,7 +1264,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       (_prompt, opts) => {
         if (opts?.phase === "Challenge") {
           return {
-            verdict: opts.provider === "muse" ? "flawed" : "sound",
+            verdict: opts.provider === "codex" ? "flawed" : "sound",
             summary: "s",
             challengedPremises: [],
             missingConstraints: [],
@@ -1296,8 +1296,8 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
     })
     assert.equal((fallback.result as { verdict: string }).verdict, "sound")
     const providers = fallback.calls.map((call) => call.opts?.provider)
-    assert.deepEqual(providers, ["acp-antigravity", "acp-cursor"])
-    assert.ok(fallback.logs.some((line) => line.startsWith("falling back on ")))
+    assert.deepEqual(providers, ["acp-antigravity", "claude-code"])
+    assert.deepEqual((fallback.result as { fellBackFrom: string[] }).fellBackFrom, ["Gemini Neon"])
   })
 })
 
@@ -1313,9 +1313,8 @@ test("Crew holds: null reviewers/count=1 and Neon/Carbon before Grok skip paused
     assert.deepEqual(out.dispatched.map(d => d.provider), ["claude-code"])
   }
   const premise = await runBuiltinFake("premise-check", { plan: "Check a plan", count: 1 }, cwd)
-  assert.deepEqual(premise.dispatched.map(d => d.provider), ["acp-cursor"])
-  const models = crew.calls().map(c => c.model)
-  assert.ok(models.includes(MODELS.geminiNeon) && models.includes(MODELS.geminiCarbon))
+  assert.deepEqual(premise.dispatched.map(d => d.provider), ["claude-code"])
+  assert.ok(crew.calls().map(c => c.model).includes(MODELS.geminiNeon))
   const ordered = await review({ reviewers: [
     { provider: "acp-antigravity", model: "geminiNeon" },
     { provider: "acp-antigravity", model: "geminiCarbon" },
@@ -1371,11 +1370,12 @@ test("Crew lift after a pinned synthesis hold reuses the completed default panel
   })
   const paused = await run()
   assert.equal(paused.errorCode, "provider_held", paused.error)
-  assert.deepEqual(starts.slice().sort(), ["acp-cursor", "muse"])
+  assert.deepEqual(starts.slice().sort(), ["claude-code", "codex"])
   crew.set("open")
   const resumed = await run(paused.runId)
   assert.equal(resumed.status, "completed", resumed.error)
-  assert.deepEqual(starts.slice().sort(), ["acp-antigravity", "acp-cursor", "muse"])
+  assert.deepEqual([...(resumed.result as { fellBackFrom: string[] }).fellBackFrom], ["Gemini Neon"])
+  assert.deepEqual(starts.slice().sort(), ["acp-antigravity", "claude-code", "codex"])
 })
 
 test("Crew lift before synthesis keeps a filled panel from an explicit fallback list", async t => {

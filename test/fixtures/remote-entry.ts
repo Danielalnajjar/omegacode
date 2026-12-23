@@ -5,6 +5,7 @@
 //   commit:<file>      write <file> and commit it
 //   dirty:<file>       write <file> and leave it uncommitted
 //   hang               wait until aborted
+//   resumable:<file>   commit <file> and hang; in a checkout that has it, commit second-<file> and finish
 //   fail-retryable     fail with a retryable provider error
 //   (anything else)    answer with text; structured output when a schema is given
 // On a fake bb VM marked no-login ($HOME/no-login), every call fails as a missing login; with
@@ -43,7 +44,16 @@ const worker: Worker = {
       git(["commit", "-q", "-m", `add ${arg}`])
     } else if (verb === "dirty") {
       writeFileSync(join(spec.cwd, arg!), `${spec.prompt}\n`)
-    } else if (verb === "hang") {
+    } else if (verb === "resumable" && existsSync(join(spec.cwd, arg!))) {
+      writeFileSync(join(spec.cwd, `second-${arg}`), `${spec.instructions}\n`)
+      git(["add", "."])
+      git(["commit", "-q", "-m", `add second-${arg}`])
+    } else if (verb === "hang" || verb === "resumable") {
+      if (verb === "resumable") {
+        writeFileSync(join(spec.cwd, arg!), "first\n")
+        git(["add", arg!])
+        git(["commit", "-q", "-m", `add ${arg}`])
+      }
       await new Promise<void>((resolve) => ctx.signal.addEventListener("abort", () => resolve(), { once: true }))
       throw new AgentInterrupted()
     } else if (verb === "fail-retryable") {
@@ -59,4 +69,4 @@ const factory: WorkerFactory = { get: () => worker, async shutdownAll() {} }
 
 // Started as `<entry> <command>` by the tests' local transport, or as `<entry> remote <command>`
 // through OMEGACODE_REMOTE_COMMAND over the fake ssh.
-await remoteMain(process.argv[2] === "remote" ? process.argv[3] : process.argv[2], { factory: () => factory, hostId: async () => process.env.FIXTURE_HOST_ID })
+await remoteMain(process.argv[2] === "remote" ? process.argv[3] : process.argv[2], { factory: () => factory, hostId: async () => process.env.FIXTURE_HOST_ID, commitPollMs: 200 })

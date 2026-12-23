@@ -8,6 +8,7 @@
 // spawn of a title ending in it. `plugin rpc call thread-vm availability` answers available unless
 // $FAKE_BB_XLARGE_UNAVAILABLE holds a refusal reason for size xlarge. A terminal created with --id
 // on a VM runs its --command there (fake-terminal.mjs), as OmegaCode's relay terminals need;
+// A VM whose home has a `lost` file is disconnected, as a suspended one is.
 // `terminal send --stdin` and `terminal wait --since-seq` reach it, with byte offsets as sequences.
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs"
@@ -78,7 +79,7 @@ if (noun === "status") {
   out(reason ? { available: false, reason } : { available: true, reason: null })
 } else if (noun === "machine" && verb === "list") {
   // As in BB, thread VMs are ephemeral machines, listed only with --all.
-  out([{ id: "host_local", name: "Local", status: "connected" }, ...(args.includes("--all") ? liveVms().map((vm) => ({ id: vm.hostId, name: vm.hostId, status: "connected" })) : [])])
+  out([{ id: "host_local", name: "Local", status: "connected" }, ...(args.includes("--all") ? liveVms().map((vm) => ({ id: vm.hostId, name: vm.hostId, status: existsSync(join(vm.home, "lost")) ? "disconnected" : "connected" })) : [])])
 } else if (noun === "thread" && verb === "spawn" && !flag("--model")) {
   // As in BB: a thread-VM provider has no machine yet to list a default model from.
   failure = "Failed to create thread: HTTP 400: Pick a model"
@@ -106,7 +107,7 @@ if (noun === "status") {
     const ready = thread.shows >= 2
     out({
       thread: { id: thread.id, title: thread.title, status: thread.status, archivedAt: thread.archivedAt, failedTurn: thread.status === "error" ? { message: "Your access token could not be refreshed because your refresh token has expired." } : null },
-      environment: thread.archivedAt ? null : { id: `env_${thread.id.slice(4)}`, hostId: thread.vm.hostId, status: ready ? "ready" : "provisioning", statusMessage: null },
+      environment: { id: `env_${thread.id.slice(4)}`, hostId: thread.vm.hostId, status: thread.archivedAt ? "destroyed" : ready ? "ready" : "provisioning", statusMessage: null, hostLifecycle: thread.archivedAt ? "removed" : "active" },
     })
   }
 } else if (noun === "thread" && verb === "list") {

@@ -2,9 +2,10 @@
 // <command> here as the fake bb VM with that name (its own HOME, OmegaCode data, Codex home and BB
 // host id). Real `tailscale ssh` passes every argument after the destination to ssh as the remote
 // command, so an option or "--" there fails as the guest shell would. An unknown or released VM
-// fails as an unresolvable host.
+// fails as an unresolvable host. A `lost` file in a VM's home ends its connections and refuses new
+// ones; a `dropped` file ends the open `run` once and is removed.
 
-import { appendFileSync, readFileSync } from "node:fs"
+import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs"
 import { spawn } from "node:child_process"
 import { join } from "node:path"
 
@@ -28,3 +29,11 @@ const child = spawn("sh", ["-c", command], {
   env: { ...process.env, HOME: vm.home, OMEGACODE_HOME: join(vm.home, ".omegacode"), CODEX_HOME: join(vm.home, ".codex"), FAKE_BB_VM_HOST: vm.hostId, FIXTURE_HOST_ID: vm.hostId },
 })
 child.on("exit", (code) => process.exit(code ?? 255))
+setInterval(() => {
+  const dropped = join(vm.home, "dropped")
+  const once = command.endsWith(" run") && existsSync(dropped)
+  if (!once && !existsSync(join(vm.home, "lost"))) return
+  if (once) rmSync(dropped)
+  child.kill("SIGKILL")
+  process.exit(255)
+}, 20)

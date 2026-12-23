@@ -303,12 +303,42 @@ test("a quota failure in the sign-in check does not stop the run; the agent meet
   assert.deepEqual(vmLog(vm!, "calls.log"), ["commit:one.txt"])
 })
 
-test("an attempt with a name whose spawn left no holder stays unreleased for the reaper", async (t) => {
-  const f = setup(t, { FAKE_BB_SPAWN_FAIL: "instabox-2" })
-  const file = workflow(f, `return await agent("commit:one.txt", { machine: "instabox-1" })`)
+test("a VM stuck in provisioning holds up only its own agents, and is replaced at its deadline", async (t) => {
+  const f = setup(t, { FAKE_BB_STUCK: "instabox-2" })
+  const file = workflow(f, `return await parallel([
+    () => agent("commit:one.txt", { machine: "instabox-1" }),
+    () => agent("commit:two.txt", { machine: "instabox-2" }),
+  ])`)
+  const outcome = await runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed, instaboxReadyMs: 20_000 })
+  assert.equal(outcome.status, "completed", outcome.error)
+  assert.deepEqual(outcome.agentCounts, { done: 2, failed: 0, unfinished: 0, skipped: 0 })
+  const events = eventLog(f, outcome.runId).trim().split("\n").map((line) => JSON.parse(line) as { state?: string; machine?: string; message?: string })
+  const firstDone = events.findIndex((e) => e.machine === "instabox-1" && e.state === "done")
+  const replaced = events.findIndex((e) => /instabox-2: thread VM of thr_\w+ was not ready within 20 s; removing it and creating a replacement/.test(e.message ?? ""))
+  assert.ok(firstDone > 0 && firstDone < replaced, `${firstDone} ${replaced}`)
+  const second = threads(f).filter((h) => h.title.endsWith("instabox-2"))
+  assert.deepEqual(second.map((h) => vmLog(h, "calls.log")), [[], ["commit:two.txt"]])
+  assert.ok(threads(f).every((h) => h.archivedAt !== null))
+})
+
+test("a run whose every VM fails twice ends, naming each one", async (t) => {
+  const f = setup(t, { FAKE_BB_SPAWN_FAIL: "1" })
+  const file = workflow(f, `return await agent("commit:one.txt", { machine: "instabox-1" })`, `["instabox-1", "instabox-11"]`)
   const outcome = await runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed })
   execFileSync("pkill", ["-f", `instabox-reap ${outcome.runId}`])
   assert.equal(outcome.status, "failed")
+  assert.match(outcome.error!, /instabox instabox-1: .*spawn failed; instabox instabox-11: .*spawn failed/)
+  assert.equal(spawns(f).length, 4)
+})
+
+test("an instabox that gets no VM is left out, and stays unreleased for the reaper", async (t) => {
+  const f = setup(t, { FAKE_BB_SPAWN_FAIL: "instabox-2" })
+  const file = workflow(f, `return await agent("commit:one.txt", { machine: "instabox-2" })`)
+  const outcome = await runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed })
+  execFileSync("pkill", ["-f", `instabox-reap ${outcome.runId}`])
+  assert.equal(outcome.status, "completed", outcome.error)
+  assert.match(eventLog(f, outcome.runId), /instabox instabox-2: left out, its agents run on instabox-1: .*spawn failed/)
+  assert.deepEqual(vmLog(threads(f)[0]!, "calls.log"), ["commit:one.txt"])
   assert.ok(threads(f).every((h) => h.archivedAt !== null))
   const dir = join(f.home, "runs", outcome.runId)
   const record = JSON.parse(readFileSync(join(dir, readdirSync(dir).find((n) => /^instabox-[0-9a-f]+\.json$/.test(n))!), "utf8")) as { released?: boolean }

@@ -135,8 +135,8 @@ export interface RuntimeOpts {
   declaredPhases?: Array<{ title: string; detail?: string }>
   /** The machines validated from meta.machines (ADR 0003). Absent: every agent is local. */
   machines?: MachinePlan
-  /** On resume, instabox names whose VMs are created only when an agent not replayed from the journal needs one. */
-  deferredMachines?: { names: string[]; provision(name: string): Promise<void> }
+  /** Instabox names. `ready` resolves once `machines` can place that name's agents; on resume it creates the VM first. */
+  instaboxes?: { names: string[]; ready(name: string): Promise<void> }
   /**
    * For a machine this run created whose connection was lost: resolves once it answers again, or is
    * gone and `machines` names its replacement. Undefined for any other machine.
@@ -476,9 +476,10 @@ export class Runtime {
     const promptStr = String(prompt)
     const spec = this.resolveSpec(promptStr, opts)
     const branches = requestedBranches(opts, spec.provider)
-    const deferred = this.deferredMachine(opts)
-    let machine = deferred ? undefined : this.resolveMachine(opts, spec)
-    const where = machine ? { machine: machine.label } : deferred ? { machine: deferred } : {}
+    const instabox = this.instaboxName(opts)
+    let machine = instabox ? undefined : this.resolveMachine(opts, spec)
+    // The machine the agent is on, which can change: another instabox may stand in for the one it names.
+    const where: { machine?: string } = machine ? { machine: machine.label } : instabox ? { machine: instabox } : {}
     // Key off the RESOLVED spec (not raw opts) so defaults/CLI overrides invalidate the cache (H8).
     // An agent that names a machine always gets an isolated checkout, even when the machine is
     // this one, so a workflow behaves the same from whichever machine runs it. The machine is
@@ -536,15 +537,16 @@ export class Runtime {
       return cached.result as T
     }
 
-    if (deferred) {
+    if (instabox) {
       try {
-        await this.o.deferredMachines!.provision(deferred)
+        await this.o.instaboxes!.ready(instabox)
       } catch (err) {
         // The run records the failure and aborts.
         if (this.o.signal.aborted) throw new AgentInterrupted()
         throw new WorkflowError((err as Error).message)
       }
       machine = this.resolveMachine(opts, spec)
+      if (machine) where.machine = machine.label
     }
 
     // Before the agent is queued, takes a slot, is journaled as started or gets a checkout: an
@@ -856,6 +858,7 @@ export class Runtime {
               const current = this.resolveMachine(opts, spec)!
               if (current.hostId !== machine.hostId) {
                 machine = current
+                where.machine = machine.label
                 await withinDeadline(this.signinBarrier(spec, machine))
               }
               remote = await prepareCheckout(machine)
@@ -1132,12 +1135,12 @@ export class Runtime {
     return { ...created, gitRoot }
   }
 
-  /** The instabox name agent({ machine }) names when its VM is created on first need, else undefined. */
-  private deferredMachine(opts: AgentOpts | undefined): string | undefined {
+  /** The instabox name agent({ machine }) names, else undefined. */
+  private instaboxName(opts: AgentOpts | undefined): string | undefined {
     const raw: unknown = opts?.machine
     if (typeof raw !== "string") return undefined
     const name = raw.trim().toLowerCase()
-    return this.o.deferredMachines?.names.includes(name) ? name : undefined
+    return this.o.instaboxes?.names.includes(name) ? name : undefined
   }
 
   /** Resolve agent({ machine }) to a remote machine, or undefined for this machine. */

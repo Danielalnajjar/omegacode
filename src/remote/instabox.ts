@@ -24,7 +24,11 @@ import { loadMachineTable, MachineError, type MachineEntry, type MachineSources 
 const exec = promisify(execFile)
 const NAME = /^instabox-[1-9][0-9]{0,2}$/i
 const MAX_TTL_MS = 24 * 3_600_000
-const READY_TIMEOUT_MS = 15 * 60_000
+/**
+ * When a VM still being created is given up. The slowest of 110 that came up took 563 s, and the
+ * thread-VM controller ends its own wait for InstaBox after 600 s and then reports the failure.
+ */
+export const READY_TIMEOUT_MS = 12 * 60_000
 const POLL_MS = 2_000
 /** How long BB may take to remove a lost VM; no replacement starts before it is gone. */
 const GONE_TIMEOUT_MS = 15 * 60_000
@@ -140,39 +144,35 @@ export class Instaboxes {
   ) {}
 
   /**
-   * Create, wake-lock and reach one thread VM per name by `deadline` (the run's TTL, armed by the
-   * caller before this starts); returns machine-table entries labelled with the names. A resume
-   * calls this once per name as agents need them; every call adds to the attempt's one record.
+   * Check that these names' VMs may be created, and add them to the attempt's one record, before any
+   * is. `deadline`: the run's TTL, armed by the caller before this starts. A resume calls this once
+   * per name as agents need them. A refusal here is about the project, so no other VM would do better.
    */
-  async provision(names: string[], sources: MachineSources, holder: HolderRoute, deadline: number, signal: AbortSignal): Promise<MachineEntry[]> {
+  async admit(names: string[], sources: MachineSources, deadline: number, signal: AbortSignal): Promise<void> {
     const projectP = this.project ??= this.resolveProject(signal)
     // xlarge needs an admitted Team release: the provider's read-only availability check refuses
     // it before any holder thread is spawned. Only the names created now are checked, so a resume
     // that replays an xlarge VM's agents does not ask. The check is registered before the first
-    // await, so a concurrent provision of another name waits for it too and spawns nothing on refusal.
+    // await, so a concurrent admit of another name waits for it too and spawns nothing on refusal.
     const xlarge = names.filter((name) => this.sizes[name] === "xlarge")
     // A project lookup failure is reported by `await projectP` below, not by this check.
     if (xlarge.length > 0) this.checks.push(projectP.then((project) => this.checkAvailable(project, "xlarge", xlarge, signal), () => {}))
     const project = await projectP
     await Promise.all(this.checks)
     this.started ??= this.start(project, sources, deadline, signal)
-    const providers = await this.started
+    await this.started
     this.record!.names.push(...names.filter((name) => !this.record!.names.includes(name)))
     for (const name of names) this.record!.sizes[name] = this.sizes[name] ?? null
     writeRecord(this.runId, this.nonce, this.record!)
-    const settled = await Promise.allSettled(names.map((name) => this.create(name, holder, providers, signal)))
-    const problems = settled.flatMap((r, i) => r.status === "fulfilled" ? [] : [`instabox ${names[i]}: ${(r.reason as Error).message}`])
-    if (problems.length > 0) throw new MachineError(problems.join("; "))
-    return settled.map((r) => (r as PromiseFulfilledResult<MachineEntry>).value)
   }
 
-  /** Write the attempt's record and start its reaper; returns the providers the VMs get. */
   private async resolveProject(signal: AbortSignal): Promise<string> {
     const project = this.o.project ?? ((await bbWaiting(["status", "--json"], signal)) as { project?: { id?: string } })?.project?.id
     if (!project) throw new MachineError("instabox machines need a BB project: pass --instabox-project or run inside a BB project")
     return project
   }
 
+  /** Write the attempt's record and start its reaper; returns the providers the VMs get. */
   private async start(project: string, sources: MachineSources, deadline: number, signal: AbortSignal): Promise<string[] | undefined> {
     ensureRunDir(this.runId)
     // The VMs get the providers the machine table lists for thread VMs.
@@ -201,8 +201,10 @@ export class Instaboxes {
     }
   }
 
-  private async create(name: string, holder: HolderRoute, providers: string[] | undefined, signal: AbortSignal): Promise<MachineEntry> {
+  /** Create, wake-lock and reach an admitted name's thread VM; returns its machine-table entry, labelled with the name. */
+  async create(name: string, holder: HolderRoute, signal: AbortSignal, readyMs = READY_TIMEOUT_MS): Promise<MachineEntry> {
     const record = this.record!
+    const providers = await this.started
     const size = this.sizes[name]
     const spawned = (await bb([
       "thread", "spawn", "--project", record.project, "--environment-provider", "boat-thread-vm-worktree",
@@ -219,7 +221,7 @@ export class Instaboxes {
     signal.throwIfAborted()
     // Ready: the VM's environment is up. The holder's turn is not a sign-in verdict; the per-route
     // checks on the VM decide that, so a failed turn is only reported.
-    const until = Date.now() + READY_TIMEOUT_MS
+    const until = Date.now() + readyMs
     let hostId: string | undefined
     for (;;) {
       const shown = (await bbWaiting(["thread", "show", threadId, "--json"], signal)) as ThreadShow
@@ -232,7 +234,7 @@ export class Instaboxes {
         hostId = env.hostId
         break
       }
-      if (Date.now() > until) throw new Error(`thread VM of ${threadId} was not ready within ${READY_TIMEOUT_MS / 60_000} minutes`)
+      if (Date.now() > until) throw new Error(`thread VM of ${threadId} was not ready within ${Math.round(readyMs / 1000)} s`)
       await sleep(POLL_MS, undefined, { signal })
     }
     signal.throwIfAborted()
@@ -270,24 +272,35 @@ export class Instaboxes {
     return { ssh: `${user.trim()}@${dns}`, sshCommand: ["tailscale", "ssh"] }
   }
 
+  /** Archive the holder of a name's VM, which makes BB remove the VM; returns the holder's thread id. */
+  async abandon(name: string, signal: AbortSignal): Promise<string | undefined> {
+    const record = this.record!
+    // A spawn whose answer was lost left a holder only its title names.
+    const threadId = record.threads[name] ??= (await throughBbOutage(() => titledThreads(record, (title) => title === record.prefix + name), signal))[0]!
+    if (!threadId) return undefined
+    await bbWaiting(["thread", "archive", threadId, "--json"], signal, 2 * 60_000)
+    if (!record.archived.includes(threadId)) record.archived.push(threadId)
+    writeRecord(this.runId, this.nonce, record)
+    return threadId
+  }
+
   /**
-   * Archive one lost VM's holder and wait until BB has removed the VM, so its agents cannot run on
-   * beside their replacements. `provision` can then create the name again, within the same limits.
+   * Abandon a name's lost or failed VM and wait until BB has removed it, so its agents cannot run on
+   * beside their replacements. `create` can then create the name again, within the same limits.
    */
   async retire(name: string, signal: AbortSignal): Promise<void> {
     const record = this.record!
-    const threadId = record.threads[name]
+    const threadId = await this.abandon(name, signal)
     if (!threadId) return
-    await bbWaiting(["thread", "archive", threadId, "--json"], signal, 2 * 60_000)
     const until = Date.now() + GONE_TIMEOUT_MS
     for (;;) {
       // One failed read proves nothing either way: keep asking until the time is up.
-      const env = ((await bb(["thread", "show", threadId, "--json"], signal).catch(() => undefined)) as ThreadShow | undefined)?.environment
-      if (env?.hostLifecycle === "removed") break
-      if (Date.now() > until) throw new Error(`the lost thread VM of ${threadId} was still ${env?.hostLifecycle ?? "of unknown state"} after ${GONE_TIMEOUT_MS / 60_000} minutes`)
+      const shown = (await bb(["thread", "show", threadId, "--json"], signal).catch(() => undefined)) as ThreadShow | undefined
+      // BB drops the environment of a VM that never came up, so no agent can be on it.
+      if (shown && (!shown.environment || shown.environment.hostLifecycle === "removed")) break
+      if (Date.now() > until) throw new Error(`the thread VM of ${threadId} was still ${shown?.environment?.hostLifecycle ?? "of unknown state"} ${GONE_TIMEOUT_MS / 60_000} minutes after it was given up`)
       await sleep(POLL_MS, undefined, { signal })
     }
-    record.archived.push(threadId)
     // With no holder recorded, the reaper keeps looking for a replacement whose spawn is in flight.
     delete record.threads[name]
     delete record.terminals[name]
@@ -346,7 +359,7 @@ async function reap(runId: string, nonce: string): Promise<string[]> {
   record.terminals = {}
   const ids = new Set(Object.values(record.threads))
   try {
-    for (const id of await prefixedThreads(record)) ids.add(id)
+    for (const id of await titledThreads(record, (title) => title.startsWith(record.prefix))) ids.add(id)
   } catch (err) {
     problems.push(`cannot list threads to find unrecorded instabox holders: ${(err as Error).message}`)
   }
@@ -367,13 +380,13 @@ async function reap(runId: string, nonce: string): Promise<string[]> {
   return problems
 }
 
-/** Live (unarchived) threads whose title carries the attempt's prefix, read page by page. */
-async function prefixedThreads(record: InstaboxRecord): Promise<string[]> {
+/** The attempt's live (unarchived) threads whose title matches, read page by page. */
+async function titledThreads(record: InstaboxRecord, matches: (title: string) => boolean): Promise<string[]> {
   const scope = record.parent ? ["--parent-thread", record.parent] : ["--project", record.project]
   const found: string[] = []
   for (let page = 0; page < MAX_PAGES; page++) {
     const rows = (await bb(["thread", "list", ...scope, "--include-hidden", "--limit", String(PAGE), "--offset", String(page * PAGE), "--json"])) as Array<{ id: string; title?: string | null }>
-    for (const row of rows) if (row.title?.startsWith(record.prefix)) found.push(row.id)
+    for (const row of rows) if (row.title && matches(row.title)) found.push(row.id)
     if (rows.length < PAGE) return found
   }
   throw new Error(`more than ${MAX_PAGES * PAGE} threads to search`)

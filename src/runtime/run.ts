@@ -34,7 +34,7 @@ import { resolveRunModes } from "./run-modes.js"
 import { answersHello, BUILD_WAIT_MS, planMachines } from "../remote/agent.js"
 import { sshTransport, type RemoteTransport } from "../remote/client.js"
 import { defaultMachineSources, MachineError, type MachinePlan, type MachineSources, type RemoteMachine } from "../remote/machines.js"
-import { instaboxNames, Instaboxes, instaboxSizes, isInstaboxName, type HolderRoute, type InstaboxOptions, type InstaboxSize } from "../remote/instabox.js"
+import { INSTABOX_SIZES, instaboxNames, Instaboxes, instaboxSizes, isInstaboxName, type HolderRoute, type InstaboxOptions, type InstaboxSize } from "../remote/instabox.js"
 import { launchProblem, readLocalPlace, threadTemplate, type LocalPlace } from "./launchability.js"
 
 const LOST_GRACE_MS = 60_000
@@ -86,6 +86,8 @@ export interface RunOptions {
   remoteTransport?: RemoteTransport
   /** How long a VM the run created may take to answer again before it is replaced (default 60 s). */
   lostGraceMs?: number
+  /** How long a VM the run creates may take to come up before it is replaced (default 12 minutes). */
+  instaboxReadyMs?: number
   /** Where machine names resolve (default: Crew's table and the live `bb machine list`). */
   machineSources?: MachineSources
   /** Allows instabox-N machine names: thread VMs this run creates and deletes (CLI flags only). */
@@ -292,7 +294,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   let deadline: number | undefined
   // Read once, on the first local agent: a run with only remote or replayed agents never reads it.
   let localPlace: Promise<LocalPlace | undefined> | undefined
-  const provisionBoxes = async (names: string[], signal = ac.signal): Promise<void> => {
+  const admitBoxes = (names: string[]): Promise<void> => {
     // The TTL runs from the start of the first provisioning, so a slow VM cannot outlive it.
     if (deadline === undefined) {
       deadline = Date.now() + opts.instabox!.ttlMs!
@@ -301,36 +303,80 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
         ac.abort()
       }, deadline - Date.now())
     }
-    const created = await instaboxes.provision(names, sources, holder!, deadline, signal)
-    // These VMs were just reached, so one that BB now lists as disconnected is cut off by a restart.
-    machines.extend(await throughBbOutage(() => planMachines(names, remoteTransport, sources, created, { waitMs: BUILD_WAIT_MS, signal }).catch((err: unknown) => {
-      throw isBbOutage(undefined, errorMessage(err)) ? new BbOutage(errorMessage(err)) : err
-    }), signal))
+    return instaboxes.admit(names, sources, deadline, ac.signal)
   }
-  // A resume creates each VM only when an agent that is not replayed from the journal needs it.
-  const deferred = new Map<string, Promise<void>>()
-  let machineFailure: string | undefined
-  const deferredMachines = opts.resumeRunId !== undefined && boxes.length > 0 ? {
-    names: boxes,
-    provision: (name: string): Promise<void> => {
-      let created = deferred.get(name)
-      if (!created) {
-        created = provisionBoxes([name]).catch((err: unknown) => {
-          // The run fails even when the body never awaits the agent, as a fresh run fails up front.
-          if (!ac.signal.aborted) {
-            machineFailure = errorMessage(err)
-            ac.abort()
-          }
-          throw err
-        })
-        deferred.set(name, created)
+  // Nothing may be created once the run is over, when no agent waits for it any more.
+  const creationStop = new AbortController()
+  const creationSignal = AbortSignal.any([ac.signal, creationStop.signal])
+  /** Names whose own VM is up. */
+  const up = new Set<string>()
+  /** Each name's current VM creation, its replacement included; rejects when the name gets no VM. */
+  const creations = new Map<string, Promise<void>>()
+  /** Create a name's VM, once more if the first one fails, does not come up in time or never reaches this build. */
+  const createBox = async (name: string): Promise<void> => {
+    for (let replaced = false; ; replaced = true) {
+      try {
+        const created = await instaboxes.create(name, holder!, creationSignal, opts.instaboxReadyMs)
+        // The VM was just reached, so when BB now lists it as disconnected, it is cut off by a restart.
+        machines.extend(await throughBbOutage(() => planMachines([name], remoteTransport, sources, [created], { waitMs: BUILD_WAIT_MS, signal: creationSignal }).catch((err: unknown) => {
+          throw isBbOutage(undefined, errorMessage(err)) ? new BbOutage(errorMessage(err)) : err
+        }), creationSignal))
+        up.add(name)
+        return
+      } catch (err) {
+        if (replaced || creationSignal.aborted) throw err
+        events.emit({ type: "log", message: `instabox ${name}: ${errorMessage(err)}; removing it and creating a replacement` })
+        await instaboxes.retire(name, creationSignal)
       }
-      return created
-    },
-  } : undefined
+    }
+  }
+  /** Give a name that got no VM the machine of one that did: the largest, then the one standing in for fewest. */
+  const standIns = new Map<string, number>()
+  const leaveOut = async (name: string, reason: unknown): Promise<void> => {
+    if (creationSignal.aborted) throw reason
+    await instaboxes.abandon(name, creationSignal).catch((err: unknown) => {
+      events.emit({ type: "log", message: `instabox ${name}: its VM is removed when the run ends: ${errorMessage(err)}` })
+    })
+    while (up.size === 0) {
+      await Promise.any(creations.values()).catch(async () => {
+        const failed = await Promise.allSettled(creations.values())
+        throw new MachineError([...creations.keys()].map((box, i) => `instabox ${box}: ${errorMessage((failed[i] as PromiseRejectedResult).reason)}`).join("; "))
+      })
+      creationSignal.throwIfAborted()
+    }
+    const size = (box: string) => INSTABOX_SIZES.indexOf(sizes[box] ?? "default")
+    const [to] = [...up].sort((a, b) => size(b) - size(a) || (standIns.get(a) ?? 0) - (standIns.get(b) ?? 0))
+    standIns.set(to!, (standIns.get(to!) ?? 0) + 1)
+    machines.standIn(name, to!)
+    events.emit({ type: "log", message: `instabox ${name}: left out, its agents run on ${to}: ${errorMessage(reason)}` })
+  }
+  /** Resolves once the name's agents can be placed: on its own VM, or on another one when it gets none. */
+  const place = (name: string, creation: Promise<void>): Promise<void> => {
+    creations.set(name, creation)
+    return creation.catch((err: unknown) => leaveOut(name, err))
+  }
+  const placed = new Map<string, Promise<void>>()
+  let machineFailure: string | undefined
+  /** On resume a VM is created only when an agent that is not replayed from the journal needs it. */
+  const readyBox = (name: string): Promise<void> => {
+    let ready = placed.get(name)
+    if (!ready) {
+      ready = (async () => {
+        if (opts.resumeRunId !== undefined) await admitBoxes([name])
+        await place(name, createBox(name))
+      })()
+      placed.set(name, ready)
+      // The run fails even when the body never awaits an agent there.
+      ready.catch((err: unknown) => {
+        if (creationSignal.aborted) return
+        machineFailure = errorMessage(err)
+        ac.abort()
+      })
+    }
+    return ready
+  }
   // One recovery per lost VM, shared by every agent that was on it.
   const recoveries = new Map<string, Promise<void>>()
-  const recoveryStop = new AbortController()
   const recoverMachine = (machine: RemoteMachine): Promise<void> | undefined => {
     // Only a VM this run created is its to replace; its label is the declared name.
     const name = machine.label
@@ -339,12 +385,11 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     if (current !== "local" && current.hostId !== machine.hostId) return Promise.resolve()
     let recovery = recoveries.get(machine.hostId)
     if (!recovery) {
-      const signal = AbortSignal.any([ac.signal, recoveryStop.signal])
       recovery = (async () => {
-        if (await comesBack(machine, sources, remoteTransport, opts.lostGraceMs ?? LOST_GRACE_MS, signal)) return
+        if (await comesBack(machine, sources, remoteTransport, opts.lostGraceMs ?? LOST_GRACE_MS, creationSignal)) return
         events.emit({ type: "log", message: `instabox ${name}: ${machine.hostId} did not come back; removing it and creating a replacement` })
-        await instaboxes.retire(name, signal)
-        await provisionBoxes([name], signal)
+        up.delete(name)
+        await place(name, instaboxes.retire(name, creationSignal).then(() => createBox(name)))
       })().finally(() => recoveries.delete(machine.hostId))
       recoveries.set(machine.hostId, recovery)
     }
@@ -366,7 +411,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     },
     onProviderProgress: noteProviderProgress,
     machines,
-    deferredMachines,
+    instaboxes: boxes.length > 0 ? { names: boxes, ready: readyBox } : undefined,
     recoverMachine,
     signinChecks: !modes.fake && opts.signinChecks !== false,
     localLaunch: modes.fake ? undefined : async (spec) => {
@@ -383,10 +428,12 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   const skipPoll = setInterval(() => skipRequests(runId).forEach((index) => runtime.skip(index)), SKIP_POLL_MS)
   skipPoll.unref()
   try {
-    if (boxes.length > 0 && !deferredMachines) {
+    if (boxes.length > 0 && opts.resumeRunId === undefined) {
       // Nothing is created for a body that cannot compile.
       compileWorkflowBody(parsed.body, filePath)
-      await provisionBoxes(boxes)
+      await admitBoxes(boxes)
+      // The body starts at once: an agent waits only for the machine it names.
+      for (const name of boxes) void readyBox(name)
     }
     // The abort signal MUST reach the sandbox (M13 wiring): the vm timeout bounds only synchronous
     // execution, so without it `await new Promise(() => {})` in a workflow body would hang this
@@ -442,9 +489,8 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     clearInterval(heartbeat)
     clearInterval(skipPoll)
     clearTimeout(ttlTimer)
-    // A replacement no agent waits for any more must not be created after the release below.
-    recoveryStop.abort()
-    await Promise.allSettled(recoveries.values())
+    creationStop.abort()
+    await Promise.allSettled([...placed.values(), ...recoveries.values()])
     for (const problem of await instaboxes.release()) {
       process.stderr.write(`omegacode: ${problem}\n`)
       events.emit({ type: "log", message: problem })

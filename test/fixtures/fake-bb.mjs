@@ -8,7 +8,7 @@
 // spawn of a title ending in it. `plugin rpc call thread-vm availability` answers available unless
 // $FAKE_BB_XLARGE_UNAVAILABLE holds a refusal reason for size xlarge. A terminal created with --id
 // on a VM runs its --command there (fake-terminal.mjs), as OmegaCode's relay terminals need;
-// A VM whose home has a `lost` file is disconnected, as a suspended one is.
+// The first VM named $FAKE_BB_STUCK stays in "provisioning". A VM whose home has a `lost` file is disconnected, as a suspended one is.
 // `terminal send --stdin` and `terminal wait --since-seq` reach it, with byte offsets as sequences.
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs"
@@ -93,6 +93,7 @@ if (noun === "status") {
   writeFileSync(join(home, ".bb", "host-id"), vm.hostId)
   if (process.env.FAKE_BB_NO_LOGIN === "1") writeFileSync(join(home, "no-login"), "")
   const thread = { id, title: flag("--title"), projectId: flag("--project"), parentThreadId: null, visibility: flag("--visibility"), environmentProvider: flag("--environment-provider"), provider: flag("--provider"), model: flag("--model") ?? null, status: "pending", archivedAt: null, shows: 0, vm }
+  thread.stuck = process.env.FAKE_BB_STUCK !== undefined && thread.title.endsWith(process.env.FAKE_BB_STUCK) && !state.threads.some((t) => t.title === thread.title)
   state.threads.push(thread)
   save()
   out({ id, status: thread.status, title: thread.title, projectId: thread.projectId, environmentId: null })
@@ -102,12 +103,13 @@ if (noun === "status") {
   else {
     // First show: VM still provisioning; second: ready and the holder's turn done.
     thread.shows += 1
-    if (thread.shows >= 2 && thread.status === "pending") thread.status = process.env.FAKE_BB_HOLDER_FAIL === "1" ? "error" : "idle"
+    if (thread.shows >= 2 && !thread.stuck && thread.status === "pending") thread.status = process.env.FAKE_BB_HOLDER_FAIL === "1" ? "error" : "idle"
     save()
-    const ready = thread.shows >= 2
+    const ready = thread.shows >= 2 && !thread.stuck
     out({
       thread: { id: thread.id, title: thread.title, status: thread.status, archivedAt: thread.archivedAt, failedTurn: thread.status === "error" ? { message: "Your access token could not be refreshed because your refresh token has expired." } : null },
-      environment: { id: `env_${thread.id.slice(4)}`, hostId: thread.vm.hostId, status: thread.archivedAt ? "destroyed" : ready ? "ready" : "provisioning", statusMessage: null, hostLifecycle: thread.archivedAt ? "removed" : "active" },
+      // As in BB: archiving a VM that never came up drops its environment.
+      environment: thread.stuck && thread.archivedAt ? null : { id: `env_${thread.id.slice(4)}`, hostId: thread.vm.hostId, status: thread.archivedAt ? "destroyed" : ready ? "ready" : "provisioning", statusMessage: null, hostLifecycle: thread.archivedAt ? "removed" : "active" },
     })
   }
 } else if (noun === "thread" && verb === "list") {

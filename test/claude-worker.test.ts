@@ -474,11 +474,15 @@ test("an agent that names no profile runs on the picked profile unless it inheri
   const resolver = async (profileId: string) => ({
     profileId, label: profileId.toUpperCase(), configDir: `/profiles/${profileId}`, claudeCodeExecutable: `/launchers/claude-${profileId}`,
   })
+  const loggedIn = mkdtempSync(join(tmpdir(), "omega-claude-login-"))
+  t.after(() => rmSync(loggedIn, { recursive: true, force: true }))
+  writeFileSync(join(loggedIn, ".credentials.json"), "{}")
   const calls: QueryCall[] = []
   let picks = 0
   const picked = new ClaudeWorker({
     queryFn: scripted([resultMsg(), resultMsg()], calls),
-    baseEnv: { ORDINARY: "kept" },
+    // A thread VM's Claude thread names a config folder that holds no credential.
+    baseEnv: { ORDINARY: "kept", ...(process.platform === "linux" ? { CLAUDE_CONFIG_DIR: "/no-credential" } : {}) },
     profileResolver: resolver,
     profilePicker: async () => { picks += 1; return "p" },
   })
@@ -492,7 +496,7 @@ test("an agent that names no profile runs on the picked profile unless it inheri
     { kind: "claude-profile", label: "P" }, { kind: "claude-profile", label: "P" },
   ])
 
-  for (const baseEnv of [{ CLAUDE_CONFIG_DIR: "/inherited" }, { CLAUDE_CODE_OAUTH_TOKEN: "set" }]) {
+  for (const baseEnv of [{ CLAUDE_CONFIG_DIR: loggedIn }, { CLAUDE_CODE_OAUTH_TOKEN: "set" }]) {
     const inheritedCalls: QueryCall[] = []
     const inherited = new ClaudeWorker({
       queryFn: scripted([resultMsg()], inheritedCalls),

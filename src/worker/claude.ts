@@ -15,7 +15,7 @@ import { addUsage, emptyUsage, type AgentResult, type AgentSpec, type AgentUsage
 import type { PreparedAgentCall, Worker, WorkerContext } from "./index.js"
 import { AgentError, AgentInterrupted } from "./index.js"
 import { isolatedClaudeOptions, loadClaudeIsolation } from "./claude-isolation.js"
-import { claudeAuthOverride, prepareClaudeProfile, resolveClaudeProfile, type ClaudeProfilePicker, type ClaudeProfileResolver, type OmegaProfile } from "./claude-profile.js"
+import { inheritsClaudeLogin, prepareClaudeProfile, resolveClaudeProfile, type ClaudeProfilePicker, type ClaudeProfileResolver, type OmegaProfile } from "./claude-profile.js"
 import { DEFAULT_STALL_TIMEOUT_MS } from "./subprocess-jsonl.js"
 import { assertValidSchema, toClaudeOutputFormat } from "./schema.js"
 
@@ -138,7 +138,7 @@ export class ClaudeWorker implements Worker {
   async runAgent(spec: AgentSpec, ctx: WorkerContext): Promise<AgentResult> {
     const env = this.opts.baseEnv ?? process.env
     const picker = this.opts.profilePicker
-    if (!picker || env.CLAUDE_CONFIG_DIR?.trim() || claudeAuthOverride(env)) return this.runAgentWithEnv(spec, ctx)
+    if (!picker || inheritsClaudeLogin(env)) return this.runAgentWithEnv(spec, ctx)
     if (!this.picked) {
       const picking = picker(this.lifetime.signal)
       picking.catch(() => { if (this.picked === picking) this.picked = undefined })

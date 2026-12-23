@@ -1,4 +1,6 @@
 import { execFile, type ExecFileException } from "node:child_process"
+import { existsSync } from "node:fs"
+import { join } from "node:path"
 import type { AgentSpec } from "../dsl/types.js"
 import { BB_OUTAGE_WAIT_MS, BbOutage, isBbOutage, throughBbOutage } from "./bb-outage.js"
 import { AgentError, AgentInterrupted } from "./index.js"
@@ -30,6 +32,17 @@ export function claudeAuthOverride(env: NodeJS.ProcessEnv): string | undefined {
   return CLAUDE_PROFILE_AUTH_CONFLICTS.defined.find((name) => env[name] !== undefined)
     ?? CLAUDE_PROFILE_AUTH_CONFLICTS.nonEmpty.find((name) => Boolean(env[name]?.trim()))
     ?? CLAUDE_PROFILE_AUTH_CONFLICTS.truthy.find((name) => truthy(env[name]))
+}
+
+/**
+ * Whether env brings a Claude login of its own. On a thread VM, a BB Claude thread's CLAUDE_CONFIG_DIR
+ * holds no credential, so there the folder is no login and Subscription Picker chooses the profile.
+ * Only Linux keeps the credential in the folder; elsewhere the folder's name selects a Keychain item.
+ */
+export function inheritsClaudeLogin(env: NodeJS.ProcessEnv): boolean {
+  if (claudeAuthOverride(env)) return true
+  const dir = env.CLAUDE_CONFIG_DIR?.trim()
+  return Boolean(dir) && (process.platform !== "linux" || existsSync(join(dir!, ".credentials.json")))
 }
 
 export function assertNoClaudeProfileAuthConflict(env: NodeJS.ProcessEnv): void {

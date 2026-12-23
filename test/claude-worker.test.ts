@@ -1277,10 +1277,10 @@ test("lanes naming one profile share one resolution that no single lane's abort 
   assert.equal(resolutions, 2)
 })
 
-test("ClaudeWorker forwards opus, fable, sonnet, and haiku catalog models through claudeProfile", async () => {
+test("ClaudeWorker forwards opus, fable, and sonnet catalog models through claudeProfile", async () => {
   const calls: QueryCall[] = []
   const worker = new ClaudeWorker({
-    queryFn: scripted([resultMsg(), resultMsg(), resultMsg(), resultMsg()], calls),
+    queryFn: scripted([resultMsg(), resultMsg(), resultMsg()], calls),
     baseEnv: {},
     profileResolver: async (profileId) => ({
       profileId,
@@ -1290,7 +1290,7 @@ test("ClaudeWorker forwards opus, fable, sonnet, and haiku catalog models throug
     }),
   })
   const context = ctx()
-  const catalogModels = [MODELS.opus, MODELS.fable, MODELS.sonnet, MODELS.haiku]
+  const catalogModels = [MODELS.opus, MODELS.fable, MODELS.sonnet]
   const prepared = await worker.prepareAgentCall(spec({ claudeProfile: "profile-1", model: MODELS.opus }), context)
   for (const model of catalogModels) {
     const res = await prepared(spec({ model, claudeProfile: "profile-1" }), context)

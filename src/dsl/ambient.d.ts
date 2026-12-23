@@ -151,7 +151,6 @@ declare global {
     readonly opus: string
     readonly fable: string
     readonly sonnet: string
-    readonly haiku: string
     readonly grok: string
     readonly grokBuildFast: string
     readonly museEmber: string

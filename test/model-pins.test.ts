@@ -34,7 +34,6 @@ test("MODELS pins every supported OmegaCode routing family id", () => {
       opus: "claude-opus-5-6",
       fable: "claude-fable-5-2",
       sonnet: "claude-sonnet-5-6",
-      haiku: "claude-haiku-5-5",
       grok: "grok-4.7",
       grokBuildFast: "grok-4.7-build-fast",
       museEmber: "muse-ember-1.1",

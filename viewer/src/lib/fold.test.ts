@@ -68,6 +68,17 @@ describe("foldEvents — basic folding", () => {
     expect(a.outputTokens).toBe(5)
   })
 
+  it("lists each handover and drops the stopped account's name until the next one reports its own", () => {
+    const handover = { reason: "time-limit" as const, error: "limit", claudeProfileLabel: "Work Max", usage: { inputTokens: 1, outputTokens: 2, costUsd: 0 }, durationMs: 9 }
+    const events = [
+      ev({ type: "agent", t: 1, index: 0, label: "a0", provider: "claude-code", state: "running", claudeProfileLabel: "Work Max" }),
+      ev({ type: "agent", t: 2, index: 0, label: "a0", provider: "claude-code", state: "running", handover }),
+    ]
+    expect(foldEvents(RUN, events).agents[0]).toMatchObject({ claudeProfileLabel: undefined, handovers: [handover] })
+    events.push(ev({ type: "agent", t: 3, index: 0, label: "a0", provider: "claude-code", state: "done", claudeProfileLabel: "Second" }))
+    expect(foldEvents(RUN, events).agents[0]).toMatchObject({ claudeProfileLabel: "Second", handovers: [handover] })
+  })
+
   it("groups agents under phases and sorts by index", () => {
     const snap = foldEvents(RUN, [
       ev({ type: "phase", t: 1, index: 0, title: "Phase A" }),

@@ -10,13 +10,15 @@
 //     doubt and never force-delete on an undetected state.
 
 import { execFile } from "node:child_process"
-import { existsSync, rmSync } from "node:fs"
+import { existsSync, realpathSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
 const exec = promisify(execFile)
 
 const BASE_CONFIG_KEY = "omegacode.base"
+/** How the subject of every commit made from an agent's uncommitted changes begins. */
+export const SNAPSHOT_SUBJECT = "omegacode: uncommitted changes"
 
 export interface Worktree {
   path: string
@@ -38,22 +40,39 @@ export async function findGitRoot(cwd: string): Promise<string | null> {
   }
 }
 
-export async function createWorktree(args: {
+interface WorktreeArgs {
   gitRoot: string
   runId: string
   index: number
   branch?: string
-}): Promise<Worktree> {
+}
+
+function worktreeLocation(args: WorktreeArgs): { name: string; branch: string; path: string } {
   const name = `${args.runId}-${args.index}`
-  const branch = args.branch ?? `aw/${name}`
-  const path = join(args.gitRoot, ".omegacode", "worktrees", name)
+  return { name, branch: args.branch ?? `aw/${name}`, path: join(args.gitRoot, ".omegacode", "worktrees", name) }
+}
+
+/** The worktree an earlier attempt of this agent left on disk, as it is, or undefined when there is none. */
+export async function reopenWorktree(args: WorktreeArgs): Promise<Worktree | undefined> {
+  const { name, branch, path } = worktreeLocation(args)
+  // The path is inside the main checkout, which answers for it when it is no worktree of its own.
+  const top = await git(path, ["rev-parse", "--show-toplevel"]).catch(() => "")
+  if (!top || realpathSync(top) !== realpathSync(path)) return undefined
+  const base = await git(args.gitRoot, ["merge-base", "HEAD", await git(path, ["rev-parse", "HEAD"])])
+  await git(args.gitRoot, ["worktree", "lock", path, "--reason", `omegacode ${name}`]).catch(() => {})
+  return { path, branch, base }
+}
+
+/** `start`: branch from this commit, an earlier attempt's saved work, instead of `HEAD`. */
+export async function createWorktree(args: WorktreeArgs & { start?: string }): Promise<Worktree> {
+  const { name, branch, path } = worktreeLocation(args)
   const base = await git(args.gitRoot, ["rev-parse", "HEAD"])
 
   // A crashed prior attempt can leave this exact path/branch behind (H9). `git worktree add` then
   // errors and the agent can never be resumed. Clear any stale registration + dir before adding.
   await pruneStaleWorktree(args.gitRoot, path)
 
-  await git(args.gitRoot, ["worktree", "add", "--detach", path, base])
+  await git(args.gitRoot, ["worktree", "add", "--detach", path, args.start ?? base])
   await git(path, ["checkout", "-B", branch])
   // Record the creation base in the worktree's own config so teardown compares against the right
   // commit even though the caller may reconstruct the Worktree object without `base`.
@@ -90,6 +109,104 @@ async function pruneStaleWorktree(gitRoot: string, path: string): Promise<void> 
     }
     await git(gitRoot, ["worktree", "prune"]).catch(() => {})
   }
+}
+
+/** Commit anything left uncommitted (tracked, or untracked and not ignored); true if it did. */
+export async function snapshot(path: string, message: string): Promise<boolean> {
+  if ((await git(path, ["status", "--porcelain"])).length === 0) return false
+  await git(path, ["add", "-A"])
+  await git(path, [
+    "-c", "user.name=OmegaCode", "-c", "user.email=omegacode@localhost", "-c", "commit.gpgsign=false",
+    "commit", "-q", "--no-verify", "-m", message,
+  ])
+  return true
+}
+
+export function headOf(path: string): Promise<string> {
+  return git(path, ["rev-parse", "HEAD"])
+}
+
+/**
+ * The work each stopped worker of one agent left, on `refs/omegacode/handover/<runId>-<index>/<n>`:
+ * its replacement may rewrite the branch, and these commits must survive that.
+ */
+export class HandoverRefs {
+  private readonly prefix: string
+  constructor(private readonly gitRoot: string, runId: string, index: number) {
+    this.prefix = `refs/omegacode/handover/${runId}-${index}/`
+  }
+
+  private async list(): Promise<Array<{ n: number; ref: string; head: string }>> {
+    const listed = await git(this.gitRoot, ["for-each-ref", "--format=%(objectname) %(refname)", this.prefix])
+    return (listed ? listed.split("\n") : []).map((line) => {
+      const [head, ref] = line.split(" ") as [string, string]
+      return { n: Number(ref.slice(this.prefix.length)), ref, head }
+    }).sort((a, b) => a.n - b.n)
+  }
+
+  async keep(head: string): Promise<void> {
+    const kept = await this.list()
+    if (kept.some((k) => k.head === head)) return
+    await git(this.gitRoot, ["update-ref", `${this.prefix}${(kept.at(-1)?.n ?? 0) + 1}`, head])
+  }
+
+  /** The newest saved work, preferring `newer`, a ref that exists only while a later worker's commits are unpublished. */
+  async latest(newer?: string): Promise<string | undefined> {
+    const live = newer ? await git(this.gitRoot, ["rev-parse", "--verify", "-q", newer]).catch(() => "") : ""
+    return live || (await this.list()).at(-1)?.head
+  }
+
+  /** Drop the refs whose commits `head` contains; returns the ones that still hold work of their own. */
+  async release(head: string): Promise<string[]> {
+    const own: string[] = []
+    for (const { ref, head: kept } of await this.list()) {
+      const contained = await git(this.gitRoot, ["merge-base", "--is-ancestor", kept, head]).then(() => true, () => false)
+      if (contained) await git(this.gitRoot, ["update-ref", "-d", ref])
+      else own.push(ref)
+    }
+    return own
+  }
+}
+
+/**
+ * What a worker taking over is told, in front of the task: why the earlier one stopped and where its
+ * work is. `checkout` is undefined for an agent with no checkout of its own, whose files were never committed.
+ */
+export async function handoverPrompt(args: {
+  task: string
+  stopped: string
+  readOnly: boolean
+  checkout?: { gitRoot: string; base: string; head?: string }
+}): Promise<string> {
+  const { checkout } = args
+  let work: string
+  if (!checkout) {
+    work = args.readOnly
+      ? "It could not change files, so there is no work of its to find."
+      : "It worked in this same directory, not in a checkout of its own, so nothing was committed for it: its edits, if any, are still in the files. Compare the files (`git status` and `git diff` if this is a Git repository) with the task. Other changes there may belong to the user or to other agents, so leave those alone."
+  } else if (!checkout.head) {
+    work = "Its work could not be listed. Anything it left is in this checkout: check `git log` and `git status`."
+  } else {
+    const range = `${checkout.base}..${checkout.head}`
+    const commits = (await git(checkout.gitRoot, ["log", "--reverse", "--format=%h %s", range])).split("\n").filter(Boolean)
+    const shown = commits.slice(-20)
+    work = commits.length === 0
+      ? "It left no commits and no changed files."
+      : [
+        `Its work is already in this checkout, as ${commits.length} commit${commits.length === 1 ? "" : "s"} (\`git log ${checkout.base.slice(0, 12)}..${checkout.head.slice(0, 12)}\`)${shown.length < commits.length ? `; the newest ${shown.length}` : ""}:`,
+        ...shown.map((line) => `  ${line}`),
+        ...(commits.some((line) => line.includes(SNAPSHOT_SUBJECT))
+          ? [`A commit named "${SNAPSHOT_SUBJECT} ..." holds what a worker had not committed when it stopped, so it may be half done.`]
+          : []),
+      ].join("\n")
+  }
+  return `You are taking over a task from an earlier worker, which stopped before it finished: ${args.stopped}. You cannot see its session.
+${work}
+Read that work first. Where it is sound, carry on from it instead of doing it again; correct what is not with new commits, and do not reset or rewrite its commits. Then finish the whole task and answer as if you had done all of it.
+
+The task:
+
+${args.task}`
 }
 
 export interface TeardownResult {

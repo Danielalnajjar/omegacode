@@ -8,6 +8,7 @@
 //   command tool    → commandExecution     {command, status, aggregatedOutput, exitCode}
 //   file tool       → fileChange           {changes:[{path,kind,diff}], status}
 //   other tool      → toolCall             {tool, arguments, result, status}
+//   handover        → userMessage          (the prompt of the worker that takes over)
 //   status          → drives the trailing completion/working state (returned separately)
 //
 // tool-result chunks are folded into the tool item they pair with (by id, else
@@ -324,6 +325,21 @@ export function toThreadFeed(chunks: ChatChunk[]): ThreadFeed {
         }
         break
       }
+      case "handover":
+        flushText()
+        flushReason()
+        // A tool the stopped worker left open never finishes, and must not take the next worker's result.
+        for (const open of [...toolById.values(), ...(lastTool ? [lastTool] : [])]) {
+          if ("status" in open.item && open.item.status === "pending") open.item.status = "interrupted"
+        }
+        toolById.clear()
+        lastTool = null
+        items.push({
+          type: "userMessage",
+          id: nextId("handover"),
+          text: `↪ ${c.claudeProfileLabel ?? "The account"} stopped (${c.error}). Another account takes over with:\n\n${c.prompt}`,
+        })
+        break
       case "status":
         status = c.state
         if (c.error) error = c.error

@@ -129,6 +129,8 @@ export interface RemoteCheckoutArgs {
   branches: string[]
   /** This agent's checkout on a machine that was lost: start from the last commit it sent. */
   continues?: RemoteCheckout
+  /** A resumed agent's saved work: start from this commit instead of the run's `HEAD`. */
+  start?: string
   /** Serializes this run's mutations of the local repository (the runtime's worktree mutex). */
   lock: LocalGitLock
 }
@@ -138,6 +140,11 @@ export interface CollectResult {
   /** The local branch now holding the agent's commits (only when changed). */
   branch?: string
   head?: string
+}
+
+/** Where an agent's commits are held while it works. */
+export function progressRef(runId: string, index: number): string {
+  return `refs/omegacode/progress/${runId}-${index}`
 }
 
 export class RemoteCheckout {
@@ -153,7 +160,7 @@ export class RemoteCheckout {
     /** The commit this attempt's worktree started from. */
     readonly base: string,
     /** The run's commit the agent's first attempt started from; `base` unless this one continues another. */
-    private readonly origin: string,
+    readonly origin: string,
     /** The local branch's tip when the agent started (ZERO_SHA when absent): the publish's expected old value. */
     private readonly expectedTip: string,
     readonly path: string,
@@ -161,13 +168,17 @@ export class RemoteCheckout {
     readonly sentBytes: number,
   ) {}
 
+  get gitRoot(): string {
+    return this.a.gitRoot
+  }
+
   get branch(): string {
     return this.a.branch
   }
 
   /** Where commits sent while the agent works are kept until its branch is published. */
   get progressRef(): string {
-    return `refs/omegacode/progress/${this.a.runId}-${this.a.index}`
+    return progressRef(this.a.runId, this.a.index)
   }
 
   get where(): string {
@@ -187,9 +198,10 @@ export class RemoteCheckout {
     const negatives = await negations(a.gitRoot, tips)
     const bundleRef = `refs/omegacode/xfer/${name}`
     await a.continues?.receiving
-    const { base, branches, expectedTip, payload, generation } = await a.lock(async () => {
+    const { base, origin, branches, expectedTip, payload, generation } = await a.lock(async () => {
       const generation = nextGeneration()
-      const base = a.continues ? a.continues.received ?? a.continues.base : await git(a.gitRoot, ["rev-parse", "HEAD"])
+      const origin = a.continues?.origin ?? await git(a.gitRoot, ["rev-parse", "HEAD"])
+      const base = a.continues ? a.continues.received ?? a.continues.base : a.start ?? origin
       const listed = await git(a.gitRoot, ["for-each-ref", "--format=%(objectname) %(refname:strip=2)", "refs/heads/"])
       const local = new Map((listed ? listed.split("\n") : []).map((line) => {
         const space = line.indexOf(" ")
@@ -208,7 +220,7 @@ export class RemoteCheckout {
           if (String(err.stderr).includes("empty bundle")) return false
           throw err
         })
-        return { base, branches, expectedTip, generation, payload: created ? readFileSync(file) : undefined }
+        return { base, origin, branches, expectedTip, generation, payload: created ? readFileSync(file) : undefined }
       } finally {
         await git(a.gitRoot, ["update-ref", "-d", bundleRef]).catch(() => {})
         rmSync(dir, { recursive: true, force: true })
@@ -231,7 +243,7 @@ export class RemoteCheckout {
       await cleanupAttempt(a.machine, a.transport, key, name).catch(() => {})
       throw err
     }
-    return new RemoteCheckout(a, key, name, base, a.continues?.origin ?? base, expectedTip, prepared.path, payload?.length ?? 0)
+    return new RemoteCheckout(a, key, name, base, origin, expectedTip, prepared.path, payload?.length ?? 0)
   }
 
   /** Keep a bundle of the agent's commits that its machine sent while it works. */
@@ -291,6 +303,29 @@ export class RemoteCheckout {
    * repository on the agent's branch. Throws when they did not arrive intact or the branch moved.
    */
   async collect(signal: AbortSignal): Promise<CollectResult> {
+    const { head, bundle } = await this.fetchWork(signal)
+    // Nothing beyond where this attempt started, which can itself be ahead of the run's commit.
+    if (!bundle) return this.a.lock(() => this.publish(head, this.progressRef, signal))
+    return this.a.lock(async () => {
+      const incoming = `refs/omegacode/incoming/${this.name}`
+      await this.receiveHead(bundle, head, incoming)
+      return this.publish(head, incoming, signal)
+    })
+  }
+
+  /**
+   * As `collect`, between two workers of one agent: the first one's processes are stopped and its work
+   * is held here on `progressRef`, while the branch stays unpublished and the checkout stays in use.
+   */
+  async checkpoint(signal: AbortSignal): Promise<string> {
+    const { head, bundle } = await this.fetchWork(signal)
+    if (bundle) await this.a.lock(() => this.receiveHead(bundle, head, this.progressRef))
+    this.received = head
+    return head
+  }
+
+  /** Stop the agent's processes, snapshot its checkout and read its head, with a bundle when it is past `base`. */
+  private async fetchWork(signal: AbortSignal): Promise<{ head: string; bundle?: { bytes: Buffer; ref: string } }> {
     let bundle: Buffer | undefined
     const reply = (await remoteCall({
       machine: this.a.machine,
@@ -303,18 +338,15 @@ export class RemoteCheckout {
       onBytes: (bytes) => { bundle = bytes },
     })) as CollectReply
     await this.receiving
-    // Nothing beyond where this attempt started, which can itself be ahead of the run's commit.
-    if (!reply.changed) return this.a.lock(() => this.publish(reply.head ?? this.base, this.progressRef, signal))
+    if (!reply.changed) return { head: reply.head ?? this.base }
     if (!bundle || !reply.head || !reply.ref) throw new RemoteConnectionError(`${this.where} reported changes but sent no bundle`)
-    const head = reply.head
-    const ref = reply.ref
-    return this.a.lock(async () => {
-      const incoming = `refs/omegacode/incoming/${this.name}`
-      await this.fetchBundle(bundle!, ref, incoming)
-      const fetched = await git(this.a.gitRoot, ["rev-parse", incoming])
-      if (fetched !== head) throw new RemoteConnectionError(`${this.where} sent ${fetched}, expected ${head}`)
-      return this.publish(head, incoming, signal)
-    })
+    return { head: reply.head, bundle: { bytes: bundle, ref: reply.ref } }
+  }
+
+  private async receiveHead(bundle: { bytes: Buffer; ref: string }, head: string, to: string): Promise<void> {
+    await this.fetchBundle(bundle.bytes, bundle.ref, to)
+    const fetched = await git(this.a.gitRoot, ["rev-parse", to])
+    if (fetched !== head) throw new RemoteConnectionError(`${this.where} sent ${fetched}, expected ${head}`)
   }
 
   async cleanup(): Promise<void> {
@@ -343,10 +375,10 @@ export interface RemoteWorkerOpts {
 /** The run's view of a failed remote call: the helper's AgentError, an interruption, or a lost connection. */
 function remoteAgentError(err: unknown, provider: ProviderId, machine: RemoteMachine, signal: AbortSignal): unknown {
   if (err instanceof RemoteReplyError) {
-    if (err.interrupted && signal.aborted) return new AgentInterrupted(err.message)
+    if (err.interrupted && signal.aborted) return new AgentInterrupted(err.message, err.usage)
     // The helper stops when its input ends. This run did not end it, so the link did.
     if (err.interrupted) return new AgentError({ provider, code: "remote_connection_lost", message: `the connection to ${machine.label} ended while its agent was working`, cause: new RemoteConnectionError(err.message) })
-    return new AgentError({ provider, code: err.code, message: `${err.message} (on ${machine.label})`, retryable: err.retryable, usage: err.usage })
+    return new AgentError({ provider, code: err.code, message: `${err.message} (on ${machine.label})`, retryable: err.retryable, usage: err.usage, accountLimit: err.accountLimit })
   }
   if (signal.aborted) return new AgentInterrupted()
   if (err instanceof RemoteConnectionError) {

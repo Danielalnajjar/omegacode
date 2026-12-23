@@ -110,6 +110,11 @@ Provider-native options stay deliberately provider-specific:
   timeout twice, after 1 s and 2 s, for the same profile. The profile joins cache identity so it can accompany `claudeAgent`; the named
   agent then loads from the selected home. The viewer shows that profile's authored subscription
   name, not the stable id.
+- Claude Code: `claudeFallback: "<profileId>"` (or an ordered array), beside `claudeProfile`, names the
+  accounts that take the call over when it hits its time limit or its account's usage or rate limit.
+  The next worker starts in the same checkout with the stopped one's commits, a commit of what it had
+  left uncommitted, and a handover text before the prompt; it gets a full new time limit. No other
+  failure switches accounts. See "Another account takes over" in `omegacode guide`.
 - Codex: `codexChildRole` verifies an exact native child role and completed turn without saving
   the provider threads. With Codex collaboration v2, pass `fork_turns: "none"` to `spawn_agent`
   and include the necessary context in the child message; there is no saved history to inherit.
@@ -176,7 +181,8 @@ Every started `agent()` call has a two-hour wall-clock limit across provider pre
 backoff retries, and the corrective structured-output retry. Set `--agent-timeout-ms N`
 for a run (`0` disables it); the value is journaled and inherited when a resume omits
 the flag. On expiry OmegaCode aborts that provider call and raises non-retryable
-`AgentError` code `agent_timeout`, naming the limit. Parallel and pipeline siblings
+`AgentError` code `agent_timeout`, naming the limit, unless the call's `claudeFallback` names another
+Claude account to take over. Parallel and pipeline siblings
 continue, and the failed agent is recorded in the journal, transcript, and events.
 Run cancellation remains a distinct interruption.
 

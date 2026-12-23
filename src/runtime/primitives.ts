@@ -33,11 +33,12 @@ import { GitDiffError, resolveGitDiff } from "./git-diff.js"
 import { providerHeld, type ProviderGate } from "./provider-gate.js"
 import { Journal, type LoadedJournal } from "./journal.js"
 import { branchKey, chainKey, explicitKey, keyedSpec, ROOT_KEY } from "./keys.js"
-import type { EventSink } from "./events.js"
+import type { EventSink, Handover } from "./events.js"
 import { AgentTranscript } from "./transcript.js"
+import { fmtDur } from "./progress.js"
 import { Semaphore } from "./semaphore.js"
-import { createWorktree, findGitRoot, teardownWorktree, type Worktree } from "./worktree.js"
-import { RemoteCheckout, remoteSignin, RemoteWorker, type CollectResult } from "../remote/agent.js"
+import { createWorktree, findGitRoot, HandoverRefs, handoverPrompt, headOf, reopenWorktree, snapshot, SNAPSHOT_SUBJECT, teardownWorktree, type Worktree } from "./worktree.js"
+import { progressRef, RemoteCheckout, remoteSignin, RemoteWorker, type CollectResult } from "../remote/agent.js"
 import { RemoteConnectionError, type RemoteTransport } from "../remote/client.js"
 import { MachineError, MachinePlan, providerUnavailable, type RemoteMachine } from "../remote/machines.js"
 import { checkSignin, signinCall, SigninError, signinRoute } from "./preflight.js"
@@ -53,6 +54,8 @@ const REMOTE_SALVAGE_TIMEOUT_MS = 2 * 60_000
  * workflow does next runs beside it. A remote agent's collection waits for its processes itself.
  */
 const SKIP_STOP_MS = 8_000
+/** How long a stopped remote turn's connection may take to end: past the grace `remote run` gets to report. */
+const REMOTE_STOP_MS = 20_000
 
 export class WorkflowError extends Error {}
 
@@ -108,6 +111,58 @@ export function checkProviderModelPair(provider: string | undefined, model: stri
   throw new WorkflowError(
     `${site}: ${given} — provider and model must be specified together (set both, or omit both to inherit the run defaults)`,
   )
+}
+
+/** Why another account takes the call over; undefined for any other failure, which is the task's own. */
+function handoverReason(err: unknown): Handover["reason"] | undefined {
+  if (!(err instanceof AgentError)) return undefined
+  if (err.code === "agent_timeout") return "time-limit"
+  return err.accountLimit ? "account-limit" : undefined
+}
+
+/** One worker's time limit and abort, shared by its preparation, backoff and both model turns. */
+class WorkerDeadline {
+  private readonly abort = new AbortController()
+  private readonly ended: Promise<never>
+  private reject!: (reason: Error) => void
+  private timer: ReturnType<typeof setTimeout> | undefined
+  startedAt = Date.now()
+  /** Why the worker was ended, when its time limit, the startup watchdog or `omegacode skip` ended it. */
+  expired: AgentError | AgentSkipped | undefined
+
+  constructor() {
+    this.ended = new Promise<never>((_resolve, reject) => { this.reject = reject })
+    void this.ended.catch(() => {})
+  }
+
+  get signal(): AbortSignal {
+    return this.abort.signal
+  }
+
+  start(ms: number, onLimit: () => void): void {
+    this.startedAt = Date.now()
+    if (ms > 0) this.timer = setTimeout(onLimit, ms)
+  }
+
+  expire(error: AgentError | AgentSkipped): void {
+    this.expired ??= error
+    this.abort.abort()
+    this.reject(error)
+  }
+
+  interrupt(): void {
+    this.abort.abort()
+    this.reject(new AgentInterrupted())
+  }
+
+  clear(): void {
+    if (this.timer) clearTimeout(this.timer)
+  }
+
+  /** A worker that ignores abort cannot hold the runtime open; its late resolution cannot enter the success path. */
+  within<T>(work: Promise<T>): Promise<T> {
+    return Promise.race([work, this.ended])
+  }
 }
 
 export interface StartCriticalAgent {
@@ -476,6 +531,8 @@ export class Runtime {
     const promptStr = String(prompt)
     const spec = this.resolveSpec(promptStr, opts)
     const branches = requestedBranches(opts, spec.provider)
+    // Like `machine`, who may take over is placement, not meaning, so it stays out of the key.
+    const fallbacks = claudeFallbacks(opts, spec)
     const instabox = this.instaboxName(opts)
     let machine = instabox ? undefined : this.resolveMachine(opts, spec)
     // The machine the agent is on, which can change: another instabox may stand in for the one it names.
@@ -552,7 +609,10 @@ export class Runtime {
     // Before the agent is queued, takes a slot, is journaled as started or gets a checkout: an
     // expired login then stops the run with no agent started. A provider this machine cannot start
     // skips the sign-in probe and fails as this agent, before any checkout or launch.
-    const unlaunchable = await this.signinBarrier(spec, machine)
+    // The accounts that may take over are checked now too: hours in, an expired login could only fail.
+    const routes = [spec, ...fallbacks.map((claudeProfile) => ({ ...spec, claudeProfile }))]
+    const signIn = () => Promise.all(routes.map((route) => this.signinBarrier(route, machine)))
+    const [unlaunchable] = await signIn()
 
     this.o.events.emit({
       type: "agent",
@@ -579,23 +639,23 @@ export class Runtime {
       const startedAt = Date.now()
       const emitStarted = (state: "sending-checkout" | "running") =>
         this.o.events.emit({ type: "agent", ...where, index, phaseIndex, phaseTitle, label, provider: spec.provider, model: spec.model, state, startedAt })
-      const agentAbort = new AbortController()
-      let deadlineTimer: ReturnType<typeof setTimeout> | undefined
-      let expired: AgentError | AgentSkipped | undefined
-      let rejectDeadline!: (reason: Error) => void
-      const deadline = new Promise<never>((_resolve, reject) => { rejectDeadline = reject })
-      void deadline.catch(() => {})
-      const expireAgent = (error: AgentError | AgentSkipped) => {
-        expired ??= error
-        agentAbort.abort()
-        rejectDeadline(error)
-      }
-      const onRunAbort = () => {
-        agentAbort.abort()
-        rejectDeadline(new AgentInterrupted())
+      const { agentTimeoutMs } = this.o.defaults
+      // The current worker's; a worker that takes over gets its own.
+      let deadline = new WorkerDeadline()
+      const onRunAbort = () => deadline.interrupt()
+      const startDeadline = () => {
+        const own = deadline
+        own.start(agentTimeoutMs, () => {
+          if (this.o.signal.aborted) return own.interrupt()
+          own.expire(new AgentError({
+            provider: spec.provider,
+            code: "agent_timeout",
+            message: `agent exceeded wall-clock limit of ${agentTimeoutMs}ms`,
+          }))
+        })
       }
       const clearDeadline = () => {
-        if (deadlineTimer) clearTimeout(deadlineTimer)
+        deadline.clear()
         this.skippable.delete(index)
         this.o.signal.removeEventListener("abort", onRunAbort)
       }
@@ -604,17 +664,8 @@ export class Runtime {
       try {
         this.o.signal.addEventListener("abort", onRunAbort, { once: true })
         if (this.o.signal.aborted) onRunAbort()
-        this.skippable.set(index, () => expireAgent(new AgentSkipped()))
-        if (this.o.defaults.agentTimeoutMs > 0) {
-          deadlineTimer = setTimeout(() => {
-            if (this.o.signal.aborted) return onRunAbort()
-            expireAgent(new AgentError({
-              provider: spec.provider,
-              code: "agent_timeout",
-              message: `agent exceeded wall-clock limit of ${this.o.defaults.agentTimeoutMs}ms`,
-            }))
-          }, this.o.defaults.agentTimeoutMs)
-        }
+        this.skippable.set(index, () => deadline.expire(new AgentSkipped()))
+        startDeadline()
         emitStarted(machine ? "sending-checkout" : "running")
         this.o.journal.append({
           type: "started",
@@ -645,42 +696,65 @@ export class Runtime {
       let lost: RemoteCheckout | undefined
       let collected: CollectResult | undefined
       let claudeProfileLabel: string | undefined
-      let runSpec = { ...spec }
+      /** The call as the current worker gets it; after a handover, with its account and prompt. */
+      let callSpec = spec
+      let runSpec = { ...callSpec }
       const transcript = transcriptForSetup!
-      // The deadline is shared by preparation, backoff and both model turns. A worker that ignores
-      // abort cannot hold the runtime open; its late resolution cannot enter the success path.
-      const withinDeadline = <T>(work: Promise<T>): Promise<T> => Promise.race([work, deadline])
+      const withinDeadline = <T>(work: Promise<T>): Promise<T> => deadline.within(work)
       // Usage accumulates across the corrective-retry attempt(s) — do not lose the first attempt's.
       let attemptUsage = emptyUsage()
+      /** Workers of this call that another account took over from, with the usage of each. */
+      const handovers: Handover[] = []
+      const callUsage = () => handovers.reduce((sum, handover) => addUsage(sum, handover.usage), attemptUsage)
+      /** At the call's end, at `head`: a finished one drops the refs its branch contains, any other keeps its work for a resume. */
+      const settleHandovers = async (head: string, base: string) => {
+        try {
+          if (outcome !== "done") return void (head !== base && await handoverRefs?.keep(head))
+          for (const ref of await handoverRefs?.release(head) ?? []) this.log(`[${label}] the finished work does not contain the commits an earlier worker left; they are kept at ${ref}`)
+        } catch (err) {
+          this.log(`[${label}] could not update the refs to earlier workers' commits: ${(err as Error).message}`)
+        }
+      }
+      /** An earlier attempt of the run started this agent, whose fallbacks promise to keep its work. */
+      const resumed = fallbacks.length > 0 && this.o.loaded.indexByKey.has(key)
+      const readOnly = () => runSpec.sandbox === "read-only"
+      let handoverRefs: HandoverRefs | undefined
+      /** The current worker's provider call, and a checkout still being prepared when its deadline ended. */
+      let working: Promise<unknown> | undefined
+      let settingUp: Promise<unknown> | undefined
+      /** The last account hit a limit too. */
+      let usedUp = false
       // Tracked so the post-teardown worktree event (below) can re-state the right terminal state.
       let outcome: "done" | "failed" | "skipped" = "failed"
       try {
         if (unlaunchable !== undefined) throw new AgentError({ provider: spec.provider, code: "provider_unavailable", message: unlaunchable })
         const gate = this.o.gate
-        if (gate?.origin) await withinDeadline(gate.check(runSpec, agentAbort.signal))
-        if (isolated && !machine) {
-          const setup = this.setupWorktree(runSpec, isolated, index, Boolean(opts?.worktree))
+        if (gate?.origin) await withinDeadline(gate.check(runSpec, deadline.signal))
+        const prepareWorktree = async () => {
+          const setup = this.setupWorktree(runSpec, isolated!, index, Boolean(opts?.worktree), resumed)
           try {
             worktree = await withinDeadline(setup)
           } catch (err) {
             // If git finishes creating the worktree after the deadline, the normal finally block
             // cannot see it. Tear that late worktree down without delaying the timed-out agent.
-            void setup.then((late) => this.worktreeMutex.run(() => teardownWorktree({
+            settingUp = setup.then((late) => this.worktreeMutex.run(() => teardownWorktree({
               gitRoot: late.gitRoot,
               worktree: { path: late.path, branch: late.branch, base: late.base },
             }))).catch(() => {})
             throw err
           }
+          handoverRefs = new HandoverRefs(worktree.gitRoot, this.o.runId, index)
         }
         const prepareCheckout = async (on: RemoteMachine): Promise<RemoteCheckout> => {
           const setupAt = Date.now()
-          const setup = this.setupRemote(runSpec, on, opts?.worktree, branches, index, agentAbort.signal, lost)
+          const setup = this.setupRemote(runSpec, on, opts?.worktree, branches, index, deadline.signal, lost, resumed)
           try {
             const ready = await withinDeadline(setup)
+            handoverRefs = new HandoverRefs(ready.gitRoot, this.o.runId, index)
             this.log(`[${label}] checkout ready on ${on.label}: sent ${(ready.sentBytes / 1e6).toFixed(1)} MB in ${((Date.now() - setupAt) / 1000).toFixed(1)}s`)
             return ready
           } catch (err) {
-            void setup.then((late) => {
+            settingUp = setup.then((late) => {
               this.remoteBranches.delete(late.branch)
               return late.cleanup()
             }).catch(() => {})
@@ -695,6 +769,7 @@ export class Runtime {
           )
         }
         const runTurn = async () => {
+          const own = deadline
           const worker = remote && machine
             ? new RemoteWorker({
               machine,
@@ -704,7 +779,7 @@ export class Runtime {
               fake: this.o.remote!.fake,
               claudeModel: this.o.remote!.claudeModel,
               onCommits: receiveCommits(remote),
-              ...(this.o.defaults.agentTimeoutMs > 0 ? { deadlineAt: startedAt + this.o.defaults.agentTimeoutMs } : {}),
+              ...(agentTimeoutMs > 0 ? { deadlineAt: own.startedAt + agentTimeoutMs } : {}),
             })
             : this.o.factory.get(runSpec.provider, runSpec.serviceTier, runSpec.codexExecutionProfile)
           let sawProviderProgress = false
@@ -716,9 +791,9 @@ export class Runtime {
           }
           const workerCtx = {
             gate,
-            signal: agentAbort.signal,
+            signal: own.signal,
             onProgress: (e: WorkerProgress) => {
-              if (agentAbort.signal.aborted) return
+              if (own.signal.aborted) return
               if (isProviderProgress(e)) noteProviderProgress()
               switch (e.kind) {
                 case "text":
@@ -770,6 +845,7 @@ export class Runtime {
                 case "claude-profile": {
                   const name = e.label.trim()
                   if (!name) break
+                  if (handovers.length > 0 && claudeProfileLabel === undefined) this.log(`[${label}] ${name} took over`)
                   claudeProfileLabel = name
                   this.o.events.emit({
                     type: "agent",
@@ -788,7 +864,7 @@ export class Runtime {
               }
             },
           }
-          this.o.onProviderDispatch?.(index, spec.provider, () => expireAgent(new AgentError({
+          this.o.onProviderDispatch?.(index, spec.provider, () => own.expire(new AgentError({
             provider: spec.provider,
             code: "agent_start_stalled",
             message: "Start-critical agent did not reach authenticated provider work before its startup deadline.",
@@ -800,7 +876,7 @@ export class Runtime {
             throw new AgentError({ provider: runSpec.provider, code: "claude_profile_unavailable", message: `Claude profile ${runSpec.claudeProfile} cannot be prepared by this worker; no fallback occurred` })
           }
           const runAttempt = async (attemptSpec: AgentSpec) => {
-            if (gate?.origin) await gate.check(attemptSpec, agentAbort.signal, true)
+            if (gate?.origin) await gate.check(attemptSpec, own.signal, true)
             try {
               return await (prepared ? prepared(attemptSpec, workerCtx) : worker.runAgent(attemptSpec, workerCtx))
             } catch (err) {
@@ -813,7 +889,7 @@ export class Runtime {
           }
           // Wrap the worker call in withRetry so a retryable AgentError (429/overload) backs off
           // instead of killing the agent and usually the whole run.
-          let result = await withinDeadline(withRetry(() => runAttempt(runSpec), agentAbort.signal, {
+          const turn = withRetry(() => runAttempt(runSpec), own.signal, {
             beforeProviderProgress: (failure) => {
               if (hasProviderUsage(failure.usage)) noteProviderProgress()
               return !sawProviderProgress
@@ -823,7 +899,9 @@ export class Runtime {
               if (error.usage) attemptUsage = addUsage(attemptUsage, error.usage)
               this.o.events.emit({ type: "log", message: `[${label}] retrying after ${error.code} (attempt ${attempt}/${maxAttempts}, backoff ${delayMs}ms): ${error.message}` })
             },
-          }))
+          })
+          working = turn
+          let result = await withinDeadline(turn)
           attemptUsage = addUsage(attemptUsage, result.usage)
           let value: unknown
           try {
@@ -836,12 +914,14 @@ export class Runtime {
                 ...runSpec,
                 instructions: `${runSpec.instructions ?? ""}\n\nAn earlier session ran this task, but its final answer did not match the required JSON schema (${err.message}). You cannot see that session. Any file changes it made are still in place, so check them before repeating work. Finish with ONLY a JSON value that exactly matches the schema.`.trim(),
               }
-              result = await withinDeadline(withRetry(() => runAttempt(corrective), agentAbort.signal, {
+              const correction = withRetry(() => runAttempt(corrective), own.signal, {
                 onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
                   if (error.usage) attemptUsage = addUsage(attemptUsage, error.usage)
                   this.o.events.emit({ type: "log", message: `[${label}] corrective retry after ${error.code} (attempt ${attempt}/${maxAttempts}, backoff ${delayMs}ms): ${error.message}` })
                 },
-              }))
+              })
+              working = correction
+              result = await withinDeadline(correction)
               attemptUsage = addUsage(attemptUsage, result.usage)
               value = this.finalizeResult(spec, result)
             } else {
@@ -850,50 +930,168 @@ export class Runtime {
           }
           return { result, value }
         }
+        /** The run's end of the current checkout: where the agent's work began and where it is read. */
+        const checkoutOf = () => {
+          const there = remote ?? lost
+          if (there) return { gitRoot: there.gitRoot, base: there.origin }
+          return worktree ? { gitRoot: worktree.gitRoot, base: worktree.base! } : undefined
+        }
+        /** Commit what the stopped worker left and keep it on a ref. Undefined: not all of it could be read. */
+        const saveWork = async (): Promise<string | undefined> => {
+          const own = deadline
+          let saved = true
+          const failed = (err: Error) => {
+            if (own.signal.aborted) throw err
+            saved = false
+            this.log(`[${label}] could not save all of the stopped worker's work; it is still in ${remote ? remote.where : worktree!.path}: ${err.message}`)
+          }
+          let head: string | undefined
+          if (remote) {
+            const checkout = remote
+            const signal = AbortSignal.any([own.signal, AbortSignal.timeout(REMOTE_SALVAGE_TIMEOUT_MS)])
+            head = await own.within(checkout.checkpoint(signal)).catch((err: Error) => { failed(err); return checkout.received })
+          } else if (lost) {
+            head = lost.received ?? lost.base
+          } else if (worktree) {
+            await snapshot(worktree.path, `${SNAPSHOT_SUBJECT} left by agent ${index}`).catch(failed)
+            head = await headOf(worktree.path)
+          }
+          if (head && head !== checkoutOf()?.base) {
+            await handoverRefs!.keep(head).catch((err: Error) => this.log(`[${label}] could not keep a ref to ${head}: ${err.message}`))
+          }
+          return saved ? head : undefined
+        }
+        /** A resumed call with fallbacks carries on from the work its earlier attempt left. */
+        const carryOnResumed = async (head: string | undefined) => {
+          const checkout = checkoutOf()
+          if (checkout && head === checkout.base) return
+          const prompt = await handoverPrompt({ task: spec.prompt, stopped: "the run ended before it finished", readOnly: readOnly(), ...(checkout ? { checkout: { ...checkout, head } } : {}) })
+          callSpec = { ...callSpec, prompt }
+          runSpec.prompt = prompt
+          this.log(`[${label}] resuming from the work of its earlier attempt${head ? ` (${head.slice(0, 12)})` : ""}`)
+        }
+        if (resumed && !isolated && !readOnly()) await carryOnResumed(undefined)
         let turn: Awaited<ReturnType<typeof runTurn>> | undefined
-        for (let losses = 0; ;) {
-          try {
-            if (machine && !remote) {
-              // Replaced while this agent was queued, or since it lost its connection.
-              const current = this.resolveMachine(opts, spec)!
-              if (current.hostId !== machine.hostId) {
-                machine = current
-                where.machine = machine.label
-                await withinDeadline(this.signinBarrier(spec, machine))
+        const finishTurn = async () => {
+          for (let losses = 0; ;) {
+            try {
+              if (isolated && !machine && !worktree) {
+                await prepareWorktree()
+                if (resumed && callSpec.prompt === spec.prompt) await carryOnResumed(await saveWork())
               }
-              remote = await prepareCheckout(machine)
+              if (machine && !remote) {
+                // Replaced while this agent was queued, or since it lost its connection.
+                const current = this.resolveMachine(opts, spec)!
+                if (current.hostId !== machine.hostId) {
+                  machine = current
+                  where.machine = machine.label
+                  await withinDeadline(signIn())
+                }
+                remote = await prepareCheckout(machine)
+                if (resumed && callSpec.prompt === spec.prompt) await carryOnResumed(remote.base)
+              }
+              if (losses > 0) {
+                runSpec.instructions = `${runSpec.instructions ?? ""}\n\nAn earlier session of this task was cut off when the connection to its machine was lost. You cannot see that session. This checkout has the commits that were saved from it, so check git log and git status and continue from there instead of repeating work.`.trim()
+              }
+              if (machine) emitStarted("running")
+              turn ??= await runTurn()
+              // A remote agent succeeds only once its commits are in this repository (ADR 0003): a
+              // journaled success whose work never arrived would replay as done on every resume.
+              // Collection is awaited, not raced: the deadline aborts its transfer, and a publish that
+              // has begun settles before any failure is journaled or a salvage collection starts.
+              if (remote) collected = await this.collectRemote(remote, runSpec.provider, deadline.signal)
+              return turn
+            } catch (err) {
+              if (!machine || deadline.signal.aborted || !lostConnection(err) || ++losses > MAX_LOST_CONNECTIONS) throw err
+              const recovery = this.o.recoverMachine?.(machine)
+              if (!recovery) throw err
+              this.log(`[${label}] lost ${machine.label}: ${(err as Error).message}`)
+              emitStarted("sending-checkout")
+              await withinDeadline(recovery).catch((failure: Error) => {
+                if (deadline.signal.aborted) throw failure
+                throw new AgentError({ provider: spec.provider, code: "remote_connection_lost", message: `${(err as Error).message}; ${machine!.label} could not be replaced: ${failure.message}` })
+              })
+              if (this.resolveMachine(opts, spec)?.hostId === machine.hostId) continue
+              lost = remote ?? lost
+              remote = undefined
+              turn = undefined
+              runSpec = { ...callSpec }
             }
-            if (losses > 0) {
-              runSpec.instructions = `${runSpec.instructions ?? ""}\n\nAn earlier session of this task was cut off when the connection to its machine was lost. You cannot see that session. This checkout has the commits that were saved from it, so check git log and git status and continue from there instead of repeating work.`.trim()
-            }
-            if (machine) emitStarted("running")
-            turn ??= await runTurn()
-            // A remote agent succeeds only once its commits are in this repository (ADR 0003): a
-            // journaled success whose work never arrived would replay as done on every resume.
-            // Collection is awaited, not raced: the deadline aborts its transfer, and a publish that
-            // has begun settles before any failure is journaled or a salvage collection starts.
-            if (remote) collected = await this.collectRemote(remote, runSpec.provider, agentAbort.signal)
+          }
+        }
+        /** Stop the current worker, save its work and give the call to the next account. */
+        const handOver = async (reason: Handover["reason"], err: AgentError) => {
+          const stopped = deadline
+          stopped.clear()
+          stopped.interrupt()
+          const durationMs = Date.now() - stopped.startedAt
+          // From here `omegacode skip` and a run abort reach the next worker's deadline; its limit starts with it.
+          deadline = new WorkerDeadline()
+          if (this.o.signal.aborted) deadline.interrupt()
+          // Nothing of the stopped worker may still write once its work is saved and the next one starts.
+          let ending: unknown
+          if (working) {
+            const settled = working.then(() => {}, (late) => { ending = late })
+            const grace = delay(machine ? REMOTE_STOP_MS : SKIP_STOP_MS, undefined, { signal: deadline.signal, ref: !machine }).catch(() => {})
+            await withinDeadline(machine ? Promise.race([settled, grace]) : grace)
+          }
+          if (settingUp) await withinDeadline(settingUp)
+          // A worker ended by its time limit reports what it had used only as it stops.
+          const usage = err.usage ?? (ending instanceof AgentInterrupted || ending instanceof AgentError ? ending.usage : undefined)
+          if (usage) attemptUsage = addUsage(attemptUsage, usage)
+          const head = await saveWork()
+          const handover: Handover = {
+            reason,
+            error: err.message,
+            ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
+            usage: attemptUsage,
+            durationMs,
+            ...(head ? { head } : {}),
+          }
+          handovers.push(handover)
+          attemptUsage = emptyUsage()
+          this.o.journal.append({ type: "handover", key, index, ...handover })
+          const checkout = checkoutOf()
+          // Stopped before it had its checkout, a worker leaves nothing to describe.
+          const prompt = isolated && !checkout ? callSpec.prompt : await handoverPrompt({
+            task: spec.prompt,
+            stopped: reason === "time-limit" ? `it reached its time limit of ${fmtDur(agentTimeoutMs)}` : "its Claude account reached a usage or rate limit",
+            readOnly: readOnly(),
+            ...(checkout ? { checkout: { ...checkout, head } } : {}),
+          })
+          callSpec = { ...spec, prompt, claudeProfile: fallbacks[handovers.length - 1] }
+          runSpec = remote || worktree ? { ...runSpec, prompt, claudeProfile: callSpec.claudeProfile } : { ...callSpec }
+          this.log(`[${label}] handover ${handovers.length}: ${handover.claudeProfileLabel ?? "the account"} stopped after ${fmtDur(durationMs)} (${reason}: ${err.message}); fallback account ${handovers.length} of ${fallbacks.length} takes over${head ? ` from ${head.slice(0, 12)}` : ""}`)
+          transcript.write({ kind: "handover", reason, error: err.message, ...(handover.claudeProfileLabel ? { claudeProfileLabel: handover.claudeProfileLabel } : {}), prompt })
+          this.o.events.emit({ type: "agent", ...where, index, phaseIndex, phaseTitle, label, provider: spec.provider, model: spec.model, state: "running", handover })
+          claudeProfileLabel = undefined
+          working = settingUp = turn = undefined
+          startDeadline()
+        }
+        for (;;) {
+          try {
+            turn = await finishTurn()
             break
-          } catch (err) {
-            if (!machine || agentAbort.signal.aborted || !lostConnection(err) || ++losses > MAX_LOST_CONNECTIONS) throw err
-            const recovery = this.o.recoverMachine?.(machine)
-            if (!recovery) throw err
-            this.log(`[${label}] lost ${machine.label}: ${(err as Error).message}`)
-            emitStarted("sending-checkout")
-            await withinDeadline(recovery).catch((failure: Error) => {
-              if (agentAbort.signal.aborted) throw failure
-              throw new AgentError({ provider: spec.provider, code: "remote_connection_lost", message: `${(err as Error).message}; ${machine!.label} could not be replaced: ${failure.message}` })
-            })
-            if (this.resolveMachine(opts, spec)?.hostId === machine.hostId) continue
-            lost = remote ?? lost
-            remote = undefined
-            turn = undefined
-            runSpec = { ...spec }
+          } catch (caught) {
+            const err = deadline.expired ?? caught
+            const reason = fallbacks.length > 0 && !this.o.signal.aborted ? handoverReason(err) : undefined
+            if (!reason) throw caught
+            if (handovers.length === fallbacks.length) {
+              usedUp = true
+              throw caught
+            }
+            const spent = this.totalUsage.outputTokens + callUsage().outputTokens + ((err as AgentError).usage?.outputTokens ?? 0)
+            if (budgetTotal != null && spent >= budgetTotal) {
+              this.log(`[${label}] no other account takes over: the run's token budget is used up (${spent} / ${budgetTotal} output tokens)`)
+              throw caught
+            }
+            await handOver(reason, err as AgentError)
           }
         }
         const { result, value } = turn
         const durationMs = Date.now() - startedAt
-        this.totalUsage = addUsage(this.totalUsage, attemptUsage)
+        const usage = callUsage()
+        this.totalUsage = addUsage(this.totalUsage, usage)
         const branch = remote ? collected?.branch : worktree?.branch
         this.o.journal.append({
           type: "result",
@@ -901,7 +1099,7 @@ export class Runtime {
           index,
           status: result.status,
           result: value,
-          usage: attemptUsage,
+          usage,
           provider: spec.provider,
           worktreeBranch: branch,
           ...(collected?.head ? { worktreeHead: collected.head } : {}),
@@ -927,11 +1125,11 @@ export class Runtime {
           model: spec.model,
           state: "done",
           durationMs,
-          inputTokens: attemptUsage.inputTokens,
-          outputTokens: attemptUsage.outputTokens,
-          cacheReadInputTokens: attemptUsage.cacheReadInputTokens,
-          cacheCreationInputTokens: attemptUsage.cacheCreationInputTokens,
-          costUsd: attemptUsage.costUsd,
+          inputTokens: usage.inputTokens,
+          outputTokens: usage.outputTokens,
+          cacheReadInputTokens: usage.cacheReadInputTokens,
+          cacheCreationInputTokens: usage.cacheCreationInputTokens,
+          costUsd: usage.costUsd,
           resultPreview: preview(value),
           ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
         })
@@ -940,23 +1138,24 @@ export class Runtime {
       } catch (caught) {
         // A provider may reject on the abort event before Promise.race observes the deadline.
         // The deadline, not that provider's AgentInterrupted, is the terminal cause.
-        const err = expired ?? caught
+        const err = deadline.expired ?? caught
         const skipped = err instanceof AgentSkipped
         if (skipped && !machine) await delay(SKIP_STOP_MS, undefined, { signal: this.o.signal }).catch(() => {})
         const durationMs = Date.now() - startedAt
-        const message = err instanceof Error ? err.message : String(err)
+        const message = (err instanceof Error ? err.message : String(err)) + (usedUp ? `; every fallback account (${fallbacks.length}) has been used` : "")
         // Failed turns still bill (L6): fold the provider-reported usage of the failing attempt into
         // the run totals and the journal, so budget ceilings see the spend end-to-end. attemptUsage
         // already holds any completed-but-rejected attempts (e.g. a persistent schema miss).
         if (err instanceof AgentError && err.usage) attemptUsage = addUsage(attemptUsage, err.usage)
-        this.totalUsage = addUsage(this.totalUsage, attemptUsage)
+        const usage = callUsage()
+        this.totalUsage = addUsage(this.totalUsage, usage)
         this.o.journal.append({
           type: "result",
           key,
           index,
           status: skipped ? "skipped" : err instanceof AgentInterrupted ? "interrupted" : "failed",
           result: null,
-          usage: attemptUsage,
+          usage,
           provider: spec.provider,
           durationMs,
           ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
@@ -974,11 +1173,11 @@ export class Runtime {
           model: spec.model,
           state: outcome,
           durationMs,
-          inputTokens: attemptUsage.inputTokens,
-          outputTokens: attemptUsage.outputTokens,
-          cacheReadInputTokens: attemptUsage.cacheReadInputTokens,
-          cacheCreationInputTokens: attemptUsage.cacheCreationInputTokens,
-          costUsd: attemptUsage.costUsd,
+          inputTokens: usage.inputTokens,
+          outputTokens: usage.outputTokens,
+          cacheReadInputTokens: usage.cacheReadInputTokens,
+          cacheCreationInputTokens: usage.cacheCreationInputTokens,
+          costUsd: usage.costUsd,
           error: message,
           ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
         })
@@ -1006,6 +1205,7 @@ export class Runtime {
             return undefined
           })
           this.remoteBranches.delete(checkout.branch)
+          if (fallbacks.length > 0) await settleHandovers(collected?.head ?? checkout.origin, checkout.origin)
           if (collected?.changed) {
             this.o.events.emit({
               type: "agent",
@@ -1023,6 +1223,7 @@ export class Runtime {
           }
         }
         if (worktree) {
+          if (fallbacks.length > 0) await headOf(worktree.path).then((head) => settleHandovers(head, worktree!.base!)).catch((err: Error) => this.log(`[${label}] ${err.message}`))
           // Thread the creation-time base through teardown (H10): the git-config fallback lives in
           // the SHARED .git/config, so parallel worktrees overwrite each other (last-writer-wins).
           const teardown = await this.worktreeMutex
@@ -1123,12 +1324,14 @@ export class Runtime {
   }
 
   /** `writable`: an explicit `worktree` makes it `workspace-write`; one implied by `machine` keeps the sandbox. */
-  private async setupWorktree(spec: AgentSpec, wt: boolean | string, index: number, writable: boolean): Promise<Worktree & { gitRoot: string }> {
+  private async setupWorktree(spec: AgentSpec, wt: boolean | string, index: number, writable: boolean, resumed: boolean): Promise<Worktree & { gitRoot: string }> {
     const gitRoot = await findGitRoot(spec.cwd)
     if (!gitRoot) throw new WorkflowError("worktree: true requires the cwd to be a git repository")
-    const created = await this.worktreeMutex.run(() =>
-      createWorktree({ gitRoot, runId: this.o.runId, index, branch: typeof wt === "string" ? wt : undefined }),
-    )
+    const args = { gitRoot, runId: this.o.runId, index, branch: typeof wt === "string" ? wt : undefined }
+    const created = await this.worktreeMutex.run(async () => {
+      if (!resumed) return createWorktree(args)
+      return await reopenWorktree(args) ?? createWorktree({ ...args, start: await new HandoverRefs(gitRoot, args.runId, index).latest() })
+    })
     spec.cwd = created.path
     if (writable) spec.sandbox = "workspace-write"
     spec.instructions = `${spec.instructions ?? ""}\n\nYou are in an isolated git worktree at ${created.path}; changes here do not affect the main directory or other agents.`.trim()
@@ -1165,7 +1368,7 @@ export class Runtime {
     return placed
   }
 
-  private async setupRemote(spec: AgentSpec, machine: RemoteMachine, wt: boolean | string | undefined, branches: string[], index: number, signal: AbortSignal, continues?: RemoteCheckout): Promise<RemoteCheckout> {
+  private async setupRemote(spec: AgentSpec, machine: RemoteMachine, wt: boolean | string | undefined, branches: string[], index: number, signal: AbortSignal, continues: RemoteCheckout | undefined, resumed: boolean): Promise<RemoteCheckout> {
     const gitRoot = await findGitRoot(spec.cwd)
     if (!gitRoot) throw new WorkflowError(`machine: ${machine.label} requires the cwd to be a git repository`)
     const branch = typeof wt === "string" ? wt : `aw/${this.o.runId}-${index}`
@@ -1185,6 +1388,7 @@ export class Runtime {
         branch,
         branches,
         ...(continues ? { continues } : {}),
+        ...(resumed ? { start: await new HandoverRefs(gitRoot, this.o.runId, index).latest(progressRef(this.o.runId, index)) } : {}),
         lock: (fn) => this.worktreeMutex.run(fn),
       }, signal)
     } catch (err) {
@@ -1306,6 +1510,23 @@ function lostConnection(err: unknown): boolean {
 
 function isControlFlow(err: unknown): boolean {
   return providerHeld(err) || err instanceof AgentInterrupted || (err instanceof WorkflowError && !(err instanceof AgentFailedError))
+}
+
+/** The accounts agent({ claudeFallback }) names, in order. */
+function claudeFallbacks(opts: AgentOpts | undefined, spec: AgentSpec): string[] {
+  const raw: unknown = opts?.claudeFallback
+  if (raw === undefined) return []
+  const refuse = (message: string): never => {
+    throw new AgentError({ provider: spec.provider, code: "unsupported_option", message })
+  }
+  const listed: unknown[] = Array.isArray(raw) ? raw : [raw]
+  if (listed.some((id) => typeof id !== "string" || !id.trim())) refuse("claudeFallback must be a stable profile id or an array of them")
+  const profiles = (listed as string[]).map((id) => id.trim())
+  if (spec.provider !== "claude-code") refuse("claudeFallback is claude-code-only; omit it or use the claude-code provider")
+  // Without a pinned first account, Subscription Picker could pick the very one that is to take over.
+  if (profiles.length > 0 && spec.claudeProfile === undefined) refuse("claudeFallback needs claudeProfile, the account that starts the call")
+  if (new Set([spec.claudeProfile, ...profiles]).size !== profiles.length + 1 && profiles.length > 0) refuse("claudeFallback must name each account once, and not the call's own claudeProfile")
+  return profiles
 }
 
 /** The local branches agent({ branches }) asks to have on its machine. */

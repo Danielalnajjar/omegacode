@@ -39,6 +39,7 @@ import {
   type SigninRequest,
 } from "./protocol.js"
 import { signinCall } from "../runtime/preflight.js"
+import { snapshot, SNAPSHOT_SUBJECT } from "../runtime/worktree.js"
 
 const exec = promisify(execFile)
 
@@ -394,23 +395,12 @@ async function sweepAbandoned(repo: string): Promise<void> {
   }
 }
 
-/** Commit anything left uncommitted (tracked, or untracked and not ignored); true if it did. */
-async function snapshot(path: string, message: string): Promise<boolean> {
-  if ((await git(path, ["status", "--porcelain"])).length === 0) return false
-  await git(path, ["add", "-A"])
-  await git(path, [
-    "-c", "user.name=OmegaCode", "-c", "user.email=omegacode@localhost", "-c", "commit.gpgsign=false",
-    "commit", "-q", "--no-verify", "-m", message,
-  ])
-  return true
-}
-
 /** Keep an abandoned attempt's work on `refs/omegacode/salvage/<name>` when it has any. */
 async function salvage(repo: string, name: string): Promise<void> {
   const path = worktreePath(name)
   let head: string
   if (existsSync(path)) {
-    await snapshot(path, "omegacode: uncommitted changes left by an abandoned agent")
+    await snapshot(path, `${SNAPSHOT_SUBJECT} left by an abandoned agent`)
     head = await git(path, ["rev-parse", "HEAD"])
   } else {
     head = await git(repo, ["rev-parse", "--verify", "-q", `refs/heads/${internalBranch(name)}`]).catch(() => "")
@@ -496,7 +486,7 @@ async function collect(req: CollectRequest, send: (line: ReplyBody, bytes?: Buff
     if (!existsSync(path)) throw new HelperError("worktree_missing", `remote worktree ${path} does not exist`)
     renewLease(name)
     await stopRecordedRun(name)
-    const snapshotted = await snapshot(path, `omegacode: uncommitted changes left by agent ${req.index}`)
+    const snapshotted = await snapshot(path, `${SNAPSHOT_SUBJECT} left by agent ${req.index}`)
     const head = await git(path, ["rev-parse", "HEAD"])
     const ahead = await git(path, ["rev-list", "--count", `${base}..${head}`])
     if (ahead === "0") return { changed: false, head }
@@ -821,9 +811,9 @@ export async function remoteMain(command: string | undefined, opts: RemoteMainOp
     await finish({ t: "done", value })
   } catch (err) {
     if (err instanceof AgentInterrupted) {
-      await finish({ t: "error", code: "interrupted", message: err.message, interrupted: true })
+      await finish({ t: "error", code: "interrupted", message: err.message, interrupted: true, ...(err.usage ? { usage: err.usage } : {}) })
     } else if (err instanceof AgentError) {
-      await finish({ t: "error", code: err.code, message: err.message, retryable: err.retryable, ...(err.usage ? { usage: err.usage } : {}) })
+      await finish({ t: "error", code: err.code, message: err.message, retryable: err.retryable, ...(err.usage ? { usage: err.usage } : {}), ...(err.accountLimit ? { accountLimit: true } : {}) })
     } else {
       await finish({ t: "error", code: err instanceof HelperError ? err.code : "remote_failed", message: (err as Error).message ?? String(err) })
     }

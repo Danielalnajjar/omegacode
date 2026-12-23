@@ -123,7 +123,7 @@ export type ReplyLine =
   | { ocr: number; t: "progress"; e: WorkerProgress }
   | { ocr: number; t: "bytes"; bytes: number; sha256: string }
   | { ocr: number; t: "done"; value: unknown }
-  | { ocr: number; t: "error"; code: string; message: string; retryable?: boolean; usage?: AgentUsage; interrupted?: boolean }
+  | { ocr: number; t: "error"; code: string; message: string; retryable?: boolean; usage?: AgentUsage; accountLimit?: boolean; interrupted?: boolean }
 
 /**
  * Splits a byte stream into JSON lines and declared raw-byte segments. `expectBytes(n)` switches the

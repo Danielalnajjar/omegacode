@@ -2,11 +2,25 @@
 // journal.jsonl is the resume log (completed results); events.jsonl is the observability log
 // (live state, including in-flight and failed agents).
 
-import type { ProviderId } from "../dsl/types.js"
+import type { AgentUsage, ProviderId } from "../dsl/types.js"
 
 /** `sending-checkout`: a remote agent has its slot and its repository is on the way; `running` follows. */
 export type AgentState = "queued" | "sending-checkout" | "running" | "done" | "failed" | "skipped"
 export type RunErrorCode = "provider_held" | "agent_start_stalled" | "agent_restart_failed" | "signin_failed"
+
+/** One worker of an agent() call that another Claude account took over from (`claudeFallback`). */
+export interface Handover {
+  reason: "time-limit" | "account-limit"
+  /** The failure that ended the worker. */
+  error: string
+  /** The authored name of the account it ran on. */
+  claudeProfileLabel?: string
+  /** What this worker used; the call's own totals include it. */
+  usage: AgentUsage
+  durationMs: number
+  /** The commit its work was saved at; absent when the call has no checkout or the save failed. */
+  head?: string
+}
 
 export type WorkflowEvent =
   | { t: number; type: "run"; status: "started" | "completed" | "failed" | "interrupted"; runId: string; workflowFile?: string; workflowName?: string; error?: string; errorCode?: RunErrorCode }
@@ -44,6 +58,8 @@ export type WorkflowEvent =
       promptPreview?: string
       resultPreview?: string
       error?: string
+      /** Another account is taking this call over from the worker described here; one event per handover. */
+      handover?: Handover
       /**
        * When an agent's worktree is preserved, where its edits live (branch + on-disk path).
        * Teardown runs after the terminal done/failed event, so these typically arrive on a

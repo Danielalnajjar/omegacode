@@ -1164,22 +1164,24 @@ for (const scenario of [
   { name: "SDK budget cap", messages: [], error: "Claude Code returned an error result: Exceeded maximum budget", attempts: 1 },
   { name: "SDK cap text", messages: [], error: "Claude Code returned an error result: Reached maximum number of turns (45)", attempts: 1 },
   { name: "result then throw", messages: [resultMsg({ subtype: "error_max_turns", errors: ["Reached maximum number of turns (45)"] })], error: "socket hung up", attempts: 1, usage: { inputTokens: 10, outputTokens: 4, costUsd: 0.01 } },
-  { name: "quota exhaustion beats 429", messages: [], error: "429 rate_limit: You've hit your usage limit; resets at 11pm", attempts: 1 },
-  { name: "subscription rejection beats generic rate limit", messages: [{ type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour" } }], error: "429 rate limit", attempts: 1 },
+  { name: "quota exhaustion beats 429", messages: [], error: "429 rate_limit: You've hit your usage limit; resets at 11pm", attempts: 1, accountLimit: true },
+  { name: "subscription rejection beats generic rate limit", messages: [{ type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour" } }], error: "429 rate limit", attempts: 1, accountLimit: true },
+  { name: "a turn cap is the task's own failure whatever the allowance says", messages: [{ type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour" } }, resultMsg({ subtype: "error_max_turns", errors: ["Reached maximum number of turns (45)"] })], error: "socket hung up", attempts: 1, usage: { inputTokens: 10, outputTokens: 4, costUsd: 0.01 } },
+  { name: "a usage limit with no result message", messages: [{ type: "assistant", error: "rate_limit", message: { id: "a1", usage: { input_tokens: 0, output_tokens: 0 }, content: [{ type: "text", text: "You've hit your session limit" }] } }], error: undefined, attempts: 1, accountLimit: true, usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } },
   { name: "unknown process exit", messages: [], error: "Claude Code process exited with code 1", attempts: 1 },
   { name: "completed result cannot replay on transient close error", messages: [resultMsg()], error: "529 overloaded_error", attempts: 1, usage: { inputTokens: 10, outputTokens: 4, costUsd: 0.01 } },
   { name: "notification cannot erase primary usage", messages: [resultMsg(), resultMsg({ origin: { kind: "task-notification" }, usage: { input_tokens: 0, output_tokens: 0 }, total_cost_usd: 0 })], error: "socket hung up", attempts: 1, usage: { inputTokens: 10, outputTokens: 4, costUsd: 0.01 } },
   { name: "success result usage survives throw", messages: [resultMsg()], error: "unrecognized failure", attempts: 1, usage: { inputTokens: 10, outputTokens: 4, costUsd: 0.01 } },
   { name: "stream usage survives throw", messages: [{ type: "assistant", message: { id: "a1", usage: { input_tokens: 7, output_tokens: 3 }, content: [] } }], error: "unrecognized failure", attempts: 1, usage: { inputTokens: 7, outputTokens: 3, costUsd: 0 }, partial: true },
   { name: "overload still retries and retains usage", messages: [resultMsg({ subtype: "error_during_execution", errors: ["529 overloaded_error"] })], error: "529 overloaded_error", attempts: 4, usage: { inputTokens: 10, outputTokens: 4, costUsd: 0.01 } },
-  { name: "temporary rate limit still retries and retains usage", messages: [resultMsg({ subtype: "error_during_execution", errors: ["429 rate_limit_error"] })], error: "429 rate_limit_error: requests per minute exceeded", attempts: 4, usage: { inputTokens: 10, outputTokens: 4, costUsd: 0.01 } },
+  { name: "temporary rate limit still retries and retains usage", messages: [resultMsg({ subtype: "error_during_execution", errors: ["429 rate_limit_error"] })], error: "429 rate_limit_error: requests per minute exceeded", attempts: 4, accountLimit: true, usage: { inputTokens: 10, outputTokens: 4, costUsd: 0.01 } },
 ]) {
   test(`retry classification: ${scenario.name}`, async () => {
     let invocations = 0
     const worker = new ClaudeWorker({ queryFn: () => (async function* () {
       invocations++
       yield* scenario.messages as SDKMessage[]
-      throw new Error(scenario.error)
+      if (scenario.error) throw new Error(scenario.error)
     })() })
     const context = ctx()
     const retries: AgentError[] = []
@@ -1188,7 +1190,8 @@ for (const scenario of [
     }), (error: unknown) => {
       assert.ok(error instanceof AgentError)
       assert.equal(error.retryable, scenario.attempts > 1)
-      assert.ok(error.message.includes(scenario.error))
+      assert.ok(error.message.includes(scenario.error ?? ""))
+      assert.equal(error.accountLimit, scenario.accountLimit === true)
       assert.deepEqual(error.usage, scenario.usage)
       if (scenario.partial) assert.match(error.message, /lower bound; cost unknown/)
       return true

@@ -1508,3 +1508,128 @@ test("named Codex permissions validate before dispatch and preserve logical sand
     assert.equal(b.worker.calls[0]?.sandbox, "read-only")
   } finally { b.cleanup() }
 })
+
+// ---- claudeFallback: another account takes a stopped worker's call over ------------------------
+
+const PINNED = `provider: "claude-code", model: "opus", claudeProfile: "first"`
+
+function handoverRepo(): { repo: string; git: (...args: string[]) => string } {
+  const repo = makeGitRepo()
+  execFileSync("git", ["branch", "-M", "main"], { cwd: repo })
+  return { repo, git: (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim() }
+}
+
+function commitFile(cwd: string, name: string): void {
+  writeFileSync(join(cwd, name), `${name}\n`)
+  execFileSync("git", ["add", name], { cwd })
+  execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t.t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", `add ${name}`], { cwd })
+}
+
+const tokens = (outputTokens: number) => ({ ...emptyUsage(), outputTokens })
+const quota = () => new AgentError({ provider: "claude-code", code: "success", message: "You've hit your session limit", accountLimit: true, usage: tokens(3) })
+
+test("claudeFallback: a timed-out worker's commit and uncommitted file reach the next account, and both are counted", async () => {
+  const { repo, git } = handoverRepo()
+  const b = build({
+    defaults: { cwd: repo, agentTimeoutMs: 1500 },
+    hooks: { run: async (spec, ctx, call) => {
+      ctx.onProgress({ kind: "claude-profile", label: call === 0 ? "First Max" : "Second Max" })
+      if (call === 0) {
+        commitFile(spec.cwd, "one.txt")
+        writeFileSync(join(spec.cwd, "two.txt"), "half")
+        return new Promise((_resolve, reject) => ctx.signal.addEventListener("abort", () => reject(new AgentInterrupted(undefined, tokens(7))), { once: true }))
+      }
+      assert.equal(readFileSync(join(spec.cwd, "one.txt"), "utf8"), "one.txt\n")
+      assert.equal(readFileSync(join(spec.cwd, "two.txt"), "utf8"), "half")
+      commitFile(spec.cwd, "three.txt")
+      return { text: "finished", status: "completed", usage: tokens(5) }
+    } },
+  })
+  try {
+    assert.equal(await runBody(b, `return await agent("build it", { ${PINNED}, claudeFallback: "second", worktree: true })`), "finished")
+    assert.deepEqual(b.worker.calls.map((c) => c.claudeProfile), ["first", "second"])
+    assert.equal(b.worker.calls[0]!.prompt, "build it")
+    const prompt = b.worker.calls[1]!.prompt
+    assert.match(prompt, /time limit of 1\.5s/)
+    assert.match(prompt, /add one\.txt[\s\S]*omegacode: uncommitted changes left by agent 1/)
+    assert.match(prompt, /build it$/)
+    assert.equal(git("log", "--format=%s", "main..aw/run_test-1"), "add three.txt\nomegacode: uncommitted changes left by agent 1\nadd one.txt")
+    // Contained in the finished branch, so the safety ref is gone.
+    assert.equal(git("for-each-ref", "refs/omegacode/"), "")
+
+    const journal = readFileSync(join(b.home, "runs", "run_test", "journal.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as JournalEntry)
+    const handover = journal.find((e) => e.type === "handover")
+    assert.ok(handover?.type === "handover")
+    assert.equal(handover.reason, "time-limit")
+    assert.equal(handover.claudeProfileLabel, "First Max")
+    assert.equal(handover.usage.outputTokens, 7)
+    const result = [...Journal.load("run_test").results.values()][0]!
+    assert.equal(result.usage.outputTokens, 12)
+    assert.equal(result.claudeProfileLabel, "Second Max")
+    assert.equal(b.runtime.totalUsage.outputTokens, 12)
+    const logged = b.sink.events.flatMap((e) => e.type === "log" ? [e.message] : []).join("\n")
+    assert.match(logged, /handover 1: First Max stopped .*fallback account 1 of 1 takes over from/)
+    assert.match(logged, /Second Max took over/)
+    assert.match(readFileSync(agentTranscriptPath("run_test", 1), "utf8"), /"kind":"handover"/)
+  } finally {
+    b.cleanup()
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test("claudeFallback: only a limit switches accounts, and the last account's limit is the call's failure", async () => {
+  const outcomes: Record<string, () => Error> = {
+    task: () => new AgentError({ provider: "claude-code", code: "error_max_turns", message: "Reached maximum number of turns" }),
+    quota,
+  }
+  const b = build({ hooks: { run: async (spec) => { throw outcomes[spec.prompt.split("\n").at(-1)!]!() } } })
+  try {
+    await assert.rejects(runBody(b, `return await agent("task", { ${PINNED}, claudeFallback: ["second", "third"] })`), /maximum number of turns/)
+    assert.equal(b.worker.calls.length, 1)
+    await assert.rejects(runBody(b, `return await agent("quota", { ${PINNED}, claudeFallback: ["second", "third"], sandbox: "workspace-write" })`), /session limit/)
+    assert.deepEqual(b.worker.calls.slice(1).map((c) => c.claudeProfile), ["first", "second", "third"])
+    // No checkout of its own: the next worker is sent to the files, and nothing is committed for the user.
+    assert.match(b.worker.calls[2]!.prompt, /usage or rate limit[\s\S]*same directory/)
+    assert.equal(b.worker.calls[3]!.prompt.match(/You are taking over/g)?.length, 1)
+    const failed = b.sink.events.find((e) => e.type === "agent" && e.index === 2 && e.state === "failed")
+    assert.match(String(failed?.type === "agent" && failed.error), /every fallback account \(2\) has been used/)
+    assert.equal(b.runtime.totalUsage.outputTokens, 9)
+    for (const bad of [`{ ${PINNED}, claudeFallback: "first" }`, `{ ${PINNED}, claudeFallback: [""] }`, `{ provider: "claude-code", model: "opus", claudeFallback: "second" }`, `{ claudeFallback: "second" }`]) {
+      await assert.rejects(runBody(b, `return await agent("x", ${bad})`), (err: unknown) => err instanceof AgentError && err.code === "unsupported_option")
+    }
+  } finally { b.cleanup() }
+})
+
+test("claudeFallback: a resume after a switch carries on from the saved work, and rewritten commits stay on a ref", async () => {
+  const { repo, git } = handoverRepo()
+  const body = `return await agent("build it", { ${PINNED}, claudeFallback: "second", worktree: true })`
+  const ac = new AbortController()
+  const first = build({ ac, defaults: { cwd: repo }, hooks: { run: async (spec, _ctx, call) => {
+    commitFile(spec.cwd, call === 0 ? "one.txt" : "two.txt")
+    if (call === 0) throw quota()
+    ac.abort()
+    throw new AgentInterrupted()
+  } } })
+  let loaded: LoadedJournal
+  try {
+    await assert.rejects(runBody(first, body), AgentInterrupted)
+    loaded = Journal.load("run_test")
+  } finally { first.cleanup() }
+  const second = build({ loaded, defaults: { cwd: repo }, hooks: { run: async (spec) => {
+    assert.ok(existsSync(join(spec.cwd, "one.txt")) && existsSync(join(spec.cwd, "two.txt")))
+    execFileSync("git", ["reset", "-q", "--hard", "main"], { cwd: spec.cwd })
+    commitFile(spec.cwd, "other.txt")
+    return { text: "finished", status: "completed", usage: tokens(1) }
+  } } })
+  try {
+    assert.equal(await runBody(second, body), "finished")
+    // The whole list is available again, from the first account.
+    assert.equal(second.worker.calls[0]!.claudeProfile, "first")
+    assert.match(second.worker.calls[0]!.prompt, /the run ended before it finished[\s\S]*add one\.txt[\s\S]*add two\.txt/)
+    const kept = git("for-each-ref", "--format=%(refname)", "refs/omegacode/handover/").split("\n")
+    assert.equal(git("show", `${kept.at(-1)}:two.txt`), "two.txt")
+  } finally {
+    second.cleanup()
+    rmSync(repo, { recursive: true, force: true })
+  }
+})

@@ -2,7 +2,7 @@ import { existsSync } from "node:fs"
 import { readFile, readdir, stat } from "node:fs/promises"
 import { basename, join } from "node:path"
 import type { ProviderId } from "../dsl/types.js"
-import type { AgentState, RunErrorCode, WorkflowEvent } from "./events.js"
+import type { AgentState, Handover, RunErrorCode, WorkflowEvent } from "./events.js"
 import { dataRoot, runDir } from "./journal.js"
 
 export type AgentSnapshot = {
@@ -13,6 +13,8 @@ export type AgentSnapshot = {
   provider: ProviderId
   model?: string
   claudeProfileLabel?: string
+  /** The workers another account took over from, oldest first; the token counts include theirs. */
+  handovers?: Handover[]
   state: AgentState
   cached?: boolean
   durationMs?: number
@@ -182,7 +184,9 @@ export function foldSnapshot(runId: string, events: WorkflowEvent[], lastBeat?: 
           label: ev.label ?? prev?.label ?? "",
           provider: ev.provider ?? prev?.provider ?? "codex",
           model: ev.model ?? prev?.model,
-          claudeProfileLabel: ev.claudeProfileLabel ?? prev?.claudeProfileLabel,
+          // Until the account that takes over reports its name, the stopped one's must not stand for it.
+          claudeProfileLabel: ev.handover ? undefined : ev.claudeProfileLabel ?? prev?.claudeProfileLabel,
+          handovers: ev.handover ? [...(prev?.handovers ?? []), ev.handover] : prev?.handovers,
           state: ev.state,
           cached: ev.cached ?? prev?.cached,
           durationMs: ev.durationMs ?? prev?.durationMs,

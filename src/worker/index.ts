@@ -44,19 +44,23 @@ export class AgentError extends Error {
   readonly retryable: boolean
   /** Tokens the failed turn consumed, when the provider reported them — failed turns still bill. */
   readonly usage?: AgentUsage
-  constructor(args: { provider: ProviderId; code: string; message: string; retryable?: boolean; usage?: AgentUsage; cause?: unknown }) {
+  /** The account's own usage or rate limit stopped the turn, so another account could run it. */
+  readonly accountLimit: boolean
+  constructor(args: { provider: ProviderId; code: string; message: string; retryable?: boolean; usage?: AgentUsage; accountLimit?: boolean; cause?: unknown }) {
     super(args.message, args.cause === undefined ? undefined : { cause: args.cause })
     this.name = "AgentError"
     this.provider = args.provider
     this.code = args.code
     this.retryable = args.retryable ?? false
     this.usage = args.usage
+    this.accountLimit = args.accountLimit ?? false
   }
 }
 
 /** Raised when an agent turn was interrupted (Ctrl-C, cancel, stall-abort). */
 export class AgentInterrupted extends Error {
-  constructor(message = "agent interrupted") {
+  /** `usage`: what the stopped turn had consumed, when the worker knows. */
+  constructor(message = "agent interrupted", readonly usage?: AgentUsage) {
     super(message)
     this.name = "AgentInterrupted"
   }

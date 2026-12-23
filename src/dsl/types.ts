@@ -72,6 +72,11 @@ interface AgentOptsBase {
   grokAgent?: string
   /** Stable Subscription Picker profile id for this direct Claude call. */
   claudeProfile?: string
+  /**
+   * With claudeProfile: the profile id, or ordered ids, that take the call over when it hits its time
+   * limit or its account's usage or rate limit. Each starts from the work already done, with a full time limit.
+   */
+  claudeFallback?: string | string[]
   /** Codex child role that the root turn must prove it spawned successfully. */
   codexChildRole?: string
   /** Codex web-search mode sent through thread/start config. */

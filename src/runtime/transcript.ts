@@ -5,6 +5,7 @@
 
 import { join } from "node:path"
 import type { ProviderId } from "../dsl/types.js"
+import type { Handover } from "./events.js"
 import { JsonlWriter } from "./jsonl-writer.js"
 import { runDir } from "./journal.js"
 
@@ -14,6 +15,8 @@ export type ChatChunk =
   | { t: number; kind: "reasoning"; text: string }
   | { t: number; kind: "tool"; id?: string; name: string; input?: unknown }
   | { t: number; kind: "tool-result"; id?: string; name?: string; output?: string; isError?: boolean }
+  /** Another account took the call over here; `prompt` is what its worker was given. */
+  | { t: number; kind: "handover"; reason: Handover["reason"]; error: string; claudeProfileLabel?: string; prompt: string }
   | { t: number; kind: "status"; state: "running" | "done" | "failed"; error?: string; cached?: boolean }
 
 /** A ChatChunk without the `t` timestamp — distributive so each variant keeps its own fields. */

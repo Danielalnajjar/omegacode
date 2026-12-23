@@ -18,6 +18,7 @@ import type { ProviderId } from "../dsl/types.js"
 import { isThreadVm } from "../runtime/bb-origin.js"
 import { FileEventSink } from "../runtime/event-sink.js"
 import { ensureRunDir, runDir } from "../runtime/journal.js"
+import { BbOutage, isBbOutage, throughBbOutage } from "../worker/bb-outage.js"
 import { loadMachineTable, MachineError, type MachineEntry, type MachineSources } from "./machines.js"
 
 const exec = promisify(execFile)
@@ -167,7 +168,7 @@ export class Instaboxes {
 
   /** Write the attempt's record and start its reaper; returns the providers the VMs get. */
   private async resolveProject(signal: AbortSignal): Promise<string> {
-    const project = this.o.project ?? ((await bb(["status", "--json"], signal)) as { project?: { id?: string } })?.project?.id
+    const project = this.o.project ?? ((await bbWaiting(["status", "--json"], signal)) as { project?: { id?: string } })?.project?.id
     if (!project) throw new MachineError("instabox machines need a BB project: pass --instabox-project or run inside a BB project")
     return project
   }
@@ -189,7 +190,7 @@ export class Instaboxes {
     writeFileSync(input, JSON.stringify({ projectId: project, size }))
     let answer: { available?: boolean; reason?: string | null }
     try {
-      answer = (await bb(["plugin", "rpc", "call", "thread-vm", "availability", "--input-file", input, "--json"], signal)) as typeof answer
+      answer = (await bbWaiting(["plugin", "rpc", "call", "thread-vm", "availability", "--input-file", input, "--json"], signal)) as typeof answer
     } catch (err) {
       throw new MachineError(`cannot check that project ${project} can create size ${size} for ${names.join(", ")}: ${(err as Error).message}`)
     } finally {
@@ -221,7 +222,7 @@ export class Instaboxes {
     const until = Date.now() + READY_TIMEOUT_MS
     let hostId: string | undefined
     for (;;) {
-      const shown = (await bb(["thread", "show", threadId, "--json"], signal)) as ThreadShow
+      const shown = (await bbWaiting(["thread", "show", threadId, "--json"], signal)) as ThreadShow
       const env = shown.environment
       if (shown.thread?.archivedAt) throw new Error(`holder thread ${threadId} was archived`)
       if (env?.status === "error" || env?.status === "destroyed") throw new Error(`thread VM of ${threadId} is ${env.status}${env.statusMessage ? `: ${env.statusMessage}` : ""}`)
@@ -238,7 +239,7 @@ export class Instaboxes {
     // A live machine terminal keeps the VM's idle sweep from suspending it, until the reaper's
     // grace after the TTL so salvage after a TTL stop runs on an awake VM.
     const ttlSeconds = Math.max(1, Math.ceil((record.deadline + REAP_GRACE_MS - Date.now()) / 1000))
-    const terminal = (await bb(["terminal", "create", "--machine", hostId, "--title", `omegacode ${this.runId} keep-awake`, "--command", `sleep ${ttlSeconds}`, "--json"], signal)) as { id?: string; terminalId?: string }
+    const terminal = (await bbWaiting(["terminal", "create", "--machine", hostId, "--title", `omegacode ${this.runId} keep-awake`, "--command", `sleep ${ttlSeconds}`, "--json"], signal)) as { id?: string; terminalId?: string }
     const terminalId = terminal?.terminalId ?? terminal?.id
     if (!terminalId) throw new Error(`bb terminal create on ${hostId} returned no terminal id`)
     record.terminals[name] = terminalId
@@ -256,7 +257,7 @@ export class Instaboxes {
    */
   private async route(hostId: string, signal: AbortSignal): Promise<{ ssh: string; sshCommand: string[] }> {
     if (isThreadVm()) return { ssh: hostId, sshCommand: [process.execPath, ...process.execArgv, cliEntry(), "remote-relay"] }
-    const term = (await bb(["terminal", "run", "--machine", hostId, "--json", "--", "sh", "-c", "id -un && tailscale status --json --peers=false"], signal)) as { exitCode?: number; output?: string | null }
+    const term = (await bbWaiting(["terminal", "run", "--machine", hostId, "--json", "--", "sh", "-c", "id -un && tailscale status --json --peers=false"], signal)) as { exitCode?: number; output?: string | null }
     const output = String(term.output ?? "").replace(/\r/g, "").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").trim()
     const [user, ...rest] = output.split("\n")
     let dns: string | undefined
@@ -277,7 +278,7 @@ export class Instaboxes {
     const record = this.record!
     const threadId = record.threads[name]
     if (!threadId) return
-    await bb(["thread", "archive", threadId, "--json"], signal, 2 * 60_000)
+    await bbWaiting(["thread", "archive", threadId, "--json"], signal, 2 * 60_000)
     const until = Date.now() + GONE_TIMEOUT_MS
     for (;;) {
       // One failed read proves nothing either way: keep asking until the time is up.
@@ -384,11 +385,20 @@ async function bb(args: string[], signal?: AbortSignal, timeoutMs = 60_000): Pro
     ;({ stdout } = await exec(process.env.BB_CLI || "bb", args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, signal }))
   } catch (err) {
     const e = err as { stdout?: string; stderr?: string; message: string }
-    throw new Error(`\`bb ${args.slice(0, 2).join(" ")}\` failed: ${bbError(e.stdout) ?? (e.stderr?.trim() || e.message).split("\n")[0]}`)
+    const message = `\`bb ${args.slice(0, 2).join(" ")}\` failed: ${bbError(e.stdout) ?? (e.stderr?.trim() || e.message).split("\n")[0]}`
+    throw isBbOutage(e.stdout, e.stderr) ? new BbOutage(message) : new Error(message)
   }
   const failed = bbError(stdout)
   if (failed) throw new Error(`\`bb ${args.slice(0, 2).join(" ")}\` failed: ${failed}`)
   return JSON.parse(stdout)
+}
+
+/**
+ * A call that waits for BB to come back, for what a run needs while it creates a VM. Not for
+ * `thread spawn`: BB may have taken a spawn whose answer was lost, and a second one is a second VM.
+ */
+function bbWaiting(args: string[], signal: AbortSignal, timeoutMs?: number): Promise<unknown> {
+  return throughBbOutage(() => bb(args, signal, timeoutMs), signal)
 }
 
 /** BB's --json error shape: {"ok": false, "error": {code, message}}. */

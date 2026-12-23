@@ -6,6 +6,7 @@ import { readFileSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { DEFAULTS, type Effort, type ProviderId, type RunDefaults, type Sandbox } from "../dsl/types.js"
+import { BbOutage, isBbOutage, throughBbOutage } from "../worker/bb-outage.js"
 import { DefaultWorkerFactory } from "../worker/factory.js"
 import { MUSE_DEFAULT_STALL_TIMEOUT_MS } from "../worker/muse.js"
 import { clearSkipRequests, skipRequests } from "./skip.js"
@@ -301,7 +302,10 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       }, deadline - Date.now())
     }
     const created = await instaboxes.provision(names, sources, holder!, deadline, signal)
-    machines.extend(await planMachines(names, remoteTransport, sources, created))
+    // These VMs were just reached, so one that BB now lists as disconnected is cut off by a restart.
+    machines.extend(await throughBbOutage(() => planMachines(names, remoteTransport, sources, created).catch((err: unknown) => {
+      throw isBbOutage(undefined, errorMessage(err)) ? new BbOutage(errorMessage(err)) : err
+    }), signal))
   }
   // A resume creates each VM only when an agent that is not replayed from the journal needs it.
   const deferred = new Map<string, Promise<void>>()

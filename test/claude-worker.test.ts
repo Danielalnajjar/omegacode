@@ -13,6 +13,7 @@ import { ClaudeWorker, DEFAULT_CLAUDE_WORKER_ENV, type QueryFn } from "../src/wo
 import { ISOLATED_TOOLS } from "../src/worker/claude-isolation.ts"
 import { AgentError, AgentInterrupted, type WorkerContext, type WorkerProgress } from "../src/worker/index.ts"
 import type { AgentSpec } from "../src/dsl/types.ts"
+import { sandboxAvailable } from "../src/worker/read-only-shell.ts"
 import { MODELS } from "../src/dsl/models.ts"
 import { USAGE_LIMIT_ERROR_PREFIXES } from "@anthropic-ai/claude-agent-sdk"
 import type { Options, PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk"
@@ -98,14 +99,37 @@ test("canUseTool is wired into the SDK options and enforces the spec's sandbox +
   assert.equal((allowed as { updatedInput: unknown }).updatedInput, input) // input passed through untouched
 })
 
-test("canUseTool carries the spec's SANDBOX through (read-only denies writes, allows read Bash)", async () => {
+test("a read-only call confines every shell command and refuses tools ahead of any user permission rule", async () => {
   const calls: QueryCall[] = []
   const worker = new ClaudeWorker({ queryFn: scripted([resultMsg()], calls) })
-  await worker.runAgent(spec({ sandbox: "read-only" }), ctx())
-  const gate = calls[0]!.options.canUseTool as Gate
-  assert.equal((await gate("Bash", { command: "rm -rf x" })).behavior, "deny")
-  assert.equal((await gate("Bash", { command: "git log --oneline" })).behavior, "allow")
+  await worker.runAgent(spec({ sandbox: "read-only", claudeMcpTools: ["mcp__btca__ask"] }), ctx())
+  const { canUseTool, hooks, settings } = calls[0]!.options
+  const gate = canUseTool as Gate
+  for (const tool of ["Bash", "Monitor"]) {
+    const decision = await gate(tool, { command: "rm -rf x" })
+    // The command may run only inside the sandbox; a host without one refuses it.
+    if (decision.behavior === "allow") assert.match((decision as { updatedInput: { command: string } }).updatedInput.command, /bwrap --ro-bind|sandbox-exec/)
+    else assert.equal(sandboxAvailable(), false)
+  }
   assert.equal((await gate("Write", { file_path: "/work/repo/x" })).behavior, "deny")
+  assert.deepEqual((settings as { permissions: unknown }).permissions, { ask: ["Bash", "Monitor"] })
+  const hook = hooks!.PreToolUse![0]!.hooks[0]!
+  const decide = async (tool_name: string) => {
+    const out = await hook({ hook_event_name: "PreToolUse", tool_name, tool_input: {} } as never, undefined, { signal: new AbortController().signal })
+    return (out as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision
+  }
+  assert.equal(await decide("Bash"), "ask")
+  assert.equal(await decide("Write"), "deny")
+  assert.equal(await decide("mcp__executor__execute"), "deny")
+  assert.equal(await decide("mcp__btca__ask"), undefined)
+  assert.equal(await decide("Read"), undefined)
+})
+
+test("a call that is not read-only gets no read-only hook or ask rule", async () => {
+  const calls: QueryCall[] = []
+  await new ClaudeWorker({ queryFn: scripted([resultMsg()], calls) }).runAgent(spec({ sandbox: "workspace-write" }), ctx())
+  assert.equal(calls[0]!.options.hooks, undefined)
+  assert.deepEqual(calls[0]!.options.settings, { autoMemoryEnabled: false })
 })
 
 // ===========================================================================

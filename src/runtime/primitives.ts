@@ -407,6 +407,7 @@ export class Runtime {
       // as given so the check below rejects it rather than spreading a string into letters.
       codexMcpServers: Array.isArray(opts?.codexMcpServers) ? [...opts.codexMcpServers] : opts?.codexMcpServers,
       codexPlugins: Array.isArray(opts?.codexPlugins) ? [...opts.codexPlugins] : opts?.codexPlugins,
+      claudeMcpTools: Array.isArray(opts?.claudeMcpTools) ? [...opts.claudeMcpTools] : opts?.claudeMcpTools,
       codexPermissions: opts?.codexPermissions,
     }
     if (spec.codexPermissions !== undefined) {
@@ -429,7 +430,7 @@ export class Runtime {
     checkSpecEnum("codexExecutionProfile", spec.codexExecutionProfile)
     checkSpecEnum("museExecutionProfile", spec.museExecutionProfile)
     checkSpecEnum("codexWebSearch", spec.codexWebSearch)
-    for (const [field, values] of [["codexMcpServers", spec.codexMcpServers], ["codexPlugins", spec.codexPlugins]] as const) {
+    for (const [field, values] of [["codexMcpServers", spec.codexMcpServers], ["codexPlugins", spec.codexPlugins], ["claudeMcpTools", spec.claudeMcpTools]] as const) {
       if (values !== undefined && (!Array.isArray(values) || values.some((value) => typeof value !== "string" || value.length === 0))) {
         throw new AgentError({ provider: spec.provider, code: "unsupported_option", message: `${field} must be an array of non-empty names` })
       }
@@ -478,6 +479,15 @@ export class Runtime {
     }
     if (spec.claudeProfile !== undefined && spec.provider !== "claude-code") {
       throw new AgentError({ provider: spec.provider, code: "unsupported_option", message: "claudeProfile is claude-code-only; omit it or use the claude-code provider" })
+    }
+    if (spec.claudeMcpTools !== undefined) {
+      if (spec.provider !== "claude-code" || spec.sandbox !== "read-only") {
+        throw new AgentError({ provider: spec.provider, code: "unsupported_option", message: "claudeMcpTools applies to read-only claude-code agents; other Claude agents reach every MCP tool their account has" })
+      }
+      const pattern = spec.claudeMcpTools.find((name) => !/^mcp__[A-Za-z0-9_.-]+__[A-Za-z0-9_.-]+$/.test(name))
+      if (pattern !== undefined) {
+        throw new AgentError({ provider: spec.provider, code: "unsupported_option", message: `claudeMcpTools takes exact tool names such as mcp__executor__search, not "${pattern}"` })
+      }
     }
     if (
       spec.provider !== "codex"

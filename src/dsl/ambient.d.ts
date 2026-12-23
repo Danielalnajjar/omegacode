@@ -58,6 +58,8 @@ declare global {
     /** With claudeProfile: the profile id, or ordered ids, that take the call over when it hits its
      *  time limit or its account's usage or rate limit, starting from the work already done. */
     claudeFallback?: string | string[]
+    /** Exact MCP tool names (`mcp__<server>__<tool>`) a read-only Claude agent may call; without it, none. */
+    claudeMcpTools?: string[]
     /** Codex child role that the root turn must prove it spawned successfully. */
     codexChildRole?: string
     /** Codex web-search mode sent through thread/start config. */

@@ -839,6 +839,24 @@ test("agent() validates Codex tool opt-ins before any worker runs", async () => 
   }
 })
 
+test("claudeMcpTools takes exact tool names on a read-only Claude call", async () => {
+  const b = build()
+  try {
+    const claude = `provider: "claude-code", model: "claude-fable-5"`
+    await assert.rejects(runBody(b, `return await agent("x", { claudeMcpTools: ["mcp__btca__ask"] })`), /claudeMcpTools applies to read-only claude-code agents/)
+    await assert.rejects(runBody(b, `return await agent("x", { ${claude}, sandbox: "workspace-write", claudeMcpTools: ["mcp__btca__ask"] })`), /claudeMcpTools applies to read-only claude-code agents/)
+    await assert.rejects(runBody(b, `return await agent("x", { ${claude}, claudeMcpTools: "mcp__btca__ask" })`), /claudeMcpTools must be an array of non-empty names/)
+    for (const name of ["mcp__btca__*", "mcp__btca", "Bash"]) {
+      await assert.rejects(runBody(b, `return await agent("x", { ${claude}, claudeMcpTools: ["${name}"] })`), /claudeMcpTools takes exact tool names/)
+    }
+    assert.equal(b.worker.calls.length, 0)
+    await runBody(b, `return await agent("x", { ${claude}, claudeMcpTools: ["mcp__btca__ask"] })`)
+    assert.deepEqual([...b.worker.calls.at(-1)!.claudeMcpTools!], ["mcp__btca__ask"])
+  } finally {
+    b.cleanup()
+  }
+})
+
 test("H14: agent() rejects invalid provider/sandbox/effort/approval/serviceTier/profile values at spec resolution", async () => {
   // Workflow bodies are untyped JS: an unvalidated `sandbox: "readonly"` (typo for "read-only")
   // falls off the worker policy switches and is treated as writable — read-only silently bypassed.

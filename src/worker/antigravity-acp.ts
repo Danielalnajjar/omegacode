@@ -15,7 +15,8 @@ import {
   type AgyProfile,
   type AntigravityUsageResult,
 } from "./antigravity-profiles.js"
-import { bashWriteOutsideCwd, isReadOnlyBash, withinCwd } from "./claude.js"
+import { bashWriteOutsideCwd, withinCwd } from "./claude.js"
+import { isReadOnlyBash } from "./plain-command.js"
 import { encodeNotification, encodeResult, type JsonRpcId } from "./codex-protocol.js"
 import { AgentError, AgentInterrupted, type Worker, type WorkerContext } from "./index.js"
 import { JsonRpcResponseError, JsonRpcStdioClient, StdioTransportError } from "./jsonrpc-stdio.js"

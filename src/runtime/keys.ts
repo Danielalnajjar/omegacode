@@ -73,6 +73,7 @@ export interface KeyedFields {
   codexNetworkAccess: boolean | null
   codexMcpServers?: readonly string[]
   codexPlugins?: readonly string[]
+  claudeMcpTools?: readonly string[]
   worktree: unknown
 }
 
@@ -95,6 +96,7 @@ export function keyedSpec(spec: KeyedSpecInput, worktree: unknown): KeyedFields 
     codexWebSearch: spec.codexWebSearch ?? null,
     codexNetworkAccess: spec.codexNetworkAccess ?? null,
     ...(spec.codexMcpServers !== undefined ? { codexMcpServers: spec.codexMcpServers } : {}),
+    ...(spec.claudeMcpTools !== undefined ? { claudeMcpTools: spec.claudeMcpTools } : {}),
     ...(spec.codexPlugins !== undefined ? { codexPlugins: spec.codexPlugins } : {}),
     ...(spec.codexPermissions !== undefined ? { codexPermissions: spec.codexPermissions } : {}),
     ...(spec.museExecutionProfile !== undefined ? { museExecutionProfile: spec.museExecutionProfile } : {}),
@@ -121,6 +123,7 @@ export interface KeyedSpecInput {
   codexNetworkAccess?: boolean
   codexMcpServers?: readonly string[]
   codexPlugins?: readonly string[]
+  claudeMcpTools?: readonly string[]
   codexPermissions?: string
   museExecutionProfile?: string
 }

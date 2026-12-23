@@ -42,6 +42,7 @@ export class RemoteReplyError extends Error {
   readonly code: string
   readonly retryable: boolean
   readonly usage?: AgentUsage
+  readonly accountLimit: boolean
   readonly interrupted: boolean
   constructor(line: Extract<ReplyLine, { t: "error" }>) {
     super(line.message)
@@ -49,6 +50,7 @@ export class RemoteReplyError extends Error {
     this.code = line.code
     this.retryable = line.retryable === true
     this.usage = line.usage
+    this.accountLimit = line.accountLimit === true
     this.interrupted = line.interrupted === true
   }
 }

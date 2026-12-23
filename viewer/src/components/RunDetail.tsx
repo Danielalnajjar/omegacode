@@ -76,6 +76,17 @@ function AgentRow({
           {agent.cached && <span className="shrink-0 text-[11px] text-subtle-foreground italic">(cached)</span>}
         </span>
         {meta.length > 0 && <span className="block truncate font-mono text-[11px] text-subtle-foreground">{meta.join(" · ")}</span>}
+        {agent.handovers?.map((h, i) => (
+          <span key={i} className="block font-mono text-[11px] break-words text-subtle-foreground">
+            ↪ {[
+              `taken over from ${h.claudeProfileLabel ?? "another account"}`,
+              h.reason === "time-limit" ? "time limit" : "account limit",
+              h.usage.inputTokens + h.usage.outputTokens ? `${fmtTokens(h.usage.inputTokens + h.usage.outputTokens)} tok` : null,
+              fmtDuration(h.durationMs),
+              fmtCost(h.usage.costUsd),
+            ].filter(Boolean).join(" · ")}
+          </span>
+        ))}
         {agent.state === "failed" && agent.error && (
           <span className="mt-0.5 block font-mono text-[11px] break-words text-destructive">└ {agent.error}</span>
         )}

@@ -88,15 +88,24 @@ function toClaudeEffort(effort: Effort): ClaudeEffort {
   return effort
 }
 
+/** The account's own allowance or rate limit is what the error reports, not a 429 some tool or service of the task got. */
+function accountLimitText(text: string): boolean {
+  return USAGE_LIMIT_ERROR_PREFIXES.some((prefix) => text.includes(prefix)) || /rate_limit_error|API Error[^\n]*(?:\b429\b|rate[_ -]limit)/i.test(text)
+}
+
+/** A turn or budget cap: it belongs to the call, whatever the account's allowance says. */
+const CALL_CAP = /error_max_|maximum number of turns|max(?:imum)? (?:turns|budget)|budget.*(?:exceeded|reached)/i
+
 // SDK 0.3.237 sdk.mjs:118 wraps result failures and process exits in plain Errors.
 // Unknown exceptions are terminal: replaying a paid, mutating turn requires positive
 // evidence of a transient failure, not merely the absence of a known terminal one.
-function claudeFailure(code: string, message: string, usage?: AgentUsage, completed = false): AgentError {
+function claudeFailure(code: string, message: string, usage?: AgentUsage, completed = false, rejected = false): AgentError {
   const text = `${code}: ${message}`
   const usageLimited = USAGE_LIMIT_ERROR_PREFIXES.some((prefix) => text.includes(prefix))
-  const terminal = usageLimited || /error_max_|maximum number of turns|max(?:imum)? (?:turns|budget)|budget.*(?:exceeded|reached)|quota|credits|billing|subscription|usage limit|resets? at|authentication|account_on_hold|agent(?: type)?\b.*(?:not found|unknown|unrecognized|does not exist|failed to (?:load|resolve))/i.test(text)
+  const terminal = usageLimited || CALL_CAP.test(text) || /quota|credits|billing|subscription|usage limit|resets? at|authentication|account_on_hold|agent(?: type)?\b.*(?:not found|unknown|unrecognized|does not exist|failed to (?:load|resolve))/i.test(text)
   const transient = /\b(?:429|529|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN)\b|overload|rate[_ -]limit|connection error|socket (?:hang|hung) up|request timed out/i.test(text)
-  return new AgentError({ provider: "claude-code", code, message, retryable: !completed && !terminal && transient, usage })
+  const accountLimit = !completed && !CALL_CAP.test(text) && (rejected || accountLimitText(text))
+  return new AgentError({ provider: "claude-code", code, message, retryable: !completed && !terminal && transient, usage, accountLimit })
 }
 
 export const DEFAULT_CLAUDE_WORKER_ENV = {
@@ -230,6 +239,8 @@ export class ClaudeWorker implements Worker {
     let terminalResult: Extract<SDKMessage, { type: "result" }> | undefined
     let assistantDiagnostic: string | undefined
     let subscriptionRejected = false
+    /** Rejected with no paid overage to carry the turn on, or refused outright. */
+    let allowanceEnded = false
     let stalledError: AgentError | undefined
     let stream: AsyncIterator<SDKMessage> | undefined
     let streamCompleted = false
@@ -305,6 +316,7 @@ export class ClaudeWorker implements Worker {
           }
         } else if (message.type === "rate_limit_event") {
           subscriptionRejected = message.rate_limit_info.status === "rejected"
+          allowanceEnded = subscriptionRejected && message.rate_limit_info.isUsingOverage !== true
         } else if (message.type === "assistant") {
           const m = message.message as { id?: unknown; usage?: unknown; content?: unknown }
           // Subagent (Task) messages relay through the same stream with parent_tool_use_id set —
@@ -328,6 +340,7 @@ export class ClaudeWorker implements Worker {
             if (topLevel) {
               const diagnostics = blocks.flatMap(block => block.type === "text" && typeof block.text === "string" ? [block.text] : [])
               assistantDiagnostic = [message.error, ...diagnostics].join(": ")
+              if (message.error === "rate_limit") allowanceEnded = true
             }
             continue
           }
@@ -383,12 +396,12 @@ export class ClaudeWorker implements Worker {
         // Free-form agents have no completion marker (partial text from a truncated stream must
         // not pass as an answer), so without the StructuredOutput evidence the error stays hard.
         const detail = assistantDiagnostic ? `: ${assistantDiagnostic}` : ""
-        throw new AgentError({ provider: "claude-code", code: "no_result", message: `claude query ended without a result${detail}${usageIsPartial ? "; usage is a token lower bound; cost unknown" : ""}`, usage: observedUsage })
+        throw new AgentError({ provider: "claude-code", code: "no_result", message: `claude query ended without a result${detail}${usageIsPartial ? "; usage is a token lower bound; cost unknown" : ""}`, usage: observedUsage, accountLimit: allowanceEnded || accountLimitText(detail) })
       }
       const usage = usageFromResult(lastResult)
       if (lastResult.subtype !== "success" || lastResult.is_error) {
         const detail = lastResult.subtype === "success" ? lastResult.result : lastResult.errors?.join("; ") ?? ""
-        throw claudeFailure(lastResult.subtype, `${subscriptionRejected ? "subscription allowance exhausted; " : ""}claude result: ${lastResult.subtype}: ${detail || assistantDiagnostic || ""}`, usage)
+        throw claudeFailure(lastResult.subtype, `${subscriptionRejected ? "subscription allowance exhausted; " : ""}claude result: ${lastResult.subtype}: ${detail || assistantDiagnostic || ""}`, usage, false, allowanceEnded)
       }
       return {
         text: lastResult.result,
@@ -403,7 +416,7 @@ export class ClaudeWorker implements Worker {
         abort.abort()
         try { void Promise.resolve(stream.return?.()).catch(() => {}) } catch { /* best effort */ }
       }
-      if (ctx.signal.aborted) throw new AgentInterrupted()
+      if (ctx.signal.aborted) throw new AgentInterrupted(undefined, observedUsage)
       if (stalledError) throw stalledError
       if (err instanceof AgentError || err instanceof AgentInterrupted) throw err
       const detail = err instanceof Error ? err.message : String(err)
@@ -416,6 +429,7 @@ export class ClaudeWorker implements Worker {
         `${subscriptionRejected ? "subscription allowance exhausted; " : ""}${resultDetail}${detail}${usageDetail}`,
         observedUsage,
         primaryResult?.subtype === "success" && !primaryResult.is_error,
+        allowanceEnded,
       )
     } finally {
       ctx.signal.removeEventListener("abort", onAbort)

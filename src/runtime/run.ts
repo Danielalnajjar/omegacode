@@ -2,7 +2,7 @@
 // run the sandbox, write the result. One process per run (foreground or detached by the CLI).
 
 import { createHash, randomBytes } from "node:crypto"
-import { readFileSync, writeFileSync } from "node:fs"
+import { readFileSync, statSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { DEFAULTS, type Effort, type ProviderId, type RunDefaults, type Sandbox } from "../dsl/types.js"
@@ -29,12 +29,12 @@ import { checkProviderModelPair, checkSpecEnum, Runtime, type StartCriticalAgent
 import { compileWorkflowBody, parseWorkflow } from "./sandbox.js"
 import { TerminalRenderer } from "./progress.js"
 import { runInSandbox } from "./sandbox.js"
-import { countAgentStates, isValidRunId, type AgentCounts } from "./run-store.js"
+import { countAgentStates, isValidRunId, STALE_MS, type AgentCounts } from "./run-store.js"
 import { resolveRunModes } from "./run-modes.js"
 import { answersHello, BUILD_WAIT_MS, planMachines } from "../remote/agent.js"
 import { sshTransport, type RemoteTransport } from "../remote/client.js"
 import { defaultMachineSources, MachineError, type MachinePlan, type MachineSources, type RemoteMachine } from "../remote/machines.js"
-import { INSTABOX_SIZES, instaboxNames, Instaboxes, instaboxSizes, isInstaboxName, type HolderRoute, type InstaboxOptions, type InstaboxSize } from "../remote/instabox.js"
+import { alive, INSTABOX_SIZES, instaboxNames, Instaboxes, instaboxSizes, isInstaboxName, type HolderRoute, type InstaboxOptions, type InstaboxSize } from "../remote/instabox.js"
 import { launchProblem, readLocalPlace, threadTemplate, type LocalPlace } from "./launchability.js"
 
 const LOST_GRACE_MS = 60_000
@@ -112,6 +112,17 @@ const SKIP_POLL_MS = 1000
 /** Over 3x the slowest observed healthy generation's first provider event (75s). */
 const STARTUP_STALL_MS = 5 * 60_000
 const CRITICAL_STARTUP_FAILURE = "Startup blocked: no start-critical agent reached authenticated provider work."
+
+/** The other live process that beats this heartbeat file, if any. */
+function beatingPid(heartbeatFile: string): number | undefined {
+  try {
+    const pid = Number(readFileSync(heartbeatFile, "utf8"))
+    const beating = Date.now() - statSync(heartbeatFile).mtimeMs <= STALE_MS
+    return beating && Number.isInteger(pid) && pid > 0 && pid !== process.pid && alive(pid) ? pid : undefined
+  } catch {
+    return undefined
+  }
+}
 
 export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   if (opts.runId && opts.resumeRunId) throw new Error("runId and resumeRunId are mutually exclusive")
@@ -251,14 +262,20 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   // terminal cannot — those leave the run stuck at "started". The viewer and CLI treat
   // a "started" run with a stale heartbeat as dead, instead of a perpetual spinner.
   const heartbeatFile = join(runDir(runId), ".heartbeat")
-  let errorCode: RunErrorCode | undefined
-  const beat = (): void => {
-    const now = Date.now()
+  const stillRunningPid = opts.resumeRunId === undefined ? undefined : beatingPid(heartbeatFile)
+  /** While the earlier attempt lives, the file stays its own, so a further resume still finds it. */
+  const markBeat = (content: string): void => {
+    if (stillRunningPid !== undefined && alive(stillRunningPid)) return
     try {
-      writeFileSync(heartbeatFile, String(now))
+      writeFileSync(heartbeatFile, content)
     } catch {
       // best effort — never let heartbeat failure break a run
     }
+  }
+  let errorCode: RunErrorCode | undefined
+  const beat = (): void => {
+    const now = Date.now()
+    markBeat(String(process.pid))
     if (ac.signal.aborted) return
     let criticalStartupActive = false
     if (!sawCriticalProgress) {
@@ -403,7 +420,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     return recovery
   }
   const runtime = new Runtime({
-    gate, runId, defaults, factory, journal, loaded, events, args: opts.args, seed, baseTimeMs, signal: ac.signal, declaredPhases: parsed.meta.phases,
+    gate, runId, defaults, factory, journal, loaded, stillRunningPid, events, args: opts.args, seed, baseTimeMs, signal: ac.signal, declaredPhases: parsed.meta.phases,
     observeStartCriticalAgent: opts.resumeRunId === undefined ? (agent) => {
       startCriticalAgents.add(agent)
       // A workflow can catch individual failures; the engine still owns required startup.
@@ -502,6 +519,8 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       process.stderr.write(`omegacode: ${problem}\n`)
       events.emit({ type: "log", message: problem })
     }
+    // The run is over, though this process may live on.
+    markBeat("")
     process.removeListener("SIGINT", onSig)
     process.removeListener("SIGTERM", onSig)
     opts.signal?.removeEventListener("abort", onSig)

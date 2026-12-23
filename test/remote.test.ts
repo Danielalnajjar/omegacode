@@ -12,7 +12,7 @@ import { PassThrough } from "node:stream"
 import { fileURLToPath } from "node:url"
 import { runWorkflow } from "../src/runtime/run.ts"
 import { loadRunStatus } from "../src/runtime/run-store.ts"
-import { Journal } from "../src/runtime/journal.ts"
+import { Journal, runDir } from "../src/runtime/journal.ts"
 import { MachineError, resolveMachines, type LiveMachine, type MachineSources, type RemoteMachine } from "../src/remote/machines.ts"
 import { planMachines, RemoteWorker } from "../src/remote/agent.ts"
 import { remoteCall, type RemoteTransport } from "../src/remote/client.ts"
@@ -31,6 +31,7 @@ const TABLE = {
   machines: [
     { hostId: "host_local", label: "Local Box", shortLabel: "Here", providers: ["codex", "claude-code"], ssh: "me@here" },
     { hostId: "host_far", label: "Far Machine", shortLabel: "Far", providers: ["codex"], ssh: "me@far" },
+    { hostId: "host_claude", label: "Claude Machine", shortLabel: "Claude", providers: ["claude-code"], ssh: "me@claude" },
     { hostId: "host_off", label: "Offline One", shortLabel: "Off", ssh: "me@off" },
     { hostId: "host_nossh", label: "No SSH", shortLabel: "Box" },
   ],
@@ -39,6 +40,7 @@ const TABLE = {
 const LIVE: LiveMachine[] = [
   { id: "host_local", name: "Local Box", status: "connected" },
   { id: "host_far", name: "Far Machine (BB)", status: "connected" },
+  { id: "host_claude", name: "Claude Machine", status: "connected" },
   { id: "host_off", name: "Offline One", status: "disconnected" },
   { id: "host_nossh", name: "No SSH", status: "connected" },
 ]
@@ -566,6 +568,62 @@ test("an agent timeout stops the remote turn and still collects", async () => {
     const failed = events(out.runId).find((e) => e.type === "agent" && e.state === "failed")
     assert.match(String(failed?.error), /exceeded wall-clock limit/)
     assert.deepEqual(readdirSync(join(f.farHome, "remote", "worktrees")), [])
+  })
+})
+
+for (const how of ["", ":quota"]) {
+  test(`claudeFallback on a machine: ${how ? "a usage limit" : "a time limit"} hands the commit and the uncommitted file to the next account`, async () => {
+    await withFixture(async (f) => {
+      const file = workflow(f, `return await agent("handover:x.txt${how}", { machine: "Claude", worktree: "feat/x", provider: "claude-code", model: "opus", claudeProfile: "first", claudeFallback: ["second"] })`, `["Claude"]`)
+      const out = await runWorkflow({ file, quiet: true, overrides: { cwd: f.repo, agentTimeoutMs: how ? 60_000 : 6000 }, machineSources: f.sources, remoteTransport: f.transport })
+      assert.equal(out.status, "completed", out.error)
+      assert.equal(git(f.repo, ["log", "--format=%s", "main..feat/x"]), "add second-x.txt\nomegacode: uncommitted changes left by agent 1\nadd x.txt")
+      assert.equal(git(f.repo, ["show", "feat/x:dirty-x.txt"]), "half")
+      assert.match(git(f.repo, ["show", "feat/x:second-x.txt"]), /add x\.txt[\s\S]*uncommitted changes/)
+      assert.equal(git(f.repo, ["for-each-ref", "refs/omegacode/"]), "")
+      assert.deepEqual(readdirSync(join(f.farHome, "remote", "worktrees")), [])
+      // The stopped worker's usage crosses the connection too.
+      const status = await loadRunStatus(out.runId)
+      assert.equal(status?.agents[0]?.handovers?.length, 1)
+      assert.equal(status?.agents[0]?.handovers?.[0]?.usage.outputTokens, how ? 3 : 7)
+      assert.equal(status?.agents[0]?.outputTokens, how ? 8 : 12)
+    })
+  })
+}
+
+test("claudeFallback on a machine: no account takes over when the stopped worker's work did not arrive", async () => {
+  await withFixture(async (f) => {
+    let collects = 0
+    const transport = localTransport(() => f.farHome, (command, child) => { if (command === "collect" && collects++ === 0) cutReply(child, intoFirstSegment) })
+    const file = workflow(f, `return await agent("handover:x.txt:quota", { machine: "Claude", worktree: "feat/x", provider: "claude-code", model: "opus", claudeProfile: "first", claudeFallback: "second" })`, `["Claude"]`)
+    const out = await runWorkflow({ file, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: transport })
+    assert.equal(out.status, "failed")
+    assert.equal((await loadRunStatus(out.runId))?.agents[0]?.handovers, undefined)
+    assert.equal(git(f.repo, ["show", "feat/x:dirty-x.txt"]), "half")
+  })
+})
+
+test("claudeFallback on a machine: a resume starts from the work the failed call left", async () => {
+  await withFixture(async (f) => {
+    // The second account's worker is told it takes over, so it finishes only when it is not given a limit.
+    const file = workflow(f, `return await agent("handover:x.txt:quota", { machine: "Claude", provider: "claude-code", model: "opus", claudeProfile: "first", claudeFallback: "second" })`, `["Claude"]`)
+    const opts = { file, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, signinChecks: false }
+    let runs = 0
+    const cutSecond = localTransport(() => f.farHome, (command, child) => { if (command === "run" && ++runs === 2) child.kill("SIGKILL") })
+    const failed = await runWorkflow({ ...opts, remoteTransport: cutSecond })
+    assert.equal(failed.status, "failed")
+    assert.equal(git(f.repo, ["show", `aw/${failed.runId}-1:dirty-x.txt`]), "half")
+    // While another process beats the run's heartbeat, every resume is refused and leaves the file to it.
+    const heartbeat = join(runDir(failed.runId), ".heartbeat")
+    writeFileSync(heartbeat, String(process.ppid))
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.match(String((await runWorkflow({ ...opts, resumeRunId: failed.runId, remoteTransport: f.transport })).error), /still running in process/)
+    }
+    assert.equal(readFileSync(heartbeat, "utf8"), String(process.ppid))
+    rmSync(heartbeat)
+    const resumed = await runWorkflow({ ...opts, resumeRunId: failed.runId, remoteTransport: f.transport })
+    assert.equal(resumed.status, "completed", resumed.error)
+    assert.equal(git(f.repo, ["log", "--format=%s", `main..aw/${failed.runId}-1`]), "add second-x.txt\nomegacode: uncommitted changes left by agent 1\nadd x.txt")
   })
 })
 

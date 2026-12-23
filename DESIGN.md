@@ -263,7 +263,7 @@ and typechecking. Schemas are **JSON Schema** (the portable default that maps st
 only the levels its backend does not support), cwd?, sandbox?:
 "read-only"|"workspace-write"|"danger-full-access", approval?: "never"|"on-request", instructions?,
 schema?: JSONSchema, worktree?: boolean | string, key?: string, maxTurns?: number, serviceTier?:
-string, claudeAgent?: string, claudeProfile?: string, codexChildRole?: string, codexWebSearch?:
+string, claudeAgent?: string, claudeProfile?: string, claudeFallback?: string | string[], codexChildRole?: string, codexWebSearch?:
 "disabled"|"cached"|"live", codexNetworkAccess?: boolean }`.
 - `provider` selects the backend for this call; default = `--provider` → `meta.defaultProvider` →
   built-in (`codex`). `provider` and `model` are **both-or-neither** at every specification site
@@ -278,6 +278,11 @@ string, claudeAgent?: string, claudeProfile?: string, codexChildRole?: string, c
 - `claudeAgent` is Claude-only and loads that user-level SDK agent without project/local settings.
   `claudeProfile` is Claude-only, selects a Subscription Picker stable profile ID for a new call, and
   is mutually exclusive with `claudeAgent` because user agents are loaded from the selected home.
+  `claudeFallback` names the profiles that take the call over on `agent_timeout` or an
+  `AgentError.accountLimit` failure: one `agent()` call, one checkout and one journal key, with a new
+  worker, time limit and prompt per account. The key leaves it out, like `machine`, because it says who
+  may run the call, not what it asks. `events.jsonl` gets a `handover` record per switch, and the journal's `result`
+  entry's usage covers every worker.
   `codexChildRole`, `codexWebSearch`, and `codexNetworkAccess` are Codex-only; child-role construction
   is accepted only from exact provider-owned parent, role, and completed-turn metadata, never from
   prompt/result text. Every Codex `thread/start` also pins `features.context_management=false` so
@@ -564,7 +569,9 @@ prefix* — a changed key re-runs that call and everything after it; it can neve
 not the journal; the journal stores the agent's return value + the `worktreeBranch` ref. On resume a
 completed worktree agent replays its return value and points at the existing branch — it is **not**
 re-run and its edits are **not** re-applied (they're already committed on the branch). A worktree agent
-that was *in-flight* at kill time has no journal entry, so it re-runs into a fresh worktree.
+that was *in-flight* at kill time has no journal entry, so it re-runs into a fresh worktree. The exception is a call with
+`claudeFallback`: it reopens the worktree it left, or starts from its newest
+`refs/omegacode/handover/<runId>-<index>/<n>`, and is told what is there.
 
 **In-flight on crash.** An agent with a `started` but no `result` entry is re-run on resume — its
 orphaned provider session (Codex thread or Claude `query()`) is abandoned, not reattached (v1) —

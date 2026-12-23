@@ -158,6 +158,9 @@ function matches(entry: MachineEntry, name: string): boolean {
  * machine, the RemoteMachine for a validated other machine, and throws for anything undeclared.
  */
 export class MachinePlan {
+  /** Names whose own machine could not be had, and the name whose machine they use. */
+  private readonly standIns = new Map<string, string>()
+
   constructor(
     private readonly byName: Map<string, RemoteMachine | "local">,
   ) {}
@@ -167,7 +170,7 @@ export class MachinePlan {
   }
 
   resolve(name: string): RemoteMachine | "local" {
-    const found = this.byName.get(name.trim().toLowerCase())
+    const found = this.byName.get(this.standInFor(name.trim().toLowerCase()))
     if (found === undefined) {
       const declared = [...this.byName.keys()]
       throw new MachineError(
@@ -180,6 +183,22 @@ export class MachinePlan {
   /** Add machines validated after the run started (instabox VMs). */
   extend(other: MachinePlan): void {
     for (const [name, machine] of other.byName) this.byName.set(name, machine)
+  }
+
+  /** The name whose machine takes this name's agents: itself, or the end of its chain of stand-ins. */
+  private standInFor(name: string): string {
+    for (let to = this.standIns.get(name); to !== undefined; to = this.standIns.get(name)) name = to
+    return name
+  }
+
+  /** How many other names' agents `name`'s machine takes. */
+  standsInFor(name: string): number {
+    return [...this.standIns.keys()].filter((other) => this.standInFor(other) === name).length
+  }
+
+  /** Let `to`'s machine take the agents that name `name`. */
+  standIn(name: string, to: string): void {
+    this.standIns.set(name, to)
   }
 
   remotes(): RemoteMachine[] {

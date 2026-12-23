@@ -7,6 +7,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { CLAUDE_PROFILE_AUTH_CONFLICTS, assertNoClaudeProfileAuthConflict, pickClaudeProfile, prepareClaudeProfile, resolveClaudeProfile } from "../src/worker/claude-profile.ts"
 import { AgentError, AgentInterrupted } from "../src/worker/index.ts"
+import { signinFailure } from "../src/runtime/preflight.ts"
 import type { AgentSpec } from "../src/dsl/types.ts"
 
 const spec: AgentSpec = { prompt: "x", provider: "claude-code", cwd: "/tmp", sandbox: "read-only", approval: "never", claudeProfile: "profile-a" }
@@ -256,6 +257,40 @@ test("resolver bounds output and waits for abort cleanup", async () => {
     setTimeout(() => ac.abort(), 25)
     await assert.rejects(pending, (error: unknown) => error instanceof AgentInterrupted)
   })
+})
+
+test("a BB restart is waited out, and one that outlasts the wait is not a sign-in failure", async () => {
+  const root = mkdtempSync(join(tmpdir(), "omega-profile-outage-"))
+  const fixture = join(root, "bb.cjs")
+  const asked = join(root, "asked")
+  // The first answer of each kind is what `bb` printed while a server restarted; the next one is good.
+  writeFileSync(fixture, `const fs = require("node:fs"); fs.appendFileSync(${JSON.stringify(asked)}, "x");
+if (fs.readFileSync(${JSON.stringify(asked)}, "utf8").length === 1) {
+  if (process.env.OUTAGE_JSON) process.stdout.write(process.env.OUTAGE_JSON);
+  process.stderr.write(process.env.OUTAGE_TEXT + "\\n"); process.exit(1);
+}
+process.stdout.write(JSON.stringify({ profileId: "hub", label: "Hub", configDir: "/profiles/hub", claudeCodeExecutable: "/launchers/hub" }));`)
+  const exec = ((_file: string, args: string[], options: object, callback: unknown) =>
+    execFile(process.execPath, [fixture, ...args], options as never, callback as never)) as typeof execFile
+  const signal = new AbortController().signal
+  try {
+    process.env.OUTAGE_TEXT = "The selected machine is disconnected. Reconnect it and try again."
+    assert.equal((await resolveClaudeProfile("hub", signal, exec)).configDir, "/profiles/hub")
+    assert.equal(readFileSync(asked, "utf8").length, 2)
+
+    rmSync(asked)
+    await assert.rejects(resolveClaudeProfile("hub", signal, exec, 0), (error: unknown) =>
+      error instanceof AgentError && error.code === "bb_disconnected" && /machine is disconnected/.test(error.message) && !signinFailure(error))
+
+    rmSync(asked)
+    process.env.OUTAGE_TEXT = "error: unknown command 'subscription'"
+    process.env.OUTAGE_JSON = JSON.stringify({ ok: false, error: { code: "unknown_command", message: "unknown command 'subscription'" } })
+    assert.equal(await pickClaudeProfile(signal, exec), "hub")
+  } finally {
+    delete process.env.OUTAGE_TEXT
+    delete process.env.OUTAGE_JSON
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test("resolver retries a timed-out command for the same profile and fails after three timeouts", async () => {

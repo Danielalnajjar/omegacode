@@ -1,5 +1,6 @@
 import { execFile, type ExecFileException } from "node:child_process"
 import type { AgentSpec } from "../dsl/types.js"
+import { BB_OUTAGE_WAIT_MS, BbOutage, isBbOutage, throughBbOutage } from "./bb-outage.js"
 import { AgentError, AgentInterrupted } from "./index.js"
 
 export const CLAUDE_PROFILE_AUTH_CONFLICTS = {
@@ -55,9 +56,19 @@ function bbFailure(error: ExecFileException, stderr: string): string {
 const RESOLVER_TIMEOUT_MS = 10_000
 const RESOLVER_RETRY_DELAYS_MS = [1_000, 2_000]
 
-// A loaded host can push `bb subscription resolve-omega` past its timeout, so only a timeout is
-// retried; every other failure is terminal. A retry asks for the same profile, never another one.
-export async function resolveClaudeProfile(profileId: string, signal: AbortSignal, runExecFile: typeof execFile = execFile): Promise<OmegaProfile> {
+// A loaded host can push `bb subscription resolve-omega` past its timeout, and a BB restart cuts the
+// machine off for a while, so only those two are retried; every other failure is terminal. A retry
+// asks for the same profile, never another one.
+export function resolveClaudeProfile(profileId: string, signal: AbortSignal, runExecFile: typeof execFile = execFile, outageWaitMs = BB_OUTAGE_WAIT_MS): Promise<OmegaProfile> {
+  return throughBbOutage(() => resolveClaudeProfileThroughTimeouts(profileId, signal, runExecFile), signal, outageWaitMs).catch(rethrowOutage)
+}
+
+/** An outage is no verdict on the account, so its code is not one the sign-in check stops a run for. */
+function rethrowOutage(error: unknown): never {
+  throw error instanceof BbOutage ? new AgentError({ provider: "claude-code", code: "bb_disconnected", message: `Cannot look up the Claude profile: ${error.message}` }) : error
+}
+
+async function resolveClaudeProfileThroughTimeouts(profileId: string, signal: AbortSignal, runExecFile: typeof execFile): Promise<OmegaProfile> {
   for (const delayMs of RESOLVER_RETRY_DELAYS_MS) {
     try {
       return await resolveClaudeProfileOnce(profileId, signal, runExecFile)
@@ -93,6 +104,7 @@ function resolveClaudeProfileOnce(profileId: string, signal: AbortSignal, runExe
       if (!callbackDone || !closeDone || !outcome) return
       if (signal.aborted || outcome.error?.code === "ABORT_ERR") return reject(new AgentInterrupted())
       if (outcome.error?.killed && outcome.error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return reject(new ResolverTimeout())
+      if (outcome.error && isBbOutage(outcome.stdout, outcome.stderr)) return reject(new BbOutage(bbFailure(outcome.error, outcome.stderr)))
       if (outcome.error) {
         const cause = outcome.error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "resolver output exceeded its limit" : `resolver command failed: ${bbFailure(outcome.error, outcome.stderr)}`
         return reject(unavailable(cause))
@@ -135,7 +147,11 @@ export type ClaudeProfilePicker = (signal: AbortSignal) => Promise<string | null
  * Subscription Picker's choice of a Claude profile for an agent that names none, or null on a host without `bb`,
  * where the agent keeps the host's own Claude login.
  */
-export function pickClaudeProfile(signal: AbortSignal, runExecFile: typeof execFile = execFile): Promise<string | null> {
+export function pickClaudeProfile(signal: AbortSignal, runExecFile: typeof execFile = execFile, outageWaitMs = BB_OUTAGE_WAIT_MS): Promise<string | null> {
+  return throughBbOutage(() => pickClaudeProfileOnce(signal, runExecFile), signal, outageWaitMs).catch(rethrowOutage)
+}
+
+function pickClaudeProfileOnce(signal: AbortSignal, runExecFile: typeof execFile): Promise<string | null> {
   return new Promise((resolve, reject) => {
     try {
       runExecFile("bb", ["subscription", "resolve-omega", "--auto", "--job", "opus", "--json"], {
@@ -143,6 +159,7 @@ export function pickClaudeProfile(signal: AbortSignal, runExecFile: typeof execF
       }, (error, stdout, stderr) => {
         if (signal.aborted || error?.code === "ABORT_ERR") return reject(new AgentInterrupted())
         if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return resolve(null)
+        if (error && !error.killed && isBbOutage(stdout, stderr)) return reject(new BbOutage(bbFailure(error, stderr)))
         if (error) return reject(unavailable(error.killed ? "the picker timed out" : `the picker failed: ${bbFailure(error, stderr)}`))
         try {
           const profileId: unknown = (JSON.parse(stdout) as Record<string, unknown>).profileId

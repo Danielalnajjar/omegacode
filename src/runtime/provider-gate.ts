@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import type { AgentSpec } from "../dsl/types.js"
+import { BbOutage, isBbOutage, throughBbOutage } from "../worker/bb-outage.js"
 import { AgentError, AgentInterrupted } from "../worker/index.js"
 
 // null means standalone. An empty thread list means managed but unattributable.
@@ -46,7 +47,9 @@ async function eligibility(threadId: string, originCrewIds: string[], route: Rou
     }), { mode: 0o600 })
     const { stdout } = await exec(process.env.BB_CLI || "bb",
       ["plugin", "rpc", "call", "crew", "providerEligibility", "--input-file", file, "--json"],
-      { signal, timeout: 10_000, maxBuffer: 64 * 1024 })
+      { signal, timeout: 10_000, maxBuffer: 64 * 1024 }).catch((err: { stdout?: string; stderr?: string }) => {
+        throw isBbOutage(err.stdout, err.stderr) ? new BbOutage(err.stderr?.trim().split("\n")[0]) : err
+      })
     const reply = JSON.parse(stdout)
     if (!ids(reply?.crewIds) || !originCrewIds.every(id => reply.crewIds.includes(id))
       || typeof reply.allowed !== "boolean"
@@ -93,11 +96,13 @@ export class ProviderGate {
         // A parallel response can add a scope while this RPC is outstanding.
         // An allow must cover the full union at handoff, not an older subset.
         do {
-          reply = await eligibility(threadId, this.origin.crewIds, route, signal)
+          const ask = () => eligibility(threadId, this.origin!.crewIds, route, signal)
+          // Only a governed route needs the answer to start.
+          reply = await (governed ? throughBbOutage(ask, signal) : ask())
         } while (reply.allowed && !this.origin.crewIds.every(id => reply.crewIds.includes(id)))
-      } catch {
+      } catch (err) {
         if (signal.aborted) throw new AgentInterrupted()
-        if (governed) throw hold(route, "Crew providerEligibility unavailable or invalid")
+        if (governed) throw hold(route, `Crew providerEligibility unavailable or invalid${err instanceof BbOutage ? `: ${err.message}` : ""}`)
         continue
       }
       this.carry(reply.crewIds)

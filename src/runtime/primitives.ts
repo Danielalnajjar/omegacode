@@ -37,7 +37,7 @@ import type { EventSink, Handover } from "./events.js"
 import { AgentTranscript } from "./transcript.js"
 import { fmtDur } from "./progress.js"
 import { Semaphore } from "./semaphore.js"
-import { createWorktree, earlierCommitsNote, findGitRoot, HandoverRefs, handoverPrompt, headOf, resumeWorktree, snapshot, SNAPSHOT_SUBJECT, stopProcessesIn, teardownWorktree, type Worktree } from "./worktree.js"
+import { contains, createWorktree, earlierCommitsNote, findGitRoot, HandoverRefs, handoverPrompt, headOf, resumeWorktree, snapshot, SNAPSHOT_SUBJECT, stopProcessesIn, teardownWorktree, unmergedTip, type Worktree } from "./worktree.js"
 import { progressRef, RemoteCheckout, remoteSignin, RemoteWorker, type CollectResult } from "../remote/agent.js"
 import { RemoteConnectionError, type RemoteTransport } from "../remote/client.js"
 import { MachineError, MachinePlan, providerUnavailable, type RemoteMachine } from "../remote/machines.js"
@@ -1400,6 +1400,12 @@ export class Runtime {
     const saved = new HandoverRefs(gitRoot, this.o.runId, index)
     let checkout: RemoteCheckout
     try {
+      let start = await saved.latest(progressRef(this.o.runId, index))
+      const tip = await unmergedTip(gitRoot, branch)
+      if (!continues && start && tip && !(await contains(gitRoot, start, tip))) {
+        this.log(`agent ${index}: ${branch} has commits that an earlier attempt's work lacks, so it starts from the branch; that work is kept at ${await saved.keep(start)}`)
+        start = tip
+      }
       checkout = await RemoteCheckout.prepare({
         machine,
         transport: this.o.remote!.transport,
@@ -1409,8 +1415,8 @@ export class Runtime {
         branch,
         branches,
         ...(continues ? { continues } : {}),
-        ...(keepWork ? { keep: (head) => saved.keep(head) } : {}),
-        start: await saved.latest(progressRef(this.o.runId, index)),
+        ...(keepWork ? { keep: async (head) => void await saved.keep(head) } : {}),
+        start,
         lock: (fn) => this.worktreeMutex.run(fn),
       }, signal)
     } catch (err) {

@@ -350,6 +350,23 @@ test("a remote agent given an existing branch adds to its commits instead of rep
   })
 })
 
+test("a resumed remote agent keeps commits its branch gained meanwhile, and its earlier attempt's saved work", async () => {
+  await withFixture(async (f) => {
+    const commit = (parent: string, message: string) => git(f.repo, ["commit-tree", "-p", parent, "-m", message, "HEAD^{tree}"])
+    const file = workflow(f, `return await parallel([() => agent("commit:more.txt", { machine: "Far", worktree: "feat/moved" })])`)
+    const opts = { file, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources }
+    const failed = await runWorkflow({ ...opts, remoteTransport: localTransport(() => f.farHome, (command, child) => { if (command === "run") child.kill("SIGKILL") }) })
+    assert.deepEqual(failed.result, [null])
+    const sent = commit("HEAD", "sent by the first attempt")
+    git(f.repo, ["update-ref", `refs/omegacode/progress/${failed.runId}-1`, sent])
+    git(f.repo, ["update-ref", "refs/heads/feat/moved", commit("HEAD", "added meanwhile")])
+    const resumed = await runWorkflow({ ...opts, resumeRunId: failed.runId, remoteTransport: f.transport })
+    assert.deepEqual(resumed.result, ["did commit:more.txt"], resumed.error)
+    assert.equal(git(f.repo, ["log", "--format=%s", "HEAD..feat/moved"]), "add more.txt\nadded meanwhile")
+    assert.equal(git(f.repo, ["rev-parse", `refs/omegacode/handover/${failed.runId}-1/1`]), sent)
+  })
+})
+
 test("a second agent on the same machine transfers only the missing history", async () => {
   await withFixture(async (f) => {
     const file = workflow(f, `return await agent("nothing", { machine: "Far" })`)

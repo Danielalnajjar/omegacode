@@ -207,7 +207,7 @@ export function headOf(path: string, ref = "HEAD"): Promise<string> {
   return git(path, ["rev-parse", "--verify", "-q", ref])
 }
 
-function contains(cwd: string, head: string, commit: string): Promise<boolean> {
+export function contains(cwd: string, head: string, commit: string): Promise<boolean> {
   return git(cwd, ["merge-base", "--is-ancestor", commit, head]).then(() => true, () => false)
 }
 
@@ -229,10 +229,13 @@ export class HandoverRefs {
     }).sort((a, b) => a.n - b.n)
   }
 
-  async keep(head: string): Promise<void> {
-    const kept = await this.list()
-    if (kept.at(-1)?.head === head) return
-    await git(this.gitRoot, ["update-ref", `${this.prefix}${(kept.at(-1)?.n ?? 0) + 1}`, head])
+  /** Returns the ref that holds `head`. */
+  async keep(head: string): Promise<string> {
+    const last = (await this.list()).at(-1)
+    if (last?.head === head) return last.ref
+    const ref = `${this.prefix}${(last?.n ?? 0) + 1}`
+    await git(this.gitRoot, ["update-ref", ref, head])
+    return ref
   }
 
   /** The newest saved work, preferring `newer`, a ref that exists only while a later worker's commits are unpublished. */

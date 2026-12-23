@@ -115,7 +115,7 @@ test("plain reads are judged on their exact arguments", () => {
   for (const command of [
     "git diff HEAD~1 -- 'src/a b.ts'", "git show HEAD:src/a.ts | head -20", "git grep -n \"foo|bar\" -- '*.ts'", "rg -n 'a; b > c' src", "rg --pretty x",
     "fd -e tsx", "find . -name '*.ts' -not -path './x/*' -print0", "cat src/app/[id]/page.tsx", "sort -t, -k2,2nr f", "git remote -v", "git log --oneline --stat",
-    "grep x f &>/dev/null || echo none", "git show HEAD@{1}", "gh run list -w ci.yml", "gh api graphql -f query='query($o: String!) { viewer { login } }'",
+    "grep x f &>/dev/null || echo none", "git show HEAD@{1}", "git log @{u}..HEAD", "gh run list -w ci.yml", "gh api graphql -f query='query($o: String!) { viewer { login } }'",
   ]) assert.equal(isReadOnlyBash(command), true, command)
   for (const command of [
     "find . '-delete'", "find . \"-exec\" rm {} +", "find . -del\\ete", "fd . -x rm {}", "fd --exec-batch rm", "fd -Hx rm", "git 'push'", "git pu\"sh\"", "git remote add x y",

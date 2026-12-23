@@ -28,7 +28,10 @@ export function parsePlainCommand(command: string): PlainCommand | undefined {
   const endWord = () => {
     if (!word) return
     // A shell expands {a,b} and {1..3} even when part of the word is quoted.
-    if (brace >= 0 && (word.text.includes(",", brace) || word.text.includes("..", brace))) return false
+    if (brace >= 0) {
+      const inner = word.text.slice(brace, word.text.lastIndexOf("}") + 1)
+      if (inner.includes(",") || inner.includes("..")) return false
+    }
     if (tilde) {
       if (!bare || !/^~(?:\/|$)/.test(word.text)) return false
       word.text = homedir() + word.text.slice(1)

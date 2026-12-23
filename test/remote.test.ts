@@ -210,6 +210,19 @@ test("a machine running a different OmegaCode build is refused", async () => {
   })
 })
 
+test("a new VM still on its image's build is waited for, and refused with that reason when it never changes", async () => {
+  await withFixture(async (f) => {
+    let hellos = 0
+    const refreshing: RemoteTransport = (machine, command) => ++hellos > 1 ? f.transport(machine, command) : spawn(process.execPath, ["-e", `console.log(JSON.stringify({ ocr: 1, t: "done", value: { protocol: 1, version: "0.0.6", build: "0000000000000000", platform: "linux", hostId: "host_far" } }))`], { stdio: ["pipe", "pipe", "pipe"] }) as ReturnType<RemoteTransport>
+    const signal = new AbortController().signal
+    await assert.rejects(planMachines(["Far"], refreshing, f.sources, [], { waitMs: 0, signal }), /different OmegaCode build .*waited 0 minutes for its own refresh/)
+    hellos = 0
+    const plan = await planMachines(["Far"], refreshing, f.sources, [], { waitMs: 60_000, signal })
+    assert.equal(plan.remotes().length, 1)
+    assert.equal(hellos, 2)
+  })
+})
+
 test("a machine refuses an agent option it does not understand rather than run without it", async () => {
   await withFixture(async (f) => {
     const machine: RemoteMachine = { hostId: "host_far", label: "Far Machine", ssh: "me@far" }

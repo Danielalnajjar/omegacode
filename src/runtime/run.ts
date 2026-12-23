@@ -31,7 +31,7 @@ import { TerminalRenderer } from "./progress.js"
 import { runInSandbox } from "./sandbox.js"
 import { countAgentStates, isValidRunId, type AgentCounts } from "./run-store.js"
 import { resolveRunModes } from "./run-modes.js"
-import { answersHello, planMachines } from "../remote/agent.js"
+import { answersHello, BUILD_WAIT_MS, planMachines } from "../remote/agent.js"
 import { sshTransport, type RemoteTransport } from "../remote/client.js"
 import { defaultMachineSources, MachineError, type MachinePlan, type MachineSources, type RemoteMachine } from "../remote/machines.js"
 import { instaboxNames, Instaboxes, instaboxSizes, isInstaboxName, type HolderRoute, type InstaboxOptions, type InstaboxSize } from "../remote/instabox.js"
@@ -303,7 +303,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     }
     const created = await instaboxes.provision(names, sources, holder!, deadline, signal)
     // These VMs were just reached, so one that BB now lists as disconnected is cut off by a restart.
-    machines.extend(await throughBbOutage(() => planMachines(names, remoteTransport, sources, created).catch((err: unknown) => {
+    machines.extend(await throughBbOutage(() => planMachines(names, remoteTransport, sources, created, { waitMs: BUILD_WAIT_MS, signal }).catch((err: unknown) => {
       throw isBbOutage(undefined, errorMessage(err)) ? new BbOutage(errorMessage(err)) : err
     }), signal))
   }

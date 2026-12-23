@@ -127,6 +127,7 @@ function build(opts: {
     declaredPhases: opts.declaredPhases,
     machines: opts.machines,
     stillRunningPid: opts.stillRunningPid,
+    stopWaits: { graceMs: 200, limitMs: 1000 },
   })
   return {
     runtime,

@@ -179,6 +179,8 @@ export interface RuntimeOpts {
   loaded: LoadedJournal
   /** On resume: the process in which the run's earlier attempt still runs, if it does. */
   stillRunningPid?: number
+  /** Test seam: shorter waits for a worker stopped for a handover. */
+  stopWaits?: { graceMs: number; limitMs: number }
   events: EventSink
   args: unknown
   seed: number
@@ -1014,6 +1016,7 @@ export class Runtime {
             }
           }
         }
+        const stopLimitMs = this.o.stopWaits?.limitMs ?? WORKER_STOP_MS
         /** Stop the current worker, counting what it reports as it stops. False: its turn has not ended. */
         const stopWorker = async (err: AgentError): Promise<boolean> => {
           deadline.clear()
@@ -1031,7 +1034,7 @@ export class Runtime {
           })
           const waiting = new AbortController()
           try {
-            return await withinDeadline(Promise.race([ended, delay(WORKER_STOP_MS, false, { signal: waiting.signal }).catch(() => false)]))
+            return await withinDeadline(Promise.race([ended, delay(stopLimitMs, false, { signal: waiting.signal }).catch(() => false)]))
           } finally {
             waiting.abort()
           }
@@ -1039,7 +1042,7 @@ export class Runtime {
         /** Save the stopped worker's work and give the call to the next account. */
         const handOver = async (reason: Handover["reason"], err: AgentError, durationMs: number) => {
           // As for a skip; a remote collection waits for the worker's processes itself.
-          if (working && !machine) await withinDeadline(delay(SKIP_STOP_MS, undefined, { signal: deadline.signal }).catch(() => {}))
+          if (working && !machine) await withinDeadline(delay(this.o.stopWaits?.graceMs ?? SKIP_STOP_MS, undefined, { signal: deadline.signal }).catch(() => {}))
           if (settingUp) await withinDeadline(settingUp)
           const head = await saveWork().catch((failure: Error) => {
             if (deadline.signal.aborted) throw failure
@@ -1093,7 +1096,7 @@ export class Runtime {
               throw err
             }
             if (!ended && !machine) {
-              this.log(`[${label}] no other account takes over: the stopped worker had not ended after ${fmtDur(WORKER_STOP_MS)} and may still change files`)
+              this.log(`[${label}] no other account takes over: the stopped worker had not ended after ${fmtDur(stopLimitMs)} and may still change files`)
               throw err
             }
             await handOver(reason, err as AgentError, ranMs)

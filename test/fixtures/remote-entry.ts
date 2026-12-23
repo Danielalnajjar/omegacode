@@ -6,7 +6,7 @@
 //   dirty:<file>       write <file> and leave it uncommitted
 //   hang               wait until aborted
 //   resumable:<file>   commit <file> and hang; in a checkout that has it, commit second-<file> and finish
-//   handover:<file>    commit <file>, leave dirty-<file> uncommitted, then hang (with ":quota", hit the usage
+//   handover:<file>    commit <file>, leave dirty-<file> uncommitted and a command running, then hang (with ":quota", hit the usage
 //                      limit); told it takes over from an earlier worker, commit second-<file> and finish
 //   fail-retryable     fail with a retryable provider error
 //   (anything else)    answer with text; structured output when a schema is given
@@ -15,8 +15,8 @@
 // Each run appends its prompt to $OMEGACODE_HOME/calls.log, a sign-in check "<provider> Reply with
 // OK" to signin.log. `hello` reports $FIXTURE_HOST_ID.
 
-import { execFileSync } from "node:child_process"
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { execFileSync, spawn } from "node:child_process"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { remoteMain } from "../../src/remote/helper.ts"
 import { AgentError, AgentInterrupted, type Worker, type WorkerFactory } from "../../src/worker/index.ts"
@@ -52,6 +52,8 @@ const worker: Worker = {
       git(["add", "."])
       git(["commit", "-q", "-m", `add second-${arg}`])
     } else if (verb === "handover" && takesOver) {
+      const left = Number(readFileSync(join(process.env.OMEGACODE_HOME!, "left.pid"), "utf8"))
+      if (await Promise.resolve().then(() => process.kill(left, 0)).catch(() => false)) throw new Error("the stopped worker's command still runs")
       writeFileSync(join(spec.cwd, `second-${arg}`), spec.prompt)
       git(["add", `second-${arg}`])
       git(["commit", "-q", "-m", `add second-${arg}`])
@@ -60,6 +62,10 @@ const worker: Worker = {
       git(["add", arg!])
       git(["commit", "-q", "-m", `add ${arg}`])
       writeFileSync(join(spec.cwd, `dirty-${arg}`), "half\n")
+      // In a session of its own, as Claude's commands are, so it outlives the runner's process group.
+      const left = spawn("sleep", ["300"], { cwd: spec.cwd, detached: true, stdio: "ignore" })
+      left.unref()
+      writeFileSync(join(process.env.OMEGACODE_HOME!, "left.pid"), String(left.pid))
       if (how === "quota") throw new AgentError({ provider: spec.provider, code: "success", message: "You've hit your session limit", accountLimit: true, usage: { ...emptyUsage(), outputTokens: 3 } })
       await new Promise<void>((resolve) => ctx.signal.addEventListener("abort", () => resolve(), { once: true }))
       throw new AgentInterrupted(undefined, { ...emptyUsage(), outputTokens: 7 })

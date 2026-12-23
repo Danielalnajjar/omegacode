@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawn, type ChildProcess } from "node:child_process"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Runtime } from "../src/runtime/primitives.ts"
@@ -1532,6 +1532,7 @@ const quota = () => new AgentError({ provider: "claude-code", code: "success", m
 
 test("claudeFallback: a timed-out worker's commit and uncommitted file reach the next account, and both are counted", async () => {
   const { repo, git } = handoverRepo()
+  let left: ChildProcess | undefined
   const b = build({
     defaults: { cwd: repo, agentTimeoutMs: 1500 },
     hooks: { run: async (spec, ctx, call) => {
@@ -1539,10 +1540,13 @@ test("claudeFallback: a timed-out worker's commit and uncommitted file reach the
       if (call === 0) {
         commitFile(spec.cwd, "one.txt")
         writeFileSync(join(spec.cwd, "two.txt"), "half")
+        // A command in a session of its own, as Claude's are, outlives the worker.
+        left = spawn("sleep", ["300"], { cwd: spec.cwd, detached: true, stdio: "ignore" })
         return new Promise((_resolve, reject) => ctx.signal.addEventListener("abort", () => reject(new AgentInterrupted(undefined, tokens(7))), { once: true }))
       }
       assert.equal(readFileSync(join(spec.cwd, "one.txt"), "utf8"), "one.txt\n")
       assert.equal(readFileSync(join(spec.cwd, "two.txt"), "utf8"), "half")
+      assert.equal(left?.signalCode, "SIGKILL")
       commitFile(spec.cwd, "three.txt")
       return { text: "finished", status: "completed", usage: tokens(5) }
     } },

@@ -10,8 +10,9 @@
 //     doubt and never force-delete on an undetected state.
 
 import { execFile } from "node:child_process"
-import { existsSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs"
-import { join } from "node:path"
+import { existsSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync } from "node:fs"
+import { join, sep } from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
 import { promisify } from "node:util"
 
 const exec = promisify(execFile)
@@ -121,6 +122,62 @@ async function pruneStaleWorktree(gitRoot: string, path: string): Promise<void> 
       // best-effort; the add below will surface a clear error if it truly can't proceed
     }
     await git(gitRoot, ["worktree", "prune"]).catch(() => {})
+  }
+}
+
+/** Processes working in `dir` with no terminal of their own; a person's shell there has one. */
+async function backgroundProcessesIn(dir: string): Promise<number[]> {
+  const root = realpathSync(dir)
+  const inside = (cwd: string) => cwd === root || cwd.startsWith(root + sep)
+  const pids: string[] = []
+  if (process.platform === "linux") {
+    for (const pid of readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
+      try {
+        if (inside(readlinkSync(`/proc/${pid}/cwd`))) pids.push(pid)
+      } catch {
+        // gone, or another user's
+      }
+    }
+  } else {
+    // lsof exits 1 when it could not read some process, and still lists the others.
+    const { stdout } = await exec("/usr/sbin/lsof", ["-w", "-d", "cwd", "-Fpn"], { maxBuffer: 64 * 1024 * 1024 }).catch((err: { code?: unknown; stdout?: string }) => {
+      if (err.code === 1 && err.stdout) return { stdout: err.stdout }
+      throw err
+    })
+    let pid = ""
+    for (const line of stdout.split("\n")) {
+      if (line.startsWith("p")) pid = line.slice(1)
+      else if (line.startsWith("n") && inside(line.slice(1))) pids.push(pid)
+    }
+  }
+  const others = pids.filter((pid) => Number(pid) !== process.pid)
+  if (others.length === 0) return []
+  // ps exits 1 when all of them have ended meanwhile.
+  const { stdout } = await exec("ps", ["-o", "pid=,tty=", "-p", others.join(",")]).catch((err: { code?: unknown }) => {
+    if (err.code === 1) return { stdout: "" }
+    throw err
+  })
+  return stdout.split("\n").map((line) => line.trim().split(/\s+/)).filter(([, tty]) => tty?.startsWith("?")).map(([pid]) => Number(pid))
+}
+
+/**
+ * End what a stopped worker left running in its checkout. Claude starts each shell command in a session
+ * of its own, so one can outlive the worker and its process group and go on writing.
+ */
+export async function stopProcessesIn(dir: string): Promise<void> {
+  const until = Date.now() + 5_000
+  for (;;) {
+    const pids = await backgroundProcessesIn(dir)
+    if (pids.length === 0) return
+    if (Date.now() >= until) throw new Error(`processes ${pids.join(", ")} still run in ${dir}`)
+    for (const pid of pids) {
+      try {
+        process.kill(pid, "SIGKILL")
+      } catch {
+        // gone since; one that cannot be killed is still listed next time
+      }
+    }
+    await delay(100)
   }
 }
 

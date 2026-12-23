@@ -321,20 +321,20 @@ export class RemoteCheckout {
    * is held here on `progressRef`, while the branch stays unpublished and the checkout stays in use.
    */
   async checkpoint(signal: AbortSignal): Promise<string> {
-    const { head, bundle } = await this.fetchWork(signal)
+    const { head, bundle } = await this.fetchWork(signal, true)
     if (bundle) await this.a.lock(() => this.receiveHead(bundle, head, this.progressRef))
     this.received = head
     return head
   }
 
   /** Stop the agent's processes, snapshot its checkout and read its head, with a bundle when it is past `base`. */
-  private async fetchWork(signal: AbortSignal): Promise<{ head: string; bundle?: { bytes: Buffer; ref: string } }> {
+  private async fetchWork(signal: AbortSignal, continues = false): Promise<{ head: string; bundle?: { bytes: Buffer; ref: string } }> {
     let bundle: Buffer | undefined
     const reply = (await remoteCall({
       machine: this.a.machine,
       transport: this.a.transport,
       command: "collect",
-      request: { repoKey: this.repoKey, name: this.name, base: this.base, index: this.a.index },
+      request: { repoKey: this.repoKey, name: this.name, base: this.base, index: this.a.index, ...(continues ? { continues } : {}) },
       signal,
       timeoutMs: TRANSFER_TIMEOUT_MS,
       abortGraceMs: 0,

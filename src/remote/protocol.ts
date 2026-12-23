@@ -61,7 +61,8 @@ export interface SigninRequest {
   claudeModel?: string
 }
 
-export interface CollectRequest { repoKey: string; name: string; base: string; index: number }
+/** `continues`: another worker goes on in this checkout, so nothing may be left running in it. */
+export interface CollectRequest { repoKey: string; name: string; base: string; index: number; continues?: boolean }
 /** `changed` replies are preceded by a `bytes` line carrying a bundle of `ref` minus the base. */
 export interface CollectReply { changed: boolean; head?: string; ref?: string; snapshot?: boolean }
 
@@ -85,7 +86,7 @@ export const REQUEST_KEYS: Record<RemoteCommand, readonly string[]> = {
   have: ["repoKey", "root"],
   prepare: ["repoKey", "name", "base", "generation", "branches", "payloadBytes", "payloadSha256"],
   run: ["origin", "spec", "name", "fake", "claudeModel", "timeoutMs"],
-  collect: ["repoKey", "name", "base", "index"],
+  collect: ["repoKey", "name", "base", "index", "continues"],
   cleanup: ["repoKey", "name"],
   signin: ["origin", "route", "fake", "claudeModel"],
 } satisfies { [C in RemoteCommand]: readonly (keyof RequestOf<C> & string)[] }

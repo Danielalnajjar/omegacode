@@ -37,7 +37,7 @@ import type { EventSink, Handover } from "./events.js"
 import { AgentTranscript } from "./transcript.js"
 import { fmtDur } from "./progress.js"
 import { Semaphore } from "./semaphore.js"
-import { createWorktree, findGitRoot, HandoverRefs, handoverPrompt, headOf, resumeWorktree, snapshot, SNAPSHOT_SUBJECT, teardownWorktree, type Worktree } from "./worktree.js"
+import { createWorktree, findGitRoot, HandoverRefs, handoverPrompt, headOf, resumeWorktree, snapshot, SNAPSHOT_SUBJECT, stopProcessesIn, teardownWorktree, type Worktree } from "./worktree.js"
 import { progressRef, RemoteCheckout, remoteSignin, RemoteWorker, type CollectResult } from "../remote/agent.js"
 import { RemoteConnectionError, type RemoteTransport } from "../remote/client.js"
 import { MachineError, MachinePlan, providerUnavailable, type RemoteMachine } from "../remote/machines.js"
@@ -949,6 +949,7 @@ export class Runtime {
           } else if (lost) {
             head = lost.received ?? lost.base
           } else if (worktree) {
+            await stopProcessesIn(worktree.path)
             await snapshot(worktree.path, `${SNAPSHOT_SUBJECT} left by agent ${index}`)
             head = await headOf(worktree.path)
           }
@@ -1037,7 +1038,7 @@ export class Runtime {
         }
         /** Save the stopped worker's work and give the call to the next account. */
         const handOver = async (reason: Handover["reason"], err: AgentError, durationMs: number) => {
-          // A remote collection stops the worker's processes itself; here they get the time to end.
+          // As for a skip; a remote collection waits for the worker's processes itself.
           if (working && !machine) await withinDeadline(delay(SKIP_STOP_MS, undefined, { signal: deadline.signal }).catch(() => {}))
           if (settingUp) await withinDeadline(settingUp)
           const head = await saveWork().catch((failure: Error) => {

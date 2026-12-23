@@ -39,7 +39,7 @@ import {
   type SigninRequest,
 } from "./protocol.js"
 import { signinCall } from "../runtime/preflight.js"
-import { snapshot, SNAPSHOT_SUBJECT } from "../runtime/worktree.js"
+import { snapshot, SNAPSHOT_SUBJECT, stopProcessesIn } from "../runtime/worktree.js"
 
 const exec = promisify(execFile)
 
@@ -486,6 +486,7 @@ async function collect(req: CollectRequest, send: (line: ReplyBody, bytes?: Buff
     if (!existsSync(path)) throw new HelperError("worktree_missing", `remote worktree ${path} does not exist`)
     renewLease(name)
     await stopRecordedRun(name)
+    if (req.continues) await stopProcessesIn(path)
     const snapshotted = await snapshot(path, `${SNAPSHOT_SUBJECT} left by agent ${req.index}`, git)
     const head = await git(path, ["rev-parse", "HEAD"])
     const ahead = await git(path, ["rev-list", "--count", `${base}..${head}`])

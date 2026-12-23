@@ -8,6 +8,7 @@ import { createHash, randomBytes } from "node:crypto"
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { hostname, tmpdir } from "node:os"
 import { basename, join, resolve } from "node:path"
+import { setTimeout as sleep } from "node:timers/promises"
 import { promisify } from "node:util"
 import type { AgentResult, AgentSpec, ProviderId } from "../dsl/types.js"
 import { AgentError, AgentInterrupted, type PreparedAgentCall, type Worker, type WorkerContext } from "../worker/index.js"
@@ -28,6 +29,13 @@ const exec = promisify(execFile)
 const TRANSFER_TIMEOUT_MS = 60 * 60_000
 const CLEANUP_TIMEOUT_MS = 2 * 60_000
 const HELLO_TIMEOUT_MS = 30_000
+/**
+ * A new thread VM boots the image's OmegaCode and refreshes it in the background; while that runs, `omegacode`
+ * there waits up to 90 s. A refresh that failed is repeated every minute or two.
+ */
+export const BUILD_WAIT_MS = 6 * 60_000
+const BUILD_HELLO_TIMEOUT_MS = 2 * 60_000
+const BUILD_POLL_MS = 5_000
 /** How long an aborted `run` may take to report before its ssh is killed. */
 const RUN_ABORT_GRACE_MS = 15_000
 const ZERO_SHA = "0".repeat(40)
@@ -42,15 +50,20 @@ function nextGeneration(): number {
 /**
  * Resolve the declared machines and prove each remote one answers `hello` in-band with this
  * protocol version, this build, and the host id it was chosen as. Runs before the first agent starts; every
- * problem is reported at once.
+ * problem is reported at once. `build`: machines still on another build get this long to change to this one.
  */
-export async function planMachines(names: string[], transport: RemoteTransport, sources: MachineSources = defaultMachineSources, extra: MachineEntry[] = []): Promise<MachinePlan> {
+export async function planMachines(names: string[], transport: RemoteTransport, sources: MachineSources = defaultMachineSources, extra: MachineEntry[] = [], build?: { waitMs: number; signal: AbortSignal }): Promise<MachinePlan> {
   const plan = await resolveMachines(names, sources, extra)
   const problems: string[] = []
+  const until = Date.now() + (build?.waitMs ?? 0)
   await Promise.all(plan.remotes().map(async (machine) => {
     let hello: HelloReply
     try {
-      hello = (await remoteCall({ machine, transport, command: "hello", request: {}, timeoutMs: HELLO_TIMEOUT_MS, abortGraceMs: 0, anyProtocol: true })) as HelloReply
+      for (;;) {
+        hello = (await remoteCall({ machine, transport, command: "hello", request: {}, signal: build?.signal, timeoutMs: build ? BUILD_HELLO_TIMEOUT_MS : HELLO_TIMEOUT_MS, abortGraceMs: 0, anyProtocol: true })) as HelloReply
+        if ((hello?.protocol === PROTOCOL_VERSION && hello.build === buildId()) || Date.now() >= until) break
+        await sleep(BUILD_POLL_MS, undefined, { signal: build?.signal })
+      }
     } catch (err) {
       problems.push(`machine ${machine.label} is unreachable as \`ssh ${machine.ssh}\` running \`${remoteCommandLine("hello", machine.bbThreadId)}\`: ${(err as Error).message}`)
       return
@@ -60,7 +73,7 @@ export async function planMachines(names: string[], transport: RemoteTransport, 
     } else if (hello.hostId !== machine.hostId) {
       problems.push(`\`ssh ${machine.ssh}\` reaches BB machine ${hello.hostId ?? "(unknown host id)"}, not ${machine.label} (${machine.hostId}) — fix its "ssh" entry in the machine table`)
     } else if (hello.build !== buildId()) {
-      problems.push(`machine ${machine.label} runs a different OmegaCode build (${hello.version} build ${hello.build ?? "unknown"}; this run is build ${buildId()}) — install this run's build there`)
+      problems.push(`machine ${machine.label} runs a different OmegaCode build (${hello.version} build ${hello.build ?? "unknown"}; this run is build ${buildId()}) — install this run's build there${build ? ` (waited ${Math.round(build.waitMs / 60_000)} minutes for its own refresh)` : ""}`)
     }
   }))
   if (problems.length > 0) throw new MachineError(problems.join("; "))

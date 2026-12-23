@@ -892,15 +892,19 @@ export class Runtime {
           if (runSpec.claudeProfile !== undefined && !prepared) {
             throw new AgentError({ provider: runSpec.provider, code: "claude_profile_unavailable", message: `Claude profile ${runSpec.claudeProfile} cannot be prepared by this worker; no fallback occurred` })
           }
+          // Set when a provider error ends an attempt that may have changed files, so the next one is told.
+          let cutOff = false
           const runAttempt = async (attemptSpec: AgentSpec) => {
             if (gate?.origin) await gate.check(attemptSpec, own.signal, true)
+            const turnSpec = cutOff ? withNote(attemptSpec, "An earlier session of this task was cut off by a provider error. You cannot see that session. Any file changes it made are still in place, so check them before repeating work.") : attemptSpec
             try {
-              return await (prepared ? prepared(attemptSpec, workerCtx) : worker.runAgent(attemptSpec, workerCtx))
+              return await (prepared ? prepared(turnSpec, workerCtx) : worker.runAgent(turnSpec, workerCtx))
             } catch (err) {
               // A retry starts the whole task again in a new session, over whatever this one changed.
               if (err instanceof AgentError && err.code === "turn_stalled" && err.retryable && usedTool && attemptSpec.sandbox !== "read-only") {
                 throw new AgentError({ provider: err.provider, code: err.code, message: `${err.message}; not retried, because it had already used tools and may have changed files`, usage: err.usage })
               }
+              if (err instanceof AgentError && err.retryable && usedTool && attemptSpec.sandbox !== "read-only") cutOff = true
               throw err
             }
           }
@@ -929,7 +933,7 @@ export class Runtime {
               this.o.events.emit({ type: "log", message: `[${label}] structured output retry: ${err.message}` })
               const corrective = {
                 ...runSpec,
-                instructions: `${runSpec.instructions ?? ""}\n\nAn earlier session ran this task, but its final answer did not match the required JSON schema (${err.message}). You cannot see that session. Any file changes it made are still in place, so check them before repeating work. Finish with ONLY a JSON value that exactly matches the schema.`.trim(),
+                instructions: `${runSpec.instructions ?? ""}\n\nAn earlier session ran this task, but its final answer did not match the required JSON schema (${withoutOutputText(err.message)}). You cannot see that session. Any file changes it made are still in place, so check them before repeating work. Give the final answer through the structured output tool if this session has one; otherwise finish with only a JSON value. Either way it must match the schema exactly.`.trim(),
               }
               const correction = withRetry(() => runAttempt(corrective), own.signal, {
                 onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
@@ -978,6 +982,10 @@ export class Runtime {
           this.log(`[${label}] resuming from the work of its earlier attempt${head ? ` (${head.slice(0, 12)})` : ""}`)
         }
         if (resumed && !isolated && !readOnly()) await carryOnResumed(undefined)
+        // Without fallbacks a resumed agent starts its task again, in the same directory as its own earlier edits.
+        else if (!resumed && !isolated && !readOnly() && this.o.loaded.indexByKey.has(key)) {
+          runSpec = withNote(runSpec, "An earlier session may have started this task before the run was stopped and resumed. You cannot see that session. Any file changes it made are still in place, so check them before repeating work.")
+        }
         let turn: Awaited<ReturnType<typeof runTurn>> | undefined
         const finishTurn = async () => {
           for (let losses = 0; ;) {
@@ -1583,6 +1591,15 @@ function isStructuredOutputFailure(err: WorkflowError): boolean {
     err.message.startsWith("structured output failed schema") ||
     err.message.startsWith("agent({schema}) returned no structured output")
   )
+}
+
+function withNote(spec: AgentSpec, note: string): AgentSpec {
+  return { ...spec, instructions: `${spec.instructions ?? ""}\n\n${note}`.trim() }
+}
+
+/** The error without the excerpt of the agent's own output, which must not be repeated as instructions. */
+function withoutOutputText(message: string): string {
+  return message.split("; output text (")[0]!
 }
 
 function structuredOutputTextDiagnostic(text: string): string {

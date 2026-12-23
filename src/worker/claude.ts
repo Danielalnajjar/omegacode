@@ -86,6 +86,9 @@ export const DEFAULT_CLAUDE_WORKER_ENV = {
   ENABLE_TOOL_SEARCH: "true",
   CLAUDE_CODE_DISABLE_ADVISOR_TOOL: "1",
   CLAUDE_CODE_TODO_REMINDER_MODE: "off",
+  // The answer is the last result that is not a task notification, so a turn that ends to wait for a
+  // background subagent or command would return "waiting" and drop the answer that follows.
+  CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1",
 } as const
 
 function buildClaudeWorkerEnv(callerEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {

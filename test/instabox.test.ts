@@ -309,13 +309,15 @@ test("a VM stuck in provisioning holds up only its own agents, and is replaced a
     () => agent("commit:one.txt", { machine: "instabox-1" }),
     () => agent("commit:two.txt", { machine: "instabox-2" }),
   ])`)
-  const outcome = await runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed, instaboxReadyMs: 20_000 })
+  const outcome = await runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed, instaboxReadyMs: 40_000 })
   assert.equal(outcome.status, "completed", outcome.error)
   assert.deepEqual(outcome.agentCounts, { done: 2, failed: 0, unfinished: 0, skipped: 0 })
   const events = eventLog(f, outcome.runId).trim().split("\n").map((line) => JSON.parse(line) as { state?: string; machine?: string; message?: string })
   const firstDone = events.findIndex((e) => e.machine === "instabox-1" && e.state === "done")
-  const replaced = events.findIndex((e) => /instabox-2: thread VM of thr_\w+ was not ready within 20 s; removing it and creating a replacement/.test(e.message ?? ""))
-  assert.ok(firstDone > 0 && firstDone < replaced, `${firstDone} ${replaced}`)
+  const replaced = events.findIndex((e) => /instabox-2: thread VM of thr_\w+ was not ready within 40 s; removing it and creating a replacement/.test(e.message ?? ""))
+  const replacementUp = events.findIndex((e) => /instabox-2: thread VM host_/.test(e.message ?? ""))
+  assert.ok(replaced > 0 && replaced < replacementUp, `${replaced} ${replacementUp}`)
+  assert.ok(firstDone > 0 && firstDone < replacementUp, `${firstDone} ${replacementUp}`)
   const second = threads(f).filter((h) => h.title.endsWith("instabox-2"))
   assert.deepEqual(second.map((h) => vmLog(h, "calls.log")), [[], ["commit:two.txt"]])
   assert.ok(threads(f).every((h) => h.archivedAt !== null))

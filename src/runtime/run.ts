@@ -337,9 +337,12 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       events.emit({ type: "log", message: `instabox ${name}: its VM is removed when the run ends: ${errorMessage(err)}` })
     })
     while (up.size === 0) {
-      await Promise.any(creations.values()).catch(async () => {
-        const failed = await Promise.allSettled(creations.values())
-        throw new MachineError([...creations.keys()].map((box, i) => `instabox ${box}: ${errorMessage((failed[i] as PromiseRejectedResult).reason)}`).join("; "))
+      const tried = new Map(creations)
+      await Promise.any(tried.values()).catch(async () => {
+        // A resume can ask for another name meanwhile, and a lost VM's creation starts anew.
+        if ([...creations].some(([box, creation]) => tried.get(box) !== creation)) return
+        const failed = await Promise.allSettled(tried.values())
+        throw new MachineError([...tried.keys()].map((box, i) => `instabox ${box}: ${errorMessage((failed[i] as PromiseRejectedResult).reason)}`).join("; "))
       })
       creationSignal.throwIfAborted()
     }

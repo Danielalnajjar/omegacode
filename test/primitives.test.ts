@@ -845,6 +845,7 @@ test("claudeMcpTools takes exact tool names on a read-only Claude call", async (
     const claude = `provider: "claude-code", model: "claude-fable-5"`
     await assert.rejects(runBody(b, `return await agent("x", { claudeMcpTools: ["mcp__btca__ask"] })`), /claudeMcpTools applies to read-only claude-code agents/)
     await assert.rejects(runBody(b, `return await agent("x", { ${claude}, sandbox: "workspace-write", claudeMcpTools: ["mcp__btca__ask"] })`), /claudeMcpTools applies to read-only claude-code agents/)
+    await assert.rejects(runBody(b, `return await agent("x", { ${claude}, worktree: true, claudeMcpTools: [] })`), /`worktree` makes an agent writable/)
     await assert.rejects(runBody(b, `return await agent("x", { ${claude}, claudeMcpTools: "mcp__btca__ask" })`), /claudeMcpTools must be an array of non-empty names/)
     for (const name of ["mcp__btca__*", "mcp__btca", "Bash"]) {
       await assert.rejects(runBody(b, `return await agent("x", { ${claude}, claudeMcpTools: ["${name}"] })`), /claudeMcpTools takes exact tool names/)

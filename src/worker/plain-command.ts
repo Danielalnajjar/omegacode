@@ -23,15 +23,22 @@ export function parsePlainCommand(command: string): PlainCommand | undefined {
   let words: Word[] = []
   let word: Word | undefined
   let bare = true // the current word has no quoted part
+  let brace = -1 // where an unquoted { opened in the current word
+  let tilde = false // the current word starts with an unquoted ~
   const endWord = () => {
     if (!word) return
-    if (bare && /\{.*(?:,|\.\.).*\}/.test(word.text)) return false
-    if (bare && /^~(?:\/|$)/.test(word.text)) word.text = homedir() + word.text.slice(1)
-    else if (bare && word.text.startsWith("~")) return false
+    // A shell expands {a,b} and {1..3} even when part of the word is quoted.
+    if (brace >= 0 && (word.text.includes(",", brace) || word.text.includes("..", brace))) return false
+    if (tilde) {
+      if (!bare || !/^~(?:\/|$)/.test(word.text)) return false
+      word.text = homedir() + word.text.slice(1)
+    }
     words.push(word)
     out.push(quote(word.text))
     word = undefined
     bare = true
+    brace = -1
+    tilde = false
     return
   }
   const endCommand = () => {
@@ -85,13 +92,15 @@ export function parsePlainCommand(command: string): PlainCommand | undefined {
       const redirect = /^(?:&>\s*\/dev\/null|>&\s*[12]|>>?\s*\/dev\/(?:null|stdout|stderr))(?=[\s;|&]|$)/.exec(command.slice(i))
       if (!redirect) return undefined
       let fd = ""
-      if (word && bare && /^[12]$/.test(word.text)) { fd = word.text; word = undefined }
+      if (c === ">" && word && bare && /^[12]$/.test(word.text)) { fd = word.text; word = undefined }
       else if (endWord() === false) return undefined
       out.push(fd + redirect[0])
       i += redirect[0].length - 1
     } else if (/[$`()<]/.test(c) || (/[#!=]/.test(c) && !word) || c < " ") {
       return undefined
     } else {
+      if (c === "~" && !word) tilde = true
+      if (c === "{" && brace < 0) brace = word?.text.length ?? 0
       add(c, /[*?[]/.test(c))
     }
   }
@@ -159,13 +168,14 @@ const GH_READ: ReadonlyMap<string, ReadonlySet<string> | "any"> = new Map<string
   ["auth", new Set(["status"])],
 ])
 const GH_API_FLAGS = new Set(["-i", "--include", "--paginate", "--slurp", "--silent", "--verbose"])
-const GH_API_VALUE_FLAGS = new Set(["-H", "--header", "-q", "--jq", "-t", "--template", "-p", "--preview", "--cache", "--hostname"])
+const GH_API_VALUE_FLAGS = new Set(["-H", "--header", "-q", "--jq", "-t", "--template", "-p", "--preview"])
 
 /** "gh api" reads with GET or with a literal GraphQL query; other gh commands must be in GH_READ. */
 function isReadOnlyGh(args: string[]): boolean {
   const [command, sub] = args
   if (command === undefined) return false
   if (command !== "api") {
+    if (args.some((a) => a.startsWith("--web")) || (command !== "run" && args.some((a) => /^-[a-z]*w/.test(a)))) return false // starts a browser
     if (command === "auth" && args.some((a) => /^(?:--show|-[a-z]*t)/.test(a))) return false // prints the token
     const allowed = GH_READ.get(command)
     return allowed === "any" || (allowed !== undefined && sub !== undefined && allowed.has(sub))
@@ -185,7 +195,7 @@ function isReadOnlyGh(args: string[]): boolean {
       if (/method/i.test(attached ?? args[++i] ?? "") && /^(?:-H|--header)$/.test(flag)) return false
     } else return false
   }
-  if (endpoints.length !== 1) return false
+  if (endpoints.length !== 1 || endpoints[0]!.includes("://")) return false // a full URL can name another host
   const graphql = endpoints[0] === "graphql"
   if (methods.some((m) => m.toUpperCase() !== "GET" && !(graphql && m.toUpperCase() === "POST"))) return false
   // A field turns a REST call into a POST; "@file" could hide a mutation from this check.

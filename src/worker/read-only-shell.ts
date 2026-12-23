@@ -10,19 +10,22 @@ const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'"
 
 /** Local sockets reach services that act outside the sandbox (systemd, docker, ssh, tmux), and a read-only
  *  mount does not stop connect(). This allows only IP and netlink sockets, which --unshare-net leaves
- *  without a route out. Classic BPF, as bwrap --seccomp reads it. */
+ *  without a route out, and connected socket pairs; a datagram pair could still send to a service. Classic BPF, as bwrap --seccomp reads it. */
 export function socketFilter(arch: string = process.arch): Uint8Array | undefined {
-  const abi = arch === "x64" ? { audit: 0xc000003e, socket: 41 } : arch === "arm64" ? { audit: 0xc00000b7, socket: 198 } : undefined
+  const abi = arch === "x64" ? { audit: 0xc000003e, socket: 41, socketpair: 53 } : arch === "arm64" ? { audit: 0xc00000b7, socket: 198, socketpair: 199 } : undefined
   if (!abi) return undefined
-  const LOAD = 0x20, EQ = 0x15, GE = 0x35, RETURN = 0x06
+  const LOAD = 0x20, EQ = 0x15, GE = 0x35, AND = 0x54, RETURN = 0x06
   const ALLOW = 0x7fff0000, DENY = 0x00050001, KILL = 0x80000000
   const program: [code: number, ifTrue: number, ifFalse: number, k: number][] = [
     [LOAD, 0, 0, 4], [EQ, 1, 0, abi.audit], [RETURN, 0, 0, KILL],
     [LOAD, 0, 0, 0],
-    [GE, 7, 0, 0x40000000], // the x32 calls, which carry other numbers
-    [EQ, 6, 0, 425], // io_uring_setup, which can open sockets without socket()
-    [EQ, 0, 4, abi.socket],
-    [LOAD, 0, 0, 16],
+    [GE, 12, 0, 0x40000000], // the x32 calls, which carry other numbers
+    [EQ, 11, 0, 425], // io_uring_setup, which can open sockets without socket()
+    [EQ, 5, 0, abi.socket],
+    [EQ, 0, 8, abi.socketpair],
+    [LOAD, 0, 0, 24], [AND, 0, 0, 0xf], // the type, without its flags
+    [EQ, 5, 0, 1], [EQ, 4, 5, 5], // stream or seqpacket
+    [LOAD, 0, 0, 16], // the family
     [EQ, 2, 0, 2], [EQ, 1, 0, 10], [EQ, 0, 1, 16],
     [RETURN, 0, 0, ALLOW], [RETURN, 0, 0, DENY],
   ]
@@ -54,7 +57,8 @@ const SEATBELT = [
 ].join("\n")
 
 function macCommand(command: string): string {
-  const script = "scratch=$(cd \"$(/usr/bin/mktemp -d)\" && pwd -P) || exit 1; trap 'rm -rf \"$scratch\"' EXIT; "
+  // Each step is checked before the trap: `cd ""` succeeds in place, so an unnoticed mktemp failure would delete the working directory.
+  const script = "made=$(/usr/bin/mktemp -d) && [ -n \"$made\" ] && scratch=$(cd \"$made\" && pwd -P) && [ -n \"$scratch\" ] || exit 1; trap 'rm -rf \"$scratch\"' EXIT; "
     + "TMPDIR=$scratch GIT_OPTIONAL_LOCKS=0 /usr/bin/sandbox-exec -D SCRATCH=\"$scratch\" -p " + quote(SEATBELT) + " /bin/bash -c \"$1\""
   return ["/bin/bash", "-c", script, "read-only-shell", command].map(quote).join(" ")
 }
@@ -76,14 +80,14 @@ export function sandboxAvailable(): boolean {
 }
 
 export const READ_ONLY_SHELL_NOTE = "This agent is read-only: a shell command can write only under $TMPDIR, which is emptied after the command, and has no network. "
-  + "A gh command that only reads GitHub gets the network when it stands alone or is piped into plain readers such as jq, head or grep, without variables, substitution or file redirects."
+  + "A gh command that only reads GitHub gets the network when it stands alone or is piped into plain readers such as jq, head or grep, without variables, substitution, unquoted wildcards or file redirects."
 
 /** The command to run in place of a read-only agent's, or why it may not run. */
 export function readOnlyShell(command: string, confined = sandboxAvailable()): { command: string } | { denied: string } {
   if (!command.trim()) return { denied: "An empty command is not allowed in read-only mode" }
   const plain = readOnlyCommand(command)
   // gh needs the network, so it runs outside the sandbox, as the exact arguments that were checked.
-  if (plain?.programs.some(([program]) => /(?:^|\/)gh$/.test(program!.text))) return { command: plain.rendered }
+  if (plain?.programs.some(([program]) => /(?:^|\/)gh$/.test(program!.text)) && !plain.programs.flat().some((word) => word.glob)) return { command: plain.rendered }
   if (!confined) {
     return plain ? { command } : { denied: "This host has no sandbox for a read-only shell (Linux needs bubblewrap), so only plain read commands are allowed "
       + "in read-only mode: listed readers such as git log, rg, find or cat, without variables, substitution or redirects to a file" }

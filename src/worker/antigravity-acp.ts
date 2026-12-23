@@ -16,7 +16,7 @@ import {
   type AntigravityUsageResult,
 } from "./antigravity-profiles.js"
 import { bashWriteOutsideCwd, withinCwd } from "./claude.js"
-import { isReadOnlyBash } from "./plain-command.js"
+import { readOnlyCommand } from "./plain-command.js"
 import { encodeNotification, encodeResult, type JsonRpcId } from "./codex-protocol.js"
 import { AgentError, AgentInterrupted, type Worker, type WorkerContext } from "./index.js"
 import { JsonRpcResponseError, JsonRpcStdioClient, StdioTransportError } from "./jsonrpc-stdio.js"
@@ -954,7 +954,7 @@ export function evaluatePermissionDecision(
     }
     if (kind === "execute") {
       const cmds = readCommands(rawInputs)
-      if (!cmds || cmds.some((cmd) => !isReadOnlyBash(cmd) || hasOutsideCd(cwd, cmd))) return "reject_once"
+      if (!cmds || !cmds.every((cmd) => readOnlyCommand(cmd)?.programs.every(([program]) => program!.text !== "cd"))) return "reject_once"
       return rawInputsCwdAllowed(cwd, rawInputs) ? "allow_once" : "reject_once"
     }
     return "reject_once"

@@ -280,7 +280,7 @@ rejects `xhigh`). Unsuffixed models with no `thought_level` selector (such as
 
 Sandbox enforcement fails closed on permission requests and file paths: `read-only` maps to
 ACP mode `default` (denying edits, mutations, unknown tool kinds, and outside-`cwd` file paths,
-with `execute` allowing only plain read commands, judged on their exact arguments, plus in-`cwd` `cd`/`Cwd` checks),
+with `execute` allowing only plain read commands, judged on their exact arguments, with no `cd` and an in-`cwd` `Cwd`),
 `workspace-write` maps to `accept-edits` (enforcing `cwd` containment on file tools including
 `~` expansion, rejecting `$HOME`/`${HOME}`/`~user` and symlink escapes, plus best-effort
 outside-`cwd` Bash write detection without an OS sandbox), and `danger-full-access` alone

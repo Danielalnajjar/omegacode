@@ -86,6 +86,26 @@ test("gh reads run outside the sandbox as exactly the arguments that were checke
   assert.deepEqual(readOnlyShell("cd /repo && gh search code 'a*b'", true), { command: "'cd' '/repo' && 'gh' 'search' 'code' 'a*b'" })
 })
 
+test("a gh command with a wildcard stays in the sandbox instead of reading a literal name", sandboxed, () => {
+  const shell = readOnlyShell("gh pr list && cat src/*.ts", true)
+  assert.match((shell as { command: string }).command, /bwrap --ro-bind|sandbox-exec/)
+})
+
+test("a failed scratch directory stops the macOS shell before its cleanup", { skip: process.platform !== "darwin" }, (t) => {
+  const cwd = repo(t)
+  const shell = readOnlyShell("true") as { command: string }
+  const broken = spawnSync("/bin/bash", ["-c", shell.command.replace("/usr/bin/mktemp -d", "/usr/bin/false")], { cwd, encoding: "utf8" })
+  assert.equal(broken.status, 1)
+  assert.equal(existsSync(join(cwd, "a.txt")), true)
+})
+
+test("a datagram socket pair cannot reach a service socket", { skip: process.platform !== "linux" || !sandboxAvailable() }, () => {
+  const python = (type: string) => run(tmpdir(), `python3 -c 'import socket; socket.socketpair(socket.AF_UNIX, socket.${type})'`).status
+  assert.equal(python("SOCK_STREAM"), 0)
+  assert.equal(python("SOCK_DGRAM"), 1)
+  assert.equal(python("SOCK_RAW"), 1)
+})
+
 test("a host without the sandbox runs only plain reads", () => {
   assert.deepEqual(readOnlyShell("git diff src/*.ts", false), { command: "git diff src/*.ts" })
   for (const command of ["find . '-delete'", "git 'push'", "fd -x rm {}", "sed -n 1p a.txt", "cat $F", ""]) assert.ok("denied" in readOnlyShell(command, false), command)
@@ -95,7 +115,7 @@ test("plain reads are judged on their exact arguments", () => {
   for (const command of [
     "git diff HEAD~1 -- 'src/a b.ts'", "git show HEAD:src/a.ts | head -20", "git grep -n \"foo|bar\" -- '*.ts'", "rg -n 'a; b > c' src", "rg --pretty x",
     "fd -e tsx", "find . -name '*.ts' -not -path './x/*' -print0", "cat src/app/[id]/page.tsx", "sort -t, -k2,2nr f", "git remote -v", "git log --oneline --stat",
-    "grep x f &>/dev/null || echo none", "gh api graphql -f query='query($o: String!) { viewer { login } }'",
+    "grep x f &>/dev/null || echo none", "git show HEAD@{1}", "gh run list -w ci.yml", "gh api graphql -f query='query($o: String!) { viewer { login } }'",
   ]) assert.equal(isReadOnlyBash(command), true, command)
   for (const command of [
     "find . '-delete'", "find . \"-exec\" rm {} +", "find . -del\\ete", "fd . -x rm {}", "fd --exec-batch rm", "fd -Hx rm", "git 'push'", "git pu\"sh\"", "git remote add x y",
@@ -103,7 +123,11 @@ test("plain reads are judged on their exact arguments", () => {
     "rg --pre ./x y", "rg --hostname-bin=./x y", "sort --compress-program=./x f", "sort -ro out f", "sort --out=f g", "uniq - out", "uniq a*", "ls *.ts", "tree -ao f",
     "./ls", "\"ls\"x", "cat {a,b}", "cat $F", "cat <f", "cat a >b", "echo \"$(rm x)\"", "ls &", "ls |& rm", "ls | (rm x)", "'ls", "#", "find . $X", "xargs rm", "sed -i s/a/b/ f",
     "gh api -iXDELETE repos/o/r", "gh api repos/o/r -f title=x -q graphql", "gh api repos/o/r -H 'X-HTTP-Method-Override: DELETE'", "gh api graphql -f 'query=mutation { x }'",
-    "gh api graphql -F query=@q", "gh auth status --show-token", "gh auth status -t", "gh pr merge 1", "gh",
+    "gh api graphql -F query=@q", "uniq f 2&>/dev/null", "uniq 'a b'{,.out}", "git log {--output=f,'HEAD'}", "ls ~\"/x\"", "gh api --hostname example.org /", "gh api https://example.org/",
+    "gh pr view 1 --web", "gh pr view 1 -w", "gh auth status --show-token", "gh auth status -t", "gh pr merge 1", "gh",
   ]) assert.equal(isReadOnlyBash(command), false, command)
+  const started = performance.now()
+  readOnlyCommand("echo " + "{,".repeat(20_000))
+  assert.ok(performance.now() - started < 1000)
   assert.equal(readOnlyCommand("cat ~/x")?.rendered.includes("~"), false)
 })

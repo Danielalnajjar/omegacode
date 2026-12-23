@@ -481,8 +481,8 @@ export class Runtime {
       throw new AgentError({ provider: spec.provider, code: "unsupported_option", message: "claudeProfile is claude-code-only; omit it or use the claude-code provider" })
     }
     if (spec.claudeMcpTools !== undefined) {
-      if (spec.provider !== "claude-code" || spec.sandbox !== "read-only") {
-        throw new AgentError({ provider: spec.provider, code: "unsupported_option", message: "claudeMcpTools applies to read-only claude-code agents; other Claude agents reach every MCP tool their account has" })
+      if (spec.provider !== "claude-code" || spec.sandbox !== "read-only" || opts?.worktree) {
+        throw new AgentError({ provider: spec.provider, code: "unsupported_option", message: "claudeMcpTools applies to read-only claude-code agents, and `worktree` makes an agent writable; other Claude agents reach every MCP tool their account has" })
       }
       const pattern = spec.claudeMcpTools.find((name) => !/^mcp__[A-Za-z0-9_.-]+__[A-Za-z0-9_.-]+$/.test(name))
       if (pattern !== undefined) {

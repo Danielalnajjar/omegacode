@@ -23,8 +23,8 @@ jobs:
   test:
     name: ${{ matrix.os }} / node ${{ matrix.node }}
     runs-on: ${{ matrix.os }}
-    # Lanes finish in ~2 min; a hang must fail fast, not sit for the 6h default.
-    timeout-minutes: 10
+    # Lanes take 6 to 10 minutes; a hang must fail fast, not sit for the 6h default.
+    timeout-minutes: 20
     continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false

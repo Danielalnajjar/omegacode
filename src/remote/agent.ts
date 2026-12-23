@@ -17,6 +17,7 @@ import { buildId } from "./build.js"
 import { defaultMachineSources, MachineError, resolveMachines, type MachineEntry, type MachinePlan, type MachineSources, type RemoteMachine } from "./machines.js"
 import type { SigninRoute } from "../runtime/preflight.js"
 import type { ProviderGate } from "../runtime/provider-gate.js"
+import { contains, unmergedTip } from "../runtime/worktree.js"
 import { PROTOCOL_VERSION, type CollectReply, type HaveReply, type HelloReply, type PrepareReply, type RunReply } from "./protocol.js"
 
 const exec = promisify(execFile)
@@ -129,8 +130,8 @@ export interface RemoteCheckoutArgs {
   branches: string[]
   /** This agent's checkout on a machine that was lost: start from the last commit it sent. */
   continues?: RemoteCheckout
-  /** A resumed agent's saved work: start from this commit instead of the run's `HEAD`. */
-  start?: string
+  /** A resumed agent's saved work: start from this commit instead of the branch's own commits or the run's `HEAD`. */
+  start?: string | undefined
   /** Called before the branch moves to `head`, so a run that dies in between still finds that work. */
   keep?: (head: string) => Promise<void>
   /** Serializes this run's mutations of the local repository (the runtime's worktree mutex). */
@@ -203,7 +204,9 @@ export class RemoteCheckout {
     const { base, origin, branches, expectedTip, payload, generation } = await a.lock(async () => {
       const generation = nextGeneration()
       const origin = a.continues?.origin ?? await git(a.gitRoot, ["rev-parse", "HEAD"])
-      const base = a.continues ? a.continues.received ?? a.continues.base : a.start ?? origin
+      const tip = await unmergedTip(a.gitRoot, a.branch)
+      const base = a.continues ? a.continues.received ?? a.continues.base : a.start ?? tip ?? origin
+      if (!a.continues && tip && !(await contains(a.gitRoot, base, tip))) throw new Error(`branch ${a.branch} moved while its checkout was prepared`)
       const listed = await git(a.gitRoot, ["for-each-ref", "--format=%(objectname) %(refname:strip=2)", "refs/heads/"])
       const local = new Map((listed ? listed.split("\n") : []).map((line) => {
         const space = line.indexOf(" ")

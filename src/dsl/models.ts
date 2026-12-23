@@ -9,7 +9,6 @@ export type ModelFamily =
   | "opus"
   | "fable"
   | "sonnet"
-  | "haiku"
   | "grok"
   | "grokBuildFast"
   | "museEmber"
@@ -38,8 +37,6 @@ export const MODELS: Models = Object.freeze(Object.assign(Object.create(null), {
   fable: "claude-fable-5-2",
   /** Claude Code Sonnet. */
   sonnet: "claude-sonnet-5-6",
-  /** Claude Code Haiku. */
-  haiku: "claude-haiku-5-5",
   /** Grok CLI / Cursor ACP Grok 4.7. */
   grok: "grok-4.7",
   /** Grok CLI Grok 4.7 Build Fast. */

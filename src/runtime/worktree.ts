@@ -28,6 +28,17 @@ export interface Worktree {
   base?: string
 }
 
+/** The tip of a branch that has commits `HEAD` lacks. A new checkout of it starts there: resetting it would drop them. */
+export async function unmergedTip(gitRoot: string, branch: string): Promise<string | undefined> {
+  const tip = await headOf(gitRoot, `refs/heads/${branch}`).catch(() => "")
+  return tip && !(await contains(gitRoot, "HEAD", tip)) ? tip : undefined
+}
+
+/** What an agent is told when its new checkout starts from commits it was not told about. */
+export function earlierCommitsNote(branch: string, base: string, start: string): string {
+  return `Its branch ${branch} already had commits, from an earlier attempt or other work (\`git log ${base.slice(0, 12)}..${start.slice(0, 12)}\`). They are in this checkout: read them first, build on them, and do not reset or rewrite them.`
+}
+
 async function git(cwd: string, args: string[]): Promise<string> {
   const { stdout } = await exec("git", args, { cwd, maxBuffer: 64 * 1024 * 1024 })
   return stdout.trim()
@@ -71,13 +82,13 @@ export async function resumeWorktree(args: WorktreeArgs, saved: HandoverRefs, lo
     renameSync(path, aside)
     log(`Git cannot read the worktree an earlier attempt left; its files are kept at ${aside}`)
   }
-  // Creating the worktree resets the branch, which may hold commits made after the last handover.
-  const tip = await headOf(args.gitRoot, `refs/heads/${branch}`).catch(() => "")
-  if (tip && !(await contains(args.gitRoot, "HEAD", tip))) await saved.keep(tip)
+  // The branch may hold commits made after the last handover.
+  const tip = await unmergedTip(args.gitRoot, branch)
+  if (tip) await saved.keep(tip)
   return createWorktree({ ...args, start: await saved.latest() })
 }
 
-/** `start`: branch from this commit, an earlier attempt's saved work, instead of `HEAD`. */
+/** `start`: branch from this commit, an earlier attempt's saved work, instead of the branch's own commits or `HEAD`. */
 export async function createWorktree(args: WorktreeArgs & { start?: string }): Promise<Worktree> {
   const { name, branch, path } = worktreeLocation(args)
   const base = await git(args.gitRoot, ["rev-parse", "HEAD"])
@@ -86,7 +97,7 @@ export async function createWorktree(args: WorktreeArgs & { start?: string }): P
   // errors and the agent can never be resumed. Clear any stale registration + dir before adding.
   await pruneStaleWorktree(args.gitRoot, path)
 
-  await git(args.gitRoot, ["worktree", "add", "--detach", path, args.start ?? base])
+  await git(args.gitRoot, ["worktree", "add", "--detach", path, args.start ?? await unmergedTip(args.gitRoot, branch) ?? base])
   await git(path, ["checkout", "-B", branch])
   // Record the creation base in the worktree's own config so teardown compares against the right
   // commit even though the caller may reconstruct the Worktree object without `base`.
@@ -107,7 +118,7 @@ export async function createWorktree(args: WorktreeArgs & { start?: string }): P
 async function pruneStaleWorktree(gitRoot: string, path: string): Promise<void> {
   // A prior attempt may have left this exact path registered, locked, and/or on disk. Clean all
   // three defensively (errors ignored) so the subsequent `worktree add` always succeeds. The prior
-  // attempt's branch lives under aw/<name>; a resumed agent re-derives its work from the journal.
+  // attempt's branch and its commits stay.
   // (Path-matching `worktree list` is unreliable across symlink canonicalization, so we don't gate
   // on it — we just unconditionally clear the target path.)
   await git(gitRoot, ["worktree", "unlock", path]).catch(() => {})
@@ -196,7 +207,7 @@ export function headOf(path: string, ref = "HEAD"): Promise<string> {
   return git(path, ["rev-parse", "--verify", "-q", ref])
 }
 
-function contains(cwd: string, head: string, commit: string): Promise<boolean> {
+export function contains(cwd: string, head: string, commit: string): Promise<boolean> {
   return git(cwd, ["merge-base", "--is-ancestor", commit, head]).then(() => true, () => false)
 }
 
@@ -218,10 +229,13 @@ export class HandoverRefs {
     }).sort((a, b) => a.n - b.n)
   }
 
-  async keep(head: string): Promise<void> {
-    const kept = await this.list()
-    if (kept.at(-1)?.head === head) return
-    await git(this.gitRoot, ["update-ref", `${this.prefix}${(kept.at(-1)?.n ?? 0) + 1}`, head])
+  /** Returns the ref that holds `head`. */
+  async keep(head: string): Promise<string> {
+    const last = (await this.list()).at(-1)
+    if (last?.head === head) return last.ref
+    const ref = `${this.prefix}${(last?.n ?? 0) + 1}`
+    await git(this.gitRoot, ["update-ref", ref, head])
+    return ref
   }
 
   /** The newest saved work, preferring `newer`, a ref that exists only while a later worker's commits are unpublished. */

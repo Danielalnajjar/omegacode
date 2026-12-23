@@ -152,6 +152,29 @@ test("H9: createWorktree succeeds when a leftover worktree path from a crash exi
   assert.equal(res.changed, false)
 })
 
+test("a branch with commits HEAD lacks is continued, not reset, whether the author named it or a crashed attempt left it", async () => {
+  await git(repo, ["checkout", "-q", "-b", "feat/x"])
+  await git(repo, ["commit", "-q", "--allow-empty", "-m", "earlier work"])
+  await git(repo, ["checkout", "-q", "main"])
+  const tip = await git(repo, ["rev-parse", "feat/x"])
+  const named = await createWorktree({ gitRoot: repo, runId: "keep", index: 0, branch: "feat/x" })
+  assert.equal(await git(named.path, ["rev-parse", "HEAD"]), tip)
+  // An agent that adds nothing must not get the branch deleted as clean.
+  assert.equal((await teardownWorktree({ gitRoot: repo, worktree: named })).changed, true)
+  assert.equal(await git(repo, ["rev-parse", "feat/x"]), tip)
+
+  const first = await createWorktree({ gitRoot: repo, runId: "keep", index: 1 })
+  await git(first.path, ["commit", "-q", "--allow-empty", "-m", "before the crash"])
+  const again = await createWorktree({ gitRoot: repo, runId: "keep", index: 1 })
+  assert.equal(await git(again.path, ["log", "--format=%s", "main..HEAD"]), "before the crash")
+
+  // A branch HEAD already contains has nothing to lose, so the agent starts from HEAD.
+  await git(repo, ["branch", "stale"])
+  await git(repo, ["commit", "-q", "--allow-empty", "-m", "main advance"])
+  const stale = await createWorktree({ gitRoot: repo, runId: "keep", index: 2, branch: "stale" })
+  assert.equal(await git(stale.path, ["rev-parse", "HEAD"]), await git(repo, ["rev-parse", "main"]))
+})
+
 test("H9: createWorktree recovers when the on-disk dir was deleted but the registration lingers", async () => {
   const first = await createWorktree({ gitRoot: repo, runId: "resume2", index: 1 })
   // crash leaves a stale registration; the dir itself is gone

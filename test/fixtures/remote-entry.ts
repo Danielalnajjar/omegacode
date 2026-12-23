@@ -44,7 +44,8 @@ const worker: Worker = {
     if (verb === "commit") {
       writeFileSync(join(spec.cwd, arg!), `${spec.prompt}\n`)
       git(["add", arg!])
-      git(["commit", "-q", "-m", `add ${arg}`])
+      // Even when an earlier attempt's commit already has the file.
+      git(["commit", "-q", "--allow-empty", "-m", `add ${arg}`])
     } else if (verb === "dirty") {
       writeFileSync(join(spec.cwd, arg!), `${spec.prompt}\n`)
     } else if (verb === "resumable" && existsSync(join(spec.cwd, arg!))) {

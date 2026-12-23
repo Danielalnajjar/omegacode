@@ -505,7 +505,8 @@ workflow-worktree behavior exactly**:
 - **Requires** the `cwd` to be a git repo; otherwise `worktree: true` throws with an actionable message
   (no silent fallback to the shared dir).
 
-`worktree: "my-branch"` (string form) pins the branch name. The runtime's `worktree` helper shells out
+`worktree: "my-branch"` (string form) pins the branch name. A branch that already has commits `HEAD` lacks
+is never reset: the agent starts from its tip and is told so. The runtime's `worktree` helper shells out
 to `git worktree add/remove/lock/unlock` + `git status` / `git rev-list`. **Worktree isolation is
 provider-agnostic** — both Codex and Claude honor a per-agent `cwd`, so it works identically on either
 backend (and is the recommended way to give a Claude write-agent a hard boundary, since Claude's
@@ -569,8 +570,8 @@ prefix* — a changed key re-runs that call and everything after it; it can neve
 not the journal; the journal stores the agent's return value + the `worktreeBranch` ref. On resume a
 completed worktree agent replays its return value and points at the existing branch — it is **not**
 re-run and its edits are **not** re-applied (they're already committed on the branch). A worktree agent
-that was *in-flight* at kill time has no journal entry, so it re-runs into a fresh worktree. The exception is a call with
-`claudeFallback`: it reopens the worktree it left, or starts from its newest
+that was *in-flight* at kill time has no journal entry, so it re-runs into a fresh worktree, on top of the commits its
+branch already has. The exception is a call with `claudeFallback`: it reopens the worktree it left, or starts from its newest
 `refs/omegacode/handover/<runId>-<index>/<n>`, and is told what is there.
 
 **In-flight on crash.** An agent with a `started` but no `result` entry is re-run on resume — its

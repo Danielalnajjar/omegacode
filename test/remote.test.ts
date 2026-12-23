@@ -339,6 +339,17 @@ test("a remote agent starts from a local-only commit and its commit comes back o
   })
 })
 
+test("a remote agent given an existing branch adds to its commits instead of replacing them", async () => {
+  await withFixture(async (f) => {
+    git(f.repo, ["branch", "feat/kept"])
+    git(f.repo, ["update-ref", "refs/heads/feat/kept", git(f.repo, ["commit-tree", "-p", "HEAD", "-m", "earlier work", "HEAD^{tree}"])])
+    const file = workflow(f, `return await agent("commit:more.txt", { machine: "Far", worktree: "feat/kept" })`)
+    const out = await runWorkflow({ file, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: f.transport })
+    assert.equal(out.status, "completed", out.error)
+    assert.equal(git(f.repo, ["log", "--format=%s", "HEAD..feat/kept"]), "add more.txt\nearlier work")
+  })
+})
+
 test("a second agent on the same machine transfers only the missing history", async () => {
   await withFixture(async (f) => {
     const file = workflow(f, `return await agent("nothing", { machine: "Far" })`)
@@ -699,7 +710,8 @@ test("resume re-runs a remote agent whose connection was lost", async () => {
     const resumed = await runWorkflow({ file, resumeRunId: first.runId, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: f.transport })
     assert.equal(resumed.status, "completed", resumed.error)
     assert.deepEqual(resumed.result, ["did commit:again.txt"])
-    assert.equal(git(f.repo, ["show", "feat/again:again.txt"]), "commit:again.txt")
+    // The first attempt's commit had reached this repository before the connection was lost, so the second is on top of it.
+    assert.equal(git(f.repo, ["log", "--format=%s", "HEAD..feat/again"]), "add again.txt\nadd again.txt")
     assert.equal([...Journal.load(first.runId).results.values()].at(-1)?.status, "completed")
   })
 })

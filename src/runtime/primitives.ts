@@ -37,7 +37,7 @@ import type { EventSink, Handover } from "./events.js"
 import { AgentTranscript } from "./transcript.js"
 import { fmtDur } from "./progress.js"
 import { Semaphore } from "./semaphore.js"
-import { createWorktree, findGitRoot, HandoverRefs, handoverPrompt, headOf, resumeWorktree, snapshot, SNAPSHOT_SUBJECT, stopProcessesIn, teardownWorktree, type Worktree } from "./worktree.js"
+import { createWorktree, earlierCommitsNote, findGitRoot, HandoverRefs, handoverPrompt, headOf, resumeWorktree, snapshot, SNAPSHOT_SUBJECT, stopProcessesIn, teardownWorktree, type Worktree } from "./worktree.js"
 import { progressRef, RemoteCheckout, remoteSignin, RemoteWorker, type CollectResult } from "../remote/agent.js"
 import { RemoteConnectionError, type RemoteTransport } from "../remote/client.js"
 import { MachineError, MachinePlan, providerUnavailable, type RemoteMachine } from "../remote/machines.js"
@@ -1352,6 +1352,9 @@ export class Runtime {
     spec.cwd = created.path
     if (writable) spec.sandbox = "workspace-write"
     spec.instructions = `${spec.instructions ?? ""}\n\nYou are in an isolated git worktree at ${created.path}; changes here do not affect the main directory or other agents.`.trim()
+    const start = await headOf(created.path)
+    // A resumed agent with fallbacks is told in its prompt.
+    if (!resumed && start !== created.base) spec.instructions += ` ${earlierCommitsNote(created.branch, created.base!, start)}`
     return { ...created, gitRoot }
   }
 
@@ -1407,7 +1410,7 @@ export class Runtime {
         branches,
         ...(continues ? { continues } : {}),
         ...(keepWork ? { keep: (head) => saved.keep(head) } : {}),
-        ...(resumed ? { start: await saved.latest(progressRef(this.o.runId, index)) } : {}),
+        start: await saved.latest(progressRef(this.o.runId, index)),
         lock: (fn) => this.worktreeMutex.run(fn),
       }, signal)
     } catch (err) {
@@ -1419,6 +1422,7 @@ export class Runtime {
     // keeps the resolved sandbox, so a read-only reviewer stays read-only.
     if (wt) spec.sandbox = "workspace-write"
     spec.instructions = `${spec.instructions ?? ""}\n\nYou are in an isolated git worktree at ${checkout.path} on ${machine.label}; changes here do not affect the main directory or other agents.`.trim()
+    if (!resumed && !continues && checkout.base !== checkout.origin) spec.instructions += ` ${earlierCommitsNote(branch, checkout.origin, checkout.base)}`
     return checkout
   }
 

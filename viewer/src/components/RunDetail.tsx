@@ -81,7 +81,7 @@ function AgentRow({
             ↪ {[
               `taken over from ${h.claudeProfileLabel ?? "another account"}`,
               h.reason === "time-limit" ? "time limit" : "account limit",
-              h.usage.outputTokens ? `${fmtTokens(h.usage.inputTokens + h.usage.outputTokens)} tok` : null,
+              h.usage.inputTokens + h.usage.outputTokens ? `${fmtTokens(h.usage.inputTokens + h.usage.outputTokens)} tok` : null,
               fmtDuration(h.durationMs),
               fmtCost(h.usage.costUsd),
             ].filter(Boolean).join(" · ")}

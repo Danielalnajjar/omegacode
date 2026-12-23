@@ -88,10 +88,13 @@ function toClaudeEffort(effort: Effort): ClaudeEffort {
   return effort
 }
 
-/** The account's own allowance or rate limit is what the error reports. */
+/** The account's own allowance or rate limit is what the error reports, not a 429 some tool or service of the task got. */
 function accountLimitText(text: string): boolean {
-  return USAGE_LIMIT_ERROR_PREFIXES.some((prefix) => text.includes(prefix)) || /\b429\b|rate[_ -]limit/i.test(text)
+  return USAGE_LIMIT_ERROR_PREFIXES.some((prefix) => text.includes(prefix)) || /rate_limit_error|API Error[^\n]*(?:\b429\b|rate[_ -]limit)/i.test(text)
 }
+
+/** A turn or budget cap: it belongs to the call, whatever the account's allowance says. */
+const CALL_CAP = /error_max_|maximum number of turns|max(?:imum)? (?:turns|budget)|budget.*(?:exceeded|reached)/i
 
 // SDK 0.3.237 sdk.mjs:118 wraps result failures and process exits in plain Errors.
 // Unknown exceptions are terminal: replaying a paid, mutating turn requires positive
@@ -99,10 +102,9 @@ function accountLimitText(text: string): boolean {
 function claudeFailure(code: string, message: string, usage?: AgentUsage, completed = false, rejected = false): AgentError {
   const text = `${code}: ${message}`
   const usageLimited = USAGE_LIMIT_ERROR_PREFIXES.some((prefix) => text.includes(prefix))
-  const terminal = usageLimited || /error_max_|maximum number of turns|max(?:imum)? (?:turns|budget)|budget.*(?:exceeded|reached)|quota|credits|billing|subscription|usage limit|resets? at|authentication|account_on_hold|agent(?: type)?\b.*(?:not found|unknown|unrecognized|does not exist|failed to (?:load|resolve))/i.test(text)
+  const terminal = usageLimited || CALL_CAP.test(text) || /quota|credits|billing|subscription|usage limit|resets? at|authentication|account_on_hold|agent(?: type)?\b.*(?:not found|unknown|unrecognized|does not exist|failed to (?:load|resolve))/i.test(text)
   const transient = /\b(?:429|529|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN)\b|overload|rate[_ -]limit|connection error|socket (?:hang|hung) up|request timed out/i.test(text)
-  // A turn or budget cap (error_max_*) belongs to the call, whatever the account's allowance says.
-  const accountLimit = !completed && !code.startsWith("error_max_") && (rejected || accountLimitText(text))
+  const accountLimit = !completed && !CALL_CAP.test(text) && (rejected || accountLimitText(text))
   return new AgentError({ provider: "claude-code", code, message, retryable: !completed && !terminal && transient, usage, accountLimit })
 }
 
@@ -237,7 +239,7 @@ export class ClaudeWorker implements Worker {
     let terminalResult: Extract<SDKMessage, { type: "result" }> | undefined
     let assistantDiagnostic: string | undefined
     let subscriptionRejected = false
-    /** Rejected with no paid overage to carry the turn on. */
+    /** Rejected with no paid overage to carry the turn on, or refused outright. */
     let allowanceEnded = false
     let stalledError: AgentError | undefined
     let stream: AsyncIterator<SDKMessage> | undefined
@@ -338,6 +340,7 @@ export class ClaudeWorker implements Worker {
             if (topLevel) {
               const diagnostics = blocks.flatMap(block => block.type === "text" && typeof block.text === "string" ? [block.text] : [])
               assistantDiagnostic = [message.error, ...diagnostics].join(": ")
+              if (message.error === "rate_limit") allowanceEnded = true
             }
             continue
           }

@@ -591,6 +591,18 @@ for (const how of ["", ":quota"]) {
   })
 }
 
+test("claudeFallback on a machine: no account takes over when the stopped worker's work did not arrive", async () => {
+  await withFixture(async (f) => {
+    let collects = 0
+    const transport = localTransport(() => f.farHome, (command, child) => { if (command === "collect" && collects++ === 0) cutReply(child, intoFirstSegment) })
+    const file = workflow(f, `return await agent("handover:x.txt:quota", { machine: "Claude", worktree: "feat/x", provider: "claude-code", model: "opus", claudeProfile: "first", claudeFallback: "second" })`, `["Claude"]`)
+    const out = await runWorkflow({ file, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: transport })
+    assert.equal(out.status, "failed")
+    assert.equal((await loadRunStatus(out.runId))?.agents[0]?.handovers, undefined)
+    assert.equal(git(f.repo, ["show", "feat/x:dirty-x.txt"]), "half")
+  })
+})
+
 test("claudeFallback on a machine: a resume starts from the work the failed call left", async () => {
   await withFixture(async (f) => {
     // The second account's worker is told it takes over, so it finishes only when it is not given a limit.

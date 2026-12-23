@@ -400,7 +400,7 @@ async function salvage(repo: string, name: string): Promise<void> {
   const path = worktreePath(name)
   let head: string
   if (existsSync(path)) {
-    await snapshot(path, `${SNAPSHOT_SUBJECT} left by an abandoned agent`)
+    await snapshot(path, `${SNAPSHOT_SUBJECT} left by an abandoned agent`, git)
     head = await git(path, ["rev-parse", "HEAD"])
   } else {
     head = await git(repo, ["rev-parse", "--verify", "-q", `refs/heads/${internalBranch(name)}`]).catch(() => "")
@@ -486,7 +486,7 @@ async function collect(req: CollectRequest, send: (line: ReplyBody, bytes?: Buff
     if (!existsSync(path)) throw new HelperError("worktree_missing", `remote worktree ${path} does not exist`)
     renewLease(name)
     await stopRecordedRun(name)
-    const snapshotted = await snapshot(path, `${SNAPSHOT_SUBJECT} left by agent ${req.index}`)
+    const snapshotted = await snapshot(path, `${SNAPSHOT_SUBJECT} left by agent ${req.index}`, git)
     const head = await git(path, ["rev-parse", "HEAD"])
     const ahead = await git(path, ["rev-list", "--count", `${base}..${head}`])
     if (ahead === "0") return { changed: false, head }
@@ -648,7 +648,7 @@ async function supervise(req: RunRequest, abort: AbortController, send: (line: R
   }
   rmSync(pidPath(name), { force: true })
   if (terminal && !(timedOut && terminal.t === "error")) return terminal
-  if (timedOut) return { t: "error", code: "agent_timeout", message: `the agent exceeded its ${req.timeoutMs}ms time limit on this machine` }
+  if (timedOut) return { t: "error", code: "agent_timeout", message: `the agent exceeded its ${req.timeoutMs}ms time limit on this machine`, ...(terminal?.t === "error" && terminal.usage ? { usage: terminal.usage } : {}) }
   if (abort.signal.aborted) return { t: "error", code: "interrupted", message: "agent interrupted", interrupted: true }
   return { t: "error", code: "remote_runner_exited", message: `the agent process on this machine exited without a result (exit ${child.exitCode ?? child.signalCode})` }
 }

@@ -10,7 +10,7 @@
 //     doubt and never force-delete on an undetected state.
 
 import { execFile } from "node:child_process"
-import { existsSync, realpathSync, rmSync } from "node:fs"
+import { existsSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
@@ -52,15 +52,28 @@ function worktreeLocation(args: WorktreeArgs): { name: string; branch: string; p
   return { name, branch: args.branch ?? `aw/${name}`, path: join(args.gitRoot, ".omegacode", "worktrees", name) }
 }
 
-/** The worktree an earlier attempt of this agent left on disk, as it is, or undefined when there is none. */
-export async function reopenWorktree(args: WorktreeArgs): Promise<Worktree | undefined> {
+/**
+ * The checkout a resumed agent carries on in: the worktree its earlier attempt left on disk, else a
+ * new one from the newest work saved for it. Files that no longer read as a worktree are set aside.
+ */
+export async function resumeWorktree(args: WorktreeArgs, saved: HandoverRefs, log: (message: string) => void): Promise<Worktree> {
   const { name, branch, path } = worktreeLocation(args)
   // The path is inside the main checkout, which answers for it when it is no worktree of its own.
   const top = await git(path, ["rev-parse", "--show-toplevel"]).catch(() => "")
-  if (!top || realpathSync(top) !== realpathSync(path)) return undefined
-  const base = await git(args.gitRoot, ["merge-base", "HEAD", await git(path, ["rev-parse", "HEAD"])])
-  await git(args.gitRoot, ["worktree", "lock", path, "--reason", `omegacode ${name}`]).catch(() => {})
-  return { path, branch, base }
+  if (top && realpathSync(top) === realpathSync(path)) {
+    const base = await git(args.gitRoot, ["merge-base", "HEAD", await headOf(path)])
+    await git(args.gitRoot, ["worktree", "lock", path, "--reason", `omegacode ${name}`]).catch(() => {})
+    return { path, branch, base }
+  }
+  if (existsSync(path) && readdirSync(path).length > 0) {
+    const aside = `${path}-unreadable-${Date.now()}`
+    renameSync(path, aside)
+    log(`Git cannot read the worktree an earlier attempt left; its files are kept at ${aside}`)
+  }
+  // Creating the worktree resets the branch, which may hold commits made after the last handover.
+  const tip = await headOf(args.gitRoot, `refs/heads/${branch}`).catch(() => "")
+  if (tip && !(await contains(args.gitRoot, "HEAD", tip))) await saved.keep(tip)
+  return createWorktree({ ...args, start: await saved.latest() })
 }
 
 /** `start`: branch from this commit, an earlier attempt's saved work, instead of `HEAD`. */
@@ -112,18 +125,22 @@ async function pruneStaleWorktree(gitRoot: string, path: string): Promise<void> 
 }
 
 /** Commit anything left uncommitted (tracked, or untracked and not ignored); true if it did. */
-export async function snapshot(path: string, message: string): Promise<boolean> {
-  if ((await git(path, ["status", "--porcelain"])).length === 0) return false
-  await git(path, ["add", "-A"])
-  await git(path, [
+export async function snapshot(path: string, message: string, run = git): Promise<boolean> {
+  if ((await run(path, ["status", "--porcelain"])).length === 0) return false
+  await run(path, ["add", "-A"])
+  await run(path, [
     "-c", "user.name=OmegaCode", "-c", "user.email=omegacode@localhost", "-c", "commit.gpgsign=false",
     "commit", "-q", "--no-verify", "-m", message,
   ])
   return true
 }
 
-export function headOf(path: string): Promise<string> {
-  return git(path, ["rev-parse", "HEAD"])
+export function headOf(path: string, ref = "HEAD"): Promise<string> {
+  return git(path, ["rev-parse", "--verify", "-q", ref])
+}
+
+function contains(cwd: string, head: string, commit: string): Promise<boolean> {
+  return git(cwd, ["merge-base", "--is-ancestor", commit, head]).then(() => true, () => false)
 }
 
 /**
@@ -146,7 +163,7 @@ export class HandoverRefs {
 
   async keep(head: string): Promise<void> {
     const kept = await this.list()
-    if (kept.some((k) => k.head === head)) return
+    if (kept.at(-1)?.head === head) return
     await git(this.gitRoot, ["update-ref", `${this.prefix}${(kept.at(-1)?.n ?? 0) + 1}`, head])
   }
 
@@ -156,12 +173,12 @@ export class HandoverRefs {
     return live || (await this.list()).at(-1)?.head
   }
 
-  /** Drop the refs whose commits `head` contains; returns the ones that still hold work of their own. */
-  async release(head: string): Promise<string[]> {
+  /** Drop the refs whose commits every one of `heads` contains; returns the ones that still hold work of their own. */
+  async release(heads: string[]): Promise<string[]> {
     const own: string[] = []
     for (const { ref, head: kept } of await this.list()) {
-      const contained = await git(this.gitRoot, ["merge-base", "--is-ancestor", kept, head]).then(() => true, () => false)
-      if (contained) await git(this.gitRoot, ["update-ref", "-d", ref])
+      const contained = await Promise.all(heads.map((head) => contains(this.gitRoot, head, kept)))
+      if (contained.every(Boolean)) await git(this.gitRoot, ["update-ref", "-d", ref])
       else own.push(ref)
     }
     return own
@@ -176,7 +193,7 @@ export async function handoverPrompt(args: {
   task: string
   stopped: string
   readOnly: boolean
-  checkout?: { gitRoot: string; base: string; head?: string }
+  checkout?: { gitRoot: string; base: string; head: string }
 }): Promise<string> {
   const { checkout } = args
   let work: string
@@ -184,8 +201,6 @@ export async function handoverPrompt(args: {
     work = args.readOnly
       ? "It could not change files, so there is no work of its to find."
       : "It worked in this same directory, not in a checkout of its own, so nothing was committed for it: its edits, if any, are still in the files. Compare the files (`git status` and `git diff` if this is a Git repository) with the task. Other changes there may belong to the user or to other agents, so leave those alone."
-  } else if (!checkout.head) {
-    work = "Its work could not be listed. Anything it left is in this checkout: check `git log` and `git status`."
   } else {
     const range = `${checkout.base}..${checkout.head}`
     const commits = (await git(checkout.gitRoot, ["log", "--reverse", "--format=%h %s", range])).split("\n").filter(Boolean)

@@ -37,7 +37,7 @@ import type { EventSink, Handover } from "./events.js"
 import { AgentTranscript } from "./transcript.js"
 import { fmtDur } from "./progress.js"
 import { Semaphore } from "./semaphore.js"
-import { createWorktree, findGitRoot, HandoverRefs, handoverPrompt, headOf, reopenWorktree, snapshot, SNAPSHOT_SUBJECT, teardownWorktree, type Worktree } from "./worktree.js"
+import { createWorktree, findGitRoot, HandoverRefs, handoverPrompt, headOf, resumeWorktree, snapshot, SNAPSHOT_SUBJECT, teardownWorktree, type Worktree } from "./worktree.js"
 import { progressRef, RemoteCheckout, remoteSignin, RemoteWorker, type CollectResult } from "../remote/agent.js"
 import { RemoteConnectionError, type RemoteTransport } from "../remote/client.js"
 import { MachineError, MachinePlan, providerUnavailable, type RemoteMachine } from "../remote/machines.js"
@@ -54,8 +54,8 @@ const REMOTE_SALVAGE_TIMEOUT_MS = 2 * 60_000
  * workflow does next runs beside it. A remote agent's collection waits for its processes itself.
  */
 const SKIP_STOP_MS = 8_000
-/** How long a stopped remote turn's connection may take to end: past the grace `remote run` gets to report. */
-const REMOTE_STOP_MS = 20_000
+/** How long a worker stopped for a handover may take to end its turn: past the grace `remote run` gets to report. */
+const WORKER_STOP_MS = 20_000
 
 export class WorkflowError extends Error {}
 
@@ -177,6 +177,8 @@ export interface RuntimeOpts {
   factory: WorkerFactory
   journal: Journal
   loaded: LoadedJournal
+  /** On resume: the process in which the run's earlier attempt still runs, if it does. */
+  stillRunningPid?: number
   events: EventSink
   args: unknown
   seed: number
@@ -594,6 +596,12 @@ export class Runtime {
       return cached.result as T
     }
 
+    /** An earlier attempt of the run started this agent, whose fallbacks promise to keep its work. */
+    const resumed = fallbacks.length > 0 && this.o.loaded.indexByKey.has(key)
+    if (resumed && this.o.stillRunningPid !== undefined) {
+      throw new WorkflowError(`run ${this.o.runId} is still running in process ${this.o.stillRunningPid}; [${label}] cannot carry on its work until that run ends`)
+    }
+
     if (instabox) {
       try {
         await this.o.instaboxes!.ready(instabox)
@@ -706,22 +714,19 @@ export class Runtime {
       /** Workers of this call that another account took over from, with the usage of each. */
       const handovers: Handover[] = []
       const callUsage = () => handovers.reduce((sum, handover) => addUsage(sum, handover.usage), attemptUsage)
-      /** At the call's end, at `head`: a finished one drops the refs its branch contains, any other keeps its work for a resume. */
-      const settleHandovers = async (head: string, base: string) => {
-        try {
-          if (outcome !== "done") return void (head !== base && await handoverRefs?.keep(head))
-          for (const ref of await handoverRefs?.release(head) ?? []) this.log(`[${label}] the finished work does not contain the commits an earlier worker left; they are kept at ${ref}`)
-        } catch (err) {
-          this.log(`[${label}] could not update the refs to earlier workers' commits: ${(err as Error).message}`)
-        }
+      /** At the call's end, its work at `tips`: a finished one drops the refs they all contain, any other keeps its work for a resume. */
+      const settleHandovers = async (base: string, tips: string[]) => {
+        if (outcome !== "done") return void (tips[0] !== base && await handoverRefs?.keep(tips[0]!))
+        for (const ref of await handoverRefs?.release(tips) ?? []) this.log(`[${label}] the finished work does not contain the commits an earlier worker left; they are kept at ${ref}`)
       }
-      /** An earlier attempt of the run started this agent, whose fallbacks promise to keep its work. */
-      const resumed = fallbacks.length > 0 && this.o.loaded.indexByKey.has(key)
+      const unsettled = (err: Error) => this.log(`[${label}] could not update the refs to earlier workers' commits: ${err.message}`)
       const readOnly = () => runSpec.sandbox === "read-only"
       let handoverRefs: HandoverRefs | undefined
       /** The current worker's provider call, and a checkout still being prepared when its deadline ended. */
       let working: Promise<unknown> | undefined
       let settingUp: Promise<unknown> | undefined
+      /** The failure whose usage `attemptUsage` already holds. */
+      let counted: unknown
       /** The last account hit a limit too. */
       let usedUp = false
       // Tracked so the post-teardown worktree event (below) can re-state the right terminal state.
@@ -747,7 +752,7 @@ export class Runtime {
         }
         const prepareCheckout = async (on: RemoteMachine): Promise<RemoteCheckout> => {
           const setupAt = Date.now()
-          const setup = this.setupRemote(runSpec, on, opts?.worktree, branches, index, deadline.signal, lost, resumed)
+          const setup = this.setupRemote(runSpec, on, opts?.worktree, branches, index, deadline.signal, lost, fallbacks.length > 0, resumed)
           try {
             const ready = await withinDeadline(setup)
             handoverRefs = new HandoverRefs(ready.gitRoot, this.o.runId, index)
@@ -936,36 +941,25 @@ export class Runtime {
           if (there) return { gitRoot: there.gitRoot, base: there.origin }
           return worktree ? { gitRoot: worktree.gitRoot, base: worktree.base! } : undefined
         }
-        /** Commit what the stopped worker left and keep it on a ref. Undefined: not all of it could be read. */
+        /** Commit what the stopped worker left and keep it on a ref. Undefined: it had no checkout of its own. */
         const saveWork = async (): Promise<string | undefined> => {
-          const own = deadline
-          let saved = true
-          const failed = (err: Error) => {
-            if (own.signal.aborted) throw err
-            saved = false
-            this.log(`[${label}] could not save all of the stopped worker's work; it is still in ${remote ? remote.where : worktree!.path}: ${err.message}`)
-          }
           let head: string | undefined
           if (remote) {
-            const checkout = remote
-            const signal = AbortSignal.any([own.signal, AbortSignal.timeout(REMOTE_SALVAGE_TIMEOUT_MS)])
-            head = await own.within(checkout.checkpoint(signal)).catch((err: Error) => { failed(err); return checkout.received })
+            head = await withinDeadline(remote.checkpoint(AbortSignal.any([deadline.signal, AbortSignal.timeout(REMOTE_SALVAGE_TIMEOUT_MS)])))
           } else if (lost) {
             head = lost.received ?? lost.base
           } else if (worktree) {
-            await snapshot(worktree.path, `${SNAPSHOT_SUBJECT} left by agent ${index}`).catch(failed)
+            await snapshot(worktree.path, `${SNAPSHOT_SUBJECT} left by agent ${index}`)
             head = await headOf(worktree.path)
           }
-          if (head && head !== checkoutOf()?.base) {
-            await handoverRefs!.keep(head).catch((err: Error) => this.log(`[${label}] could not keep a ref to ${head}: ${err.message}`))
-          }
-          return saved ? head : undefined
+          if (head && head !== checkoutOf()?.base) await handoverRefs!.keep(head)
+          return head
         }
         /** A resumed call with fallbacks carries on from the work its earlier attempt left. */
         const carryOnResumed = async (head: string | undefined) => {
           const checkout = checkoutOf()
           if (checkout && head === checkout.base) return
-          const prompt = await handoverPrompt({ task: spec.prompt, stopped: "the run ended before it finished", readOnly: readOnly(), ...(checkout ? { checkout: { ...checkout, head } } : {}) })
+          const prompt = await handoverPrompt({ task: spec.prompt, stopped: "the run ended before it finished", readOnly: readOnly(), ...(checkout && head ? { checkout: { ...checkout, head } } : {}) })
           callSpec = { ...callSpec, prompt }
           runSpec.prompt = prompt
           this.log(`[${label}] resuming from the work of its earlier attempt${head ? ` (${head.slice(0, 12)})` : ""}`)
@@ -1019,27 +1013,38 @@ export class Runtime {
             }
           }
         }
-        /** Stop the current worker, save its work and give the call to the next account. */
-        const handOver = async (reason: Handover["reason"], err: AgentError) => {
-          const stopped = deadline
-          stopped.clear()
-          stopped.interrupt()
-          const durationMs = Date.now() - stopped.startedAt
+        /** Stop the current worker, counting what it reports as it stops. False: its turn has not ended. */
+        const stopWorker = async (err: AgentError): Promise<boolean> => {
+          deadline.clear()
+          deadline.interrupt()
           // From here `omegacode skip` and a run abort reach the next worker's deadline; its limit starts with it.
           deadline = new WorkerDeadline()
           if (this.o.signal.aborted) deadline.interrupt()
-          // Nothing of the stopped worker may still write once its work is saved and the next one starts.
-          let ending: unknown
-          if (working) {
-            const settled = working.then(() => {}, (late) => { ending = late })
-            const grace = delay(machine ? REMOTE_STOP_MS : SKIP_STOP_MS, undefined, { signal: deadline.signal, ref: !machine }).catch(() => {})
-            await withinDeadline(machine ? Promise.race([settled, grace]) : grace)
-          }
-          if (settingUp) await withinDeadline(settingUp)
+          if (err.usage) attemptUsage = addUsage(attemptUsage, err.usage)
+          counted = err
+          if (!working) return true
           // A worker ended by its time limit reports what it had used only as it stops.
-          const usage = err.usage ?? (ending instanceof AgentInterrupted || ending instanceof AgentError ? ending.usage : undefined)
-          if (usage) attemptUsage = addUsage(attemptUsage, usage)
-          const head = await saveWork()
+          const ended = working.then(() => true, (late) => {
+            if (late !== err && (late instanceof AgentInterrupted || late instanceof AgentError) && late.usage) attemptUsage = addUsage(attemptUsage, late.usage)
+            return true
+          })
+          const waiting = new AbortController()
+          try {
+            return await withinDeadline(Promise.race([ended, delay(WORKER_STOP_MS, false, { signal: waiting.signal }).catch(() => false)]))
+          } finally {
+            waiting.abort()
+          }
+        }
+        /** Save the stopped worker's work and give the call to the next account. */
+        const handOver = async (reason: Handover["reason"], err: AgentError, durationMs: number) => {
+          // A remote collection stops the worker's processes itself; here they get the time to end.
+          if (working && !machine) await withinDeadline(delay(SKIP_STOP_MS, undefined, { signal: deadline.signal }).catch(() => {}))
+          if (settingUp) await withinDeadline(settingUp)
+          const head = await saveWork().catch((failure: Error) => {
+            if (deadline.signal.aborted) throw failure
+            this.log(`[${label}] no other account takes over: the stopped worker's work in ${(remote ?? lost)?.where ?? worktree!.path} could not be saved: ${failure.message}`)
+            throw err
+          })
           const handover: Handover = {
             reason,
             error: err.message,
@@ -1057,7 +1062,7 @@ export class Runtime {
             task: spec.prompt,
             stopped: reason === "time-limit" ? `it reached its time limit of ${fmtDur(agentTimeoutMs)}` : "its Claude account reached a usage or rate limit",
             readOnly: readOnly(),
-            ...(checkout ? { checkout: { ...checkout, head } } : {}),
+            ...(checkout && head ? { checkout: { ...checkout, head } } : {}),
           })
           callSpec = { ...spec, prompt, claudeProfile: fallbacks[handovers.length - 1] }
           runSpec = remote || worktree ? { ...runSpec, prompt, claudeProfile: callSpec.claudeProfile } : { ...callSpec }
@@ -1076,16 +1081,22 @@ export class Runtime {
             const err = deadline.expired ?? caught
             const reason = fallbacks.length > 0 && !this.o.signal.aborted ? handoverReason(err) : undefined
             if (!reason) throw caught
+            const ranMs = Date.now() - deadline.startedAt
+            const ended = await stopWorker(err as AgentError)
             if (handovers.length === fallbacks.length) {
               usedUp = true
-              throw caught
+              throw err
             }
-            const spent = this.totalUsage.outputTokens + callUsage().outputTokens + ((err as AgentError).usage?.outputTokens ?? 0)
+            const spent = this.totalUsage.outputTokens + callUsage().outputTokens
             if (budgetTotal != null && spent >= budgetTotal) {
               this.log(`[${label}] no other account takes over: the run's token budget is used up (${spent} / ${budgetTotal} output tokens)`)
-              throw caught
+              throw err
             }
-            await handOver(reason, err as AgentError)
+            if (!ended && !machine) {
+              this.log(`[${label}] no other account takes over: the stopped worker had not ended after ${fmtDur(WORKER_STOP_MS)} and may still change files`)
+              throw err
+            }
+            await handOver(reason, err as AgentError, ranMs)
           }
         }
         const { result, value } = turn
@@ -1146,7 +1157,7 @@ export class Runtime {
         // Failed turns still bill (L6): fold the provider-reported usage of the failing attempt into
         // the run totals and the journal, so budget ceilings see the spend end-to-end. attemptUsage
         // already holds any completed-but-rejected attempts (e.g. a persistent schema miss).
-        if (err instanceof AgentError && err.usage) attemptUsage = addUsage(attemptUsage, err.usage)
+        if (err !== counted && err instanceof AgentError && err.usage) attemptUsage = addUsage(attemptUsage, err.usage)
         const usage = callUsage()
         this.totalUsage = addUsage(this.totalUsage, usage)
         this.o.journal.append({
@@ -1205,7 +1216,7 @@ export class Runtime {
             return undefined
           })
           this.remoteBranches.delete(checkout.branch)
-          if (fallbacks.length > 0) await settleHandovers(collected?.head ?? checkout.origin, checkout.origin)
+          if (fallbacks.length > 0) await settleHandovers(checkout.origin, [collected?.head ?? checkout.origin]).catch(unsettled)
           if (collected?.changed) {
             this.o.events.emit({
               type: "agent",
@@ -1223,7 +1234,11 @@ export class Runtime {
           }
         }
         if (worktree) {
-          if (fallbacks.length > 0) await headOf(worktree.path).then((head) => settleHandovers(head, worktree!.base!)).catch((err: Error) => this.log(`[${label}] ${err.message}`))
+          if (fallbacks.length > 0) {
+            // The branch is what the call reports; the worker may have left the checkout elsewhere.
+            await Promise.all([headOf(worktree.path), ...(outcome === "done" ? [headOf(worktree.gitRoot, `refs/heads/${worktree.branch}`)] : [])])
+              .then((tips) => settleHandovers(worktree!.base!, tips)).catch(unsettled)
+          }
           // Thread the creation-time base through teardown (H10): the git-config fallback lives in
           // the SHARED .git/config, so parallel worktrees overwrite each other (last-writer-wins).
           const teardown = await this.worktreeMutex
@@ -1328,10 +1343,9 @@ export class Runtime {
     const gitRoot = await findGitRoot(spec.cwd)
     if (!gitRoot) throw new WorkflowError("worktree: true requires the cwd to be a git repository")
     const args = { gitRoot, runId: this.o.runId, index, branch: typeof wt === "string" ? wt : undefined }
-    const created = await this.worktreeMutex.run(async () => {
-      if (!resumed) return createWorktree(args)
-      return await reopenWorktree(args) ?? createWorktree({ ...args, start: await new HandoverRefs(gitRoot, args.runId, index).latest() })
-    })
+    const created = await this.worktreeMutex.run(() => resumed
+      ? resumeWorktree(args, new HandoverRefs(gitRoot, args.runId, index), (message) => this.log(`agent ${index}: ${message}`))
+      : createWorktree(args))
     spec.cwd = created.path
     if (writable) spec.sandbox = "workspace-write"
     spec.instructions = `${spec.instructions ?? ""}\n\nYou are in an isolated git worktree at ${created.path}; changes here do not affect the main directory or other agents.`.trim()
@@ -1368,7 +1382,7 @@ export class Runtime {
     return placed
   }
 
-  private async setupRemote(spec: AgentSpec, machine: RemoteMachine, wt: boolean | string | undefined, branches: string[], index: number, signal: AbortSignal, continues: RemoteCheckout | undefined, resumed: boolean): Promise<RemoteCheckout> {
+  private async setupRemote(spec: AgentSpec, machine: RemoteMachine, wt: boolean | string | undefined, branches: string[], index: number, signal: AbortSignal, continues: RemoteCheckout | undefined, keepWork: boolean, resumed: boolean): Promise<RemoteCheckout> {
     const gitRoot = await findGitRoot(spec.cwd)
     if (!gitRoot) throw new WorkflowError(`machine: ${machine.label} requires the cwd to be a git repository`)
     const branch = typeof wt === "string" ? wt : `aw/${this.o.runId}-${index}`
@@ -1377,6 +1391,7 @@ export class Runtime {
       throw new AgentError({ provider: spec.provider, code: "unsupported_option", message: `branch ${branch} is already the target of another running agent in this run` })
     }
     this.remoteBranches.add(branch)
+    const saved = new HandoverRefs(gitRoot, this.o.runId, index)
     let checkout: RemoteCheckout
     try {
       checkout = await RemoteCheckout.prepare({
@@ -1388,7 +1403,8 @@ export class Runtime {
         branch,
         branches,
         ...(continues ? { continues } : {}),
-        ...(resumed ? { start: await new HandoverRefs(gitRoot, this.o.runId, index).latest(progressRef(this.o.runId, index)) } : {}),
+        ...(keepWork ? { keep: (head) => saved.keep(head) } : {}),
+        ...(resumed ? { start: await saved.latest(progressRef(this.o.runId, index)) } : {}),
         lock: (fn) => this.worktreeMutex.run(fn),
       }, signal)
     } catch (err) {

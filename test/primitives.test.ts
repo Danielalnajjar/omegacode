@@ -103,6 +103,7 @@ function build(opts: {
   ac?: AbortController
   declaredPhases?: Array<{ title: string; detail?: string }>
   machines?: MachinePlan
+  stillRunningPid?: number
 } = {}): Built {
   const home = mkdtempSync(join(tmpdir(), "omega-prim-"))
   const prev = process.env.OMEGACODE_HOME
@@ -125,6 +126,7 @@ function build(opts: {
     signal: ac.signal,
     declaredPhases: opts.declaredPhases,
     machines: opts.machines,
+    stillRunningPid: opts.stillRunningPid,
   })
   return {
     runtime,
@@ -1628,6 +1630,90 @@ test("claudeFallback: a resume after a switch carries on from the saved work, an
     assert.match(second.worker.calls[0]!.prompt, /the run ended before it finished[\s\S]*add one\.txt[\s\S]*add two\.txt/)
     const kept = git("for-each-ref", "--format=%(refname)", "refs/omegacode/handover/").split("\n")
     assert.equal(git("show", `${kept.at(-1)}:two.txt`), "two.txt")
+  } finally {
+    second.cleanup()
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test("claudeFallback: a stopped worker's late usage counts before the budget check and on the last account", async () => {
+  const hang = (out: number) => (_spec: AgentSpec, ctx: { signal: AbortSignal }) => new Promise<never>((_resolve, reject) => ctx.signal.addEventListener("abort", () => reject(new AgentInterrupted(undefined, tokens(out))), { once: true }))
+  for (const [budget, calls] of [[5, 1], [100, 2]] as const) {
+    const b = build({ defaults: { agentTimeoutMs: 100, budget }, hooks: { run: hang(7) } })
+    try {
+      await assert.rejects(runBody(b, `return await agent("x", { ${PINNED}, claudeFallback: "second" })`), /wall-clock limit/)
+      assert.equal(b.worker.calls.length, calls)
+      assert.equal(b.runtime.totalUsage.outputTokens, 7 * calls)
+    } finally { b.cleanup() }
+  }
+})
+
+test("claudeFallback: no account takes over from a worker that has not ended", async () => {
+  const { repo } = handoverRepo()
+  const b = build({ defaults: { cwd: repo, agentTimeoutMs: 500 }, hooks: { run: (spec) => {
+    writeFileSync(join(spec.cwd, "half.txt"), "half")
+    return new Promise(() => {})
+  } } })
+  try {
+    await assert.rejects(runBody(b, `return await agent("x", { ${PINNED}, claudeFallback: "second", worktree: true })`), /wall-clock limit/)
+    assert.equal(b.worker.calls.length, 1)
+    assert.equal(readFileSync(join(b.worker.calls[0]!.cwd, "half.txt"), "utf8"), "half")
+  } finally {
+    b.cleanup()
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test("claudeFallback: commits missing from the reported branch stay on a ref, wherever the last worker left HEAD", async () => {
+  const { repo, git } = handoverRepo()
+  const b = build({ defaults: { cwd: repo }, hooks: { run: async (spec, _ctx, call) => {
+    if (call === 0) {
+      commitFile(spec.cwd, "one.txt")
+      throw quota()
+    }
+    execFileSync("git", ["checkout", "-q", "--detach"], { cwd: spec.cwd })
+    execFileSync("git", ["branch", "-f", "aw/run_test-1", "main"], { cwd: spec.cwd })
+    return { text: "finished", status: "completed", usage: tokens(1) }
+  } } })
+  try {
+    assert.equal(await runBody(b, `return await agent("build it", { ${PINNED}, claudeFallback: "second", worktree: true })`), "finished")
+    assert.equal(git("show", "refs/omegacode/handover/run_test-1/1:one.txt"), "one.txt")
+  } finally {
+    b.cleanup()
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test("claudeFallback: a resume keeps a checkout Git cannot read, starts from the branch, and refuses a run still going", async () => {
+  const { repo } = handoverRepo()
+  const body = `return await agent("build it", { ${PINNED}, claudeFallback: "second", worktree: true })`
+  const ac = new AbortController()
+  const first = build({ ac, defaults: { cwd: repo }, hooks: { run: async (spec) => {
+    commitFile(spec.cwd, "one.txt")
+    writeFileSync(join(spec.cwd, "half.txt"), "half")
+    ac.abort()
+    throw new AgentInterrupted()
+  } } })
+  let loaded: LoadedJournal
+  try {
+    await assert.rejects(runBody(first, body), AgentInterrupted)
+    loaded = Journal.load("run_test")
+  } finally { first.cleanup() }
+  const worktrees = join(repo, ".omegacode", "worktrees")
+  const busy = build({ loaded, stillRunningPid: 1, defaults: { cwd: repo } })
+  try {
+    await assert.rejects(runBody(busy, body), /still running in process 1/)
+    assert.equal(busy.worker.calls.length, 0)
+  } finally { busy.cleanup() }
+  writeFileSync(join(worktrees, "run_test-1", ".git"), "gitdir: /nowhere\n")
+  const second = build({ loaded, defaults: { cwd: repo }, hooks: { run: async (spec) => {
+    assert.ok(existsSync(join(spec.cwd, "one.txt")))
+    return { text: "finished", status: "completed", usage: tokens(1) }
+  } } })
+  try {
+    assert.equal(await runBody(second, body), "finished")
+    const aside = readdirSync(worktrees).find((name) => name.startsWith("run_test-1-unreadable-"))
+    assert.equal(readFileSync(join(worktrees, aside!, "half.txt"), "utf8"), "half")
   } finally {
     second.cleanup()
     rmSync(repo, { recursive: true, force: true })

@@ -131,6 +131,8 @@ export interface RemoteCheckoutArgs {
   continues?: RemoteCheckout
   /** A resumed agent's saved work: start from this commit instead of the run's `HEAD`. */
   start?: string
+  /** Called before the branch moves to `head`, so a run that dies in between still finds that work. */
+  keep?: (head: string) => Promise<void>
   /** Serializes this run's mutations of the local repository (the runtime's worktree mutex). */
   lock: LocalGitLock
 }
@@ -283,6 +285,7 @@ export class RemoteCheckout {
       await drop(this.progressRef)
       return { changed: false }
     }
+    await this.a.keep?.(head)
     const worktrees = await git(gitRoot, ["worktree", "list", "--porcelain"])
     if (worktrees.split("\n").includes(`branch refs/heads/${branch}`)) {
       throw new Error(`branch ${branch} is checked out in a local worktree; the agent's commits are kept at ${kept}`)

@@ -12,7 +12,7 @@ import { PassThrough } from "node:stream"
 import { fileURLToPath } from "node:url"
 import { runWorkflow } from "../src/runtime/run.ts"
 import { loadRunStatus } from "../src/runtime/run-store.ts"
-import { Journal } from "../src/runtime/journal.ts"
+import { Journal, runDir } from "../src/runtime/journal.ts"
 import { MachineError, resolveMachines, type LiveMachine, type MachineSources, type RemoteMachine } from "../src/remote/machines.ts"
 import { planMachines, RemoteWorker } from "../src/remote/agent.ts"
 import { remoteCall, type RemoteTransport } from "../src/remote/client.ts"
@@ -613,6 +613,14 @@ test("claudeFallback on a machine: a resume starts from the work the failed call
     const failed = await runWorkflow({ ...opts, remoteTransport: cutSecond })
     assert.equal(failed.status, "failed")
     assert.equal(git(f.repo, ["show", `aw/${failed.runId}-1:dirty-x.txt`]), "half")
+    // While another process beats the run's heartbeat, every resume is refused and leaves the file to it.
+    const heartbeat = join(runDir(failed.runId), ".heartbeat")
+    writeFileSync(heartbeat, String(process.ppid))
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.match(String((await runWorkflow({ ...opts, resumeRunId: failed.runId, remoteTransport: f.transport })).error), /still running in process/)
+    }
+    assert.equal(readFileSync(heartbeat, "utf8"), String(process.ppid))
+    rmSync(heartbeat)
     const resumed = await runWorkflow({ ...opts, resumeRunId: failed.runId, remoteTransport: f.transport })
     assert.equal(resumed.status, "completed", resumed.error)
     assert.equal(git(f.repo, ["log", "--format=%s", `main..aw/${failed.runId}-1`]), "add second-x.txt\nomegacode: uncommitted changes left by agent 1\nadd x.txt")

@@ -1056,7 +1056,6 @@ export class Runtime {
           }
           handovers.push(handover)
           attemptUsage = emptyUsage()
-          this.o.journal.append({ type: "handover", key, index, ...handover })
           const checkout = checkoutOf()
           // Stopped before it had its checkout, a worker leaves nothing to describe.
           const prompt = isolated && !checkout ? callSpec.prompt : await handoverPrompt({

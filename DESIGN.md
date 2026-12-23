@@ -281,7 +281,7 @@ string, claudeAgent?: string, claudeProfile?: string, claudeFallback?: string | 
   `claudeFallback` names the profiles that take the call over on `agent_timeout` or an
   `AgentError.accountLimit` failure: one `agent()` call, one checkout and one journal key, with a new
   worker, time limit and prompt per account. The key leaves it out, like `machine`, because it says who
-  may run the call, not what it asks. The journal gets a `handover` entry per switch, and the `result`
+  may run the call, not what it asks. `events.jsonl` gets a `handover` record per switch, and the journal's `result`
   entry's usage covers every worker.
   `codexChildRole`, `codexWebSearch`, and `codexNetworkAccess` are Codex-only; child-role construction
   is accepted only from exact provider-owned parent, role, and completed-turn metadata, never from

@@ -1563,9 +1563,8 @@ test("claudeFallback: a timed-out worker's commit and uncommitted file reach the
     // Contained in the finished branch, so the safety ref is gone.
     assert.equal(git("for-each-ref", "refs/omegacode/"), "")
 
-    const journal = readFileSync(join(b.home, "runs", "run_test", "journal.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as JournalEntry)
-    const handover = journal.find((e) => e.type === "handover")
-    assert.ok(handover?.type === "handover")
+    const [handover] = b.sink.events.flatMap((e) => e.type === "agent" && e.handover ? [e.handover] : [])
+    assert.ok(handover)
     assert.equal(handover.reason, "time-limit")
     assert.equal(handover.claudeProfileLabel, "First Max")
     assert.equal(handover.usage.outputTokens, 7)

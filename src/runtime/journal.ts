@@ -5,7 +5,6 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, write
 import { dirname, join } from "node:path"
 import { homedir } from "node:os"
 import type { AgentStatus, AgentUsage, Effort, ProviderId } from "../dsl/types.js"
-import type { Handover } from "./events.js"
 import type { DispatchOrigin } from "./provider-gate.js"
 
 export interface JournalMeta {
@@ -63,14 +62,7 @@ export interface JournalResult {
   claudeProfileLabel?: string
 }
 
-/** A handover inside one call; the call's `result` entry follows with the usage of all its workers. */
-export interface JournalHandover extends Handover {
-  type: "handover"
-  key: string
-  index: number
-}
-
-export type JournalEntry = { type: "origin"; origin: DispatchOrigin } | JournalMeta | JournalStarted | JournalHandover | JournalResult
+export type JournalEntry = { type: "origin"; origin: DispatchOrigin } | JournalMeta | JournalStarted | JournalResult
 
 export interface LoadedJournal {
   origin?: DispatchOrigin

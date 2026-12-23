@@ -263,14 +263,19 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   // a "started" run with a stale heartbeat as dead, instead of a perpetual spinner.
   const heartbeatFile = join(runDir(runId), ".heartbeat")
   const stillRunningPid = opts.resumeRunId === undefined ? undefined : beatingPid(heartbeatFile)
-  let errorCode: RunErrorCode | undefined
-  const beat = (): void => {
-    const now = Date.now()
+  /** While the earlier attempt lives, the file stays its own, so a further resume still finds it. */
+  const markBeat = (content: string): void => {
+    if (stillRunningPid !== undefined && alive(stillRunningPid)) return
     try {
-      writeFileSync(heartbeatFile, String(process.pid))
+      writeFileSync(heartbeatFile, content)
     } catch {
       // best effort — never let heartbeat failure break a run
     }
+  }
+  let errorCode: RunErrorCode | undefined
+  const beat = (): void => {
+    const now = Date.now()
+    markBeat(String(process.pid))
     if (ac.signal.aborted) return
     let criticalStartupActive = false
     if (!sawCriticalProgress) {
@@ -515,7 +520,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       events.emit({ type: "log", message: problem })
     }
     // The run is over, though this process may live on.
-    try { writeFileSync(heartbeatFile, "") } catch { /* best effort, as above */ }
+    markBeat("")
     process.removeListener("SIGINT", onSig)
     process.removeListener("SIGTERM", onSig)
     opts.signal?.removeEventListener("abort", onSig)

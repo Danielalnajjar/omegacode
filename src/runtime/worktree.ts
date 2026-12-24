@@ -122,7 +122,8 @@ async function pruneStaleWorktree(gitRoot: string, path: string): Promise<void> 
   // goes on committing to the branch beside the new one.
   // (Path-matching `worktree list` is unreliable across symlink canonicalization, so we don't gate
   // on it — we just unconditionally clear the target path.)
-  if (existsSync(path)) await stopProcessesIn(path)
+  // Windows has no way here to list the processes in a directory.
+  if (process.platform !== "win32" && existsSync(path)) await stopProcessesIn(path)
   await git(gitRoot, ["worktree", "unlock", path]).catch(() => {})
   await git(gitRoot, ["worktree", "remove", "--force", path]).catch(() => {})
   // A missing-but-locked registration needs prune after the unlock above.

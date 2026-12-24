@@ -25,6 +25,7 @@ export type AgentSnapshot = {
   promptPreview?: string
   resultPreview?: string
   error?: string
+  refused?: boolean
   t: number
 }
 
@@ -46,6 +47,20 @@ export function countAgentStates(states: Iterable<AgentState>): AgentCounts {
   return counts
 }
 
+/** An agent() call turned down before any worker started. It also counts as failed. */
+export interface Refusal {
+  label: string
+  error: string
+}
+
+/** How many calls were refused and why, each reason once with the calls it stopped. */
+export function describeRefusals(refused: Refusal[]): string {
+  const byReason = new Map<string, string[]>()
+  for (const { label, error } of refused) byReason.set(error, [...(byReason.get(error) ?? []), label])
+  const reasons = [...byReason].map(([error, labels]) => `${error} (${labels.slice(0, 3).join(", ")}${labels.length > 3 ? `, +${labels.length - 3} more` : ""})`)
+  return `${refused.length} agent(s) refused before starting: ${reasons.join("; ")}`
+}
+
 export interface PhaseSnapshot {
   index: number
   title: string
@@ -58,6 +73,7 @@ export interface RunSnapshot {
   runId: string
   status: RunStatus
   agentCounts: AgentCounts
+  refused: Refusal[]
   name?: string
   workflowFile?: string
   error?: string
@@ -134,6 +150,7 @@ export function foldSnapshotRaw(runId: string, events: WorkflowEvent[]): RunSnap
 export function foldSnapshot(runId: string, events: WorkflowEvent[], lastBeat?: number, raw = false): RunSnapshot {
   const agentByIndex = new Map<number, AgentSnapshot>()
   const currentAttemptStates = new Map<number, AgentState>()
+  const refused = new Map<number, Refusal>()
   const phaseByIndex = new Map<number, PhaseSnapshot>()
   const logs: Array<{ t: number; message: string }> = []
   let status: RunStatus = "unknown"
@@ -153,6 +170,9 @@ export function foldSnapshot(runId: string, events: WorkflowEvent[], lastBeat?: 
           error = undefined
           errorCode = undefined
           currentAttemptStates.clear()
+          refused.clear()
+          // Refused calls are not journaled, so this attempt may give their indices to other agents.
+          for (const [index, agent] of agentByIndex) if (agent.refused) agentByIndex.delete(index)
           if (startedAt === undefined) startedAt = ev.t
           if (ev.workflowFile) workflowFile = ev.workflowFile
           if (ev.workflowName) workflowName = ev.workflowName
@@ -176,6 +196,7 @@ export function foldSnapshot(runId: string, events: WorkflowEvent[], lastBeat?: 
       }
       case "agent": {
         currentAttemptStates.set(ev.index, ev.state)
+        if (ev.refused) refused.set(ev.index, { label: ev.label, error: ev.error ?? "" })
         const prev = agentByIndex.get(ev.index)
         const next: AgentSnapshot = {
           index: ev.index,
@@ -197,6 +218,7 @@ export function foldSnapshot(runId: string, events: WorkflowEvent[], lastBeat?: 
           promptPreview: ev.promptPreview ?? prev?.promptPreview,
           resultPreview: ev.resultPreview ?? prev?.resultPreview,
           error: ev.error ?? prev?.error,
+          refused: ev.refused,
           t: ev.t,
         }
         agentByIndex.set(ev.index, next)
@@ -226,7 +248,7 @@ export function foldSnapshot(runId: string, events: WorkflowEvent[], lastBeat?: 
 
   const name = workflowName ?? (workflowFile ? basename(workflowFile).replace(/\.workflow\.[cm]?[jt]s$/i, "").replace(/\.[cm]?[jt]s$/i, "") : undefined)
   const finalStatus = raw ? status : applyDeadman(status, startedAt, lastBeat)
-  return { runId, status: finalStatus, agentCounts: countAgentStates(currentAttemptStates.values()), name, workflowFile, error, errorCode, startedAt, endedAt, phases, agents, logs }
+  return { runId, status: finalStatus, agentCounts: countAgentStates(currentAttemptStates.values()), refused: [...refused.values()], name, workflowFile, error, errorCode, startedAt, endedAt, phases, agents, logs }
 }
 
 export function applyDeadman(status: RunStatus, startedAt: number | undefined, lastBeat: number | undefined): RunStatus {

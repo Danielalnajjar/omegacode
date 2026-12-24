@@ -225,6 +225,27 @@ test("a new VM still on its image's build is waited for, and refused with that r
   })
 })
 
+test("one failed call does not end the wait for a new VM's build; an abort does", async () => {
+  await withFixture(async (f) => {
+    let hellos = 0
+    const dropped: RemoteTransport = () => spawn(process.execPath, ["-e", "process.exit(255)"], { stdio: ["pipe", "pipe", "pipe"] }) as ReturnType<RemoteTransport>
+    const flaky: RemoteTransport = (machine, command) => ++hellos > 1 ? f.transport(machine, command) : dropped(machine, command)
+    const plan = await planMachines(["Far"], flaky, f.sources, [], { waitMs: 60_000, signal: new AbortController().signal })
+    assert.equal(plan.remotes().length, 1)
+    assert.equal(hellos, 2)
+
+    const stop = new AbortController()
+    const abortedCall: RemoteTransport = (machine, command) => {
+      hellos++
+      stop.abort()
+      return dropped(machine, command)
+    }
+    hellos = 0
+    await assert.rejects(planMachines(["Far"], abortedCall, f.sources, [], { waitMs: 60_000, signal: stop.signal }), /Far Machine is unreachable/)
+    assert.equal(hellos, 1)
+  })
+})
+
 test("a machine refuses an agent option it does not understand rather than run without it", async () => {
   await withFixture(async (f) => {
     const machine: RemoteMachine = { hostId: "host_far", label: "Far Machine", ssh: "me@far" }
@@ -273,12 +294,13 @@ test("an agent naming an undeclared machine aborts the run", async () => {
   })
 })
 
-test("a provider the machine table does not list for that machine fails the agent", async () => {
+test("a provider the machine table does not list for that machine is refused, and the run fails when no other agent ran", async () => {
   await withFixture(async (f) => {
     const file = workflow(f, `return await parallel([() => agent("hi", { machine: "Far", provider: "claude-code", model: "x" }), () => agent("hi", { machine: "Far", provider: "acp-antigravity", model: "gemini-4-neon" })])`)
     const out = await runWorkflow({ file, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: f.transport })
-    assert.equal(out.status, "completed")
-    assert.deepEqual(out.result, [null, null])
+    assert.equal(out.status, "failed")
+    assert.equal(out.refused.length, 2)
+    assert.match(out.error ?? "", /no agent started: 2 agent\(s\) refused before starting/)
     assert.deepEqual(calls(f), [])
   })
 })

@@ -51,7 +51,8 @@ function nextGeneration(): number {
 /**
  * Resolve the declared machines and prove each remote one answers `hello` in-band with this
  * protocol version, this build, and the host id it was chosen as. Runs before the first agent starts; every
- * problem is reported at once. `build`: machines still on another build get this long to change to this one.
+ * problem is reported at once. `build`: machines still on another build get this long to change to this one,
+ * and a call that fails meanwhile is made again.
  */
 export async function planMachines(names: string[], transport: RemoteTransport, sources: MachineSources = defaultMachineSources, extra: MachineEntry[] = [], build?: { waitMs: number; signal: AbortSignal }): Promise<MachinePlan> {
   const plan = await resolveMachines(names, sources, extra)
@@ -61,8 +62,12 @@ export async function planMachines(names: string[], transport: RemoteTransport, 
     let hello: HelloReply
     try {
       for (;;) {
-        hello = (await remoteCall({ machine, transport, command: "hello", request: {}, signal: build?.signal, timeoutMs: build ? BUILD_HELLO_TIMEOUT_MS : HELLO_TIMEOUT_MS, abortGraceMs: 0, anyProtocol: true })) as HelloReply
-        if ((hello?.protocol === PROTOCOL_VERSION && hello.build === buildId()) || Date.now() >= until) break
+        try {
+          hello = (await remoteCall({ machine, transport, command: "hello", request: {}, signal: build?.signal, timeoutMs: build ? BUILD_HELLO_TIMEOUT_MS : HELLO_TIMEOUT_MS, abortGraceMs: 0, anyProtocol: true })) as HelloReply
+          if ((hello?.protocol === PROTOCOL_VERSION && hello.build === buildId()) || Date.now() >= until) break
+        } catch (err) {
+          if (build?.signal.aborted || Date.now() >= until) throw err
+        }
         await sleep(BUILD_POLL_MS, undefined, { signal: build?.signal })
       }
     } catch (err) {

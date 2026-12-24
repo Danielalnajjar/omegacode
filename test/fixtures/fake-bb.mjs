@@ -10,6 +10,7 @@
 // on a VM runs its --command there (fake-terminal.mjs), as OmegaCode's relay terminals need;
 // BB takes the first spawn named $FAKE_BB_SPAWN_UNANSWERED but its answer is lost; with
 // $FAKE_BB_ARCHIVE_FAIL set, archiving fails. The first VM named $FAKE_BB_STUCK stays in "provisioning". A VM whose home has a `lost` file is disconnected, as a suspended one is.
+// With $FAKE_BB_MOVED_TO set, only a call whose $BB_SERVER_URL is that address reaches the server.
 // `terminal send --stdin` and `terminal wait --since-seq` reach it, with byte offsets as sequences.
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
@@ -26,6 +27,10 @@ const flag = (name) => {
   return i < 0 ? undefined : args[i + 1]
 }
 appendFileSync(join(dir, "calls.log"), JSON.stringify(args) + "\n")
+if (process.env.FAKE_BB_MOVED_TO && process.env.BB_SERVER_URL !== process.env.FAKE_BB_MOVED_TO) {
+  process.stderr.write(`Error: Cannot connect to BB server at ${process.env.BB_SERVER_URL} (connect ECONNREFUSED 127.0.0.1:1). Is the server running?\n`)
+  process.exit(1)
+}
 
 // Relay terminal input and output are files, so a long wait holds no state lock.
 const terminalFile = (id, ext) => join(dir, "terminals", id + ext)

@@ -165,6 +165,17 @@ class WorkerDeadline {
   }
 }
 
+interface PhaseRef {
+  index: number
+  title: string
+}
+
+/** How far one agent() call got: its display index once it has one, and whether it was queued. */
+interface AgentCall {
+  index?: number
+  queued?: boolean
+}
+
 export interface StartCriticalAgent {
   index?: number
   failed: boolean
@@ -244,7 +255,7 @@ export class Runtime {
   private displayIndex = 0
   private agentCalls = 0
   private phaseIndex = 0
-  private currentPhase: { index: number; title: string } | undefined
+  private currentPhase: PhaseRef | undefined
   private readonly phaseByTitle = new Map<string, number>()
   // Phases that have emitted their non-pending event. A declared phase reserves its index (and
   // emits a pending event) at construction, but is only "announced" when phase() reaches it —
@@ -506,20 +517,46 @@ export class Runtime {
       ? { failed: false }
       : undefined
     if (startup) observeStartup?.(startup)
+    const call: AgentCall = {}
+    const ambientPhase = this.currentPhase
     // Track every agent() promise so the run loop can await settlement (an agent() launched without
     // `await` would otherwise reject after the body "completed" → unhandledRejection crash).
-    const p = this.agentImpl<T>(prompt, opts, startup)
+    const p = this.agentImpl<T>(prompt, opts, call, startup)
     this.inFlight.add(p)
     const done = () => this.inFlight.delete(p)
     p.then(done, (error) => {
       done()
       if (providerHeld(error)) this.hold ??= error
+      // A stopped or held run turned the call down, not the call's own fault.
+      else if (!call.queued && !this.o.signal.aborted) this.recordRefusal(prompt, opts, call.index, ambientPhase, error)
       if (startup && !isControlFlow(error)) {
         startup.failed = true
         observeStartup?.(startup)
       }
     })
     return p
+  }
+
+  /** A call turned down before it was queued has no events of its own; without this one the run would not count it. */
+  private recordRefusal(prompt: string, opts: AgentOpts | undefined, index: number | undefined, ambientPhase: PhaseRef | undefined, error: unknown): void {
+    const phase = this.phaseOf(opts, ambientPhase)
+    this.o.events.emit({
+      type: "agent",
+      index: index ?? ++this.displayIndex,
+      phaseIndex: phase?.index,
+      phaseTitle: phase?.title,
+      label: opts?.label ?? (typeof prompt === "string" ? firstLine(prompt) : "agent"),
+      provider: opts?.provider ?? this.o.defaults.provider,
+      model: opts?.model ?? this.o.defaults.model,
+      state: "failed",
+      refused: true,
+      error: error instanceof Error ? error.message : String(error),
+    })
+  }
+
+  /** opts.phase overrides the ambient phase() group for this call. */
+  private phaseOf(opts: AgentOpts | undefined, ambient: PhaseRef | undefined): PhaseRef | undefined {
+    return opts?.phase != null ? { index: this.ensurePhase(String(opts.phase)), title: String(opts.phase) } : ambient
   }
 
   /** End a started agent, by display index; one that has not started, or has settled, is left alone. */
@@ -534,7 +571,7 @@ export class Runtime {
     }
   }
 
-  private async agentImpl<T = string>(prompt: string, opts?: AgentOpts, startup?: StartCriticalAgent): Promise<T> {
+  private async agentImpl<T = string>(prompt: string, opts: AgentOpts | undefined, call: AgentCall, startup?: StartCriticalAgent): Promise<T> {
     if (this.o.signal.aborted) throw new AgentInterrupted()
     // Synchronous prefix: chain the key off THIS branch's lineage + local index (concurrency-
     // invariant), then assign the display index (journal-stable, see below).
@@ -575,10 +612,10 @@ export class Runtime {
     // truncates only its OWN transcript, and a cached replay's drilldown finds the original one.
     // Keys not in the journal allocate fresh indices past the journaled maximum (no collision).
     const index = this.o.loaded.indexByKey.get(key) ?? ++this.displayIndex
+    call.index = index
     if (startup) startup.index = index
     const label = opts?.label ?? firstLine(spec.prompt)
-    // opts.phase overrides the ambient phase() group for this call.
-    const phaseRef = opts?.phase != null ? { index: this.ensurePhase(String(opts.phase)), title: String(opts.phase) } : this.currentPhase
+    const phaseRef = this.phaseOf(opts, this.currentPhase)
     const phaseIndex = phaseRef?.index
     const phaseTitle = phaseRef?.title
 
@@ -629,6 +666,7 @@ export class Runtime {
     const signIn = () => Promise.all(routes.map((route) => this.signinBarrier(route, machine)))
     const [unlaunchable] = await signIn()
 
+    call.queued = true
     this.o.events.emit({
       type: "agent",
       ...where,
@@ -1206,6 +1244,7 @@ export class Runtime {
           cacheCreationInputTokens: usage.cacheCreationInputTokens,
           costUsd: usage.costUsd,
           error: message,
+          ...(unlaunchable !== undefined && !skipped ? { refused: true } : {}),
           ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
         })
         if (skipped) return null as T

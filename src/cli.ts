@@ -6,11 +6,11 @@ import { get as httpGet } from "node:http"
 import { homedir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
-import { newRunId, runWorkflow, type RunOverrides } from "./runtime/run.js"
+import { newRunId, runWorkflow, type RunOutcome, type RunOverrides } from "./runtime/run.js"
 import { compileWorkflowBody, parseWorkflow, WorkflowSyntaxError } from "./runtime/sandbox.js"
 import { listWorkflows, resolveWorkflowName, WorkflowNotFoundError } from "./runtime/registry.js"
 import { dataRoot, Journal, JournalNotFoundError, listRunIds, ResumePreconditionError, runDir } from "./runtime/journal.js"
-import { expectedLogPath, isValidRunId, listRuns, loadRunStatus, parseEvents, type AgentCounts, type AgentSnapshot, type RunStatusSnapshot } from "./runtime/run-store.js"
+import { describeRefusals, expectedLogPath, isValidRunId, listRuns, loadRunStatus, parseEvents, type AgentCounts, type AgentSnapshot, type RunStatusSnapshot } from "./runtime/run-store.js"
 import { requestSkip } from "./runtime/skip.js"
 import { WorkflowError } from "./runtime/primitives.js"
 import { MachineError } from "./remote/machines.js"
@@ -560,20 +560,22 @@ async function cmdRun(flags: Flags): Promise<void> {
   if (flags.json === true) {
     const url = base ? `${base}#/run/${outcome.runId}` : undefined
     process.stdout.write(JSON.stringify({
-      runId: outcome.runId, status: outcome.status, agentCounts: outcome.agentCounts, url,
+      runId: outcome.runId, status: outcome.status, agentCounts: outcome.agentCounts, refused: outcome.refused, url,
       result: outcome.result, error: outcome.error, errorCode: outcome.errorCode,
     }, null, 2) + "\n")
-    if (outcome.status === "completed") warnFailedAgents(outcome.agentCounts, outcome.runId)
+    warnFailedAgents(outcome)
     if (outcome.status !== "completed") process.exitCode = 1
     else failWhenNoAgentSucceeded(outcome.agentCounts)
   } else if (outcome.status === "completed") {
     const r = outcome.result
     process.stdout.write((typeof r === "string" ? r : JSON.stringify(r, null, 2)) + "\n")
-    process.stderr.write(`agents: ${outcome.agentCounts.done} done, ${outcome.agentCounts.failed} failed, ${outcome.agentCounts.unfinished} unfinished\n`)
+    process.stderr.write(`agents: ${outcome.agentCounts.done} done, ${failedCount(outcome)}, ${outcome.agentCounts.unfinished} unfinished\n`)
     process.stderr.write(`\nrunId: ${outcome.runId} — resume with: omegacode run ${file} --resume ${outcome.runId}\n`)
+    warnRefusedAgents(outcome)
     failWhenNoAgentSucceeded(outcome.agentCounts)
   } else {
     process.stderr.write(`\n${outcome.status}: ${outcome.error ?? ""}\nresume with: omegacode run ${file} --resume ${outcome.runId}\n`)
+    warnRefusedAgents(outcome)
     process.exitCode = 1
   }
 }
@@ -809,10 +811,26 @@ function isTerminalStatus(status: RunStatusSnapshot["status"]): boolean {
   return status === "completed" || status === "failed" || status === "interrupted" || status === "stale"
 }
 
+type RunFailures = Pick<RunOutcome, "runId" | "agentCounts" | "refused" | "error"> & { status: RunStatusSnapshot["status"] }
+
 /** A run completes past agents that failed inside parallel or pipeline, so its status alone hides them. */
-function warnFailedAgents(counts: AgentCounts, runId: string): void {
-  if (counts.failed === 0) return
-  process.stderr.write(`warning: ${counts.failed} agent(s) failed; unless the workflow handled the failure, their results are null. Rerun only them: repeat the original omegacode run command, including its --args or --args-file and provider flags, with --resume ${runId}\n`)
+function warnFailedAgents(run: RunFailures): void {
+  warnRefusedAgents(run)
+  const failed = run.agentCounts.failed - run.refused.length
+  if (run.status !== "completed" || failed === 0) return
+  process.stderr.write(`warning: ${failed} agent(s) failed; unless the workflow handled the failure, their results are null. Rerun only them: repeat the original omegacode run command, including its --args or --args-file and provider flags, with --resume ${run.runId}\n`)
+}
+
+/** Calls that never started. A resume refuses them again until what the reason names is fixed. */
+function warnRefusedAgents(run: RunFailures): void {
+  if (run.refused.length === 0) return
+  const line = describeRefusals(run.refused)
+  // A run in which none started says so in its own error.
+  if (!run.error?.includes(line)) process.stderr.write(`warning: ${line}. Fix the cause before you resume the run\n`)
+}
+
+function failedCount({ agentCounts, refused }: Pick<RunFailures, "agentCounts" | "refused">): string {
+  return `${agentCounts.failed} failed${refused.length > 0 ? ` (${refused.length} refused before starting)` : ""}`
 }
 
 /**
@@ -827,13 +845,13 @@ function failWhenNoAgentSucceeded(counts: AgentCounts): void {
 }
 
 function writeStatus(snapshot: RunStatusSnapshot, flags: Flags): void {
-  if (snapshot.status === "completed") warnFailedAgents(snapshot.agentCounts, snapshot.runId)
+  warnFailedAgents(snapshot)
   if (flags.json === true) {
     process.stdout.write(JSON.stringify(snapshot, null, 2) + "\n")
     return
   }
   process.stdout.write(`${snapshot.runId}  ${snapshot.status}\n`)
-  process.stdout.write(`agents: ${snapshot.agentCounts.done} done, ${snapshot.agentCounts.failed} failed, ${snapshot.agentCounts.unfinished} unfinished${snapshot.agentCounts.skipped > 0 ? `, ${snapshot.agentCounts.skipped} skipped` : ""}\n`)
+  process.stdout.write(`agents: ${snapshot.agentCounts.done} done, ${failedCount(snapshot)}, ${snapshot.agentCounts.unfinished} unfinished${snapshot.agentCounts.skipped > 0 ? `, ${snapshot.agentCounts.skipped} skipped` : ""}\n`)
   process.stdout.write(`runDir: ${snapshot.runDir}\n`)
   if (snapshot.workflowFile) process.stdout.write(`workflow: ${snapshot.workflowFile}\n`)
   if (snapshot.error) process.stdout.write(`error: ${snapshot.error}\n`)

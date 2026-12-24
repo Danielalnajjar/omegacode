@@ -349,6 +349,41 @@ describe("CLI end-to-end (--fake)", () => {
     assert.match(waited.stderr, message)
   })
 
+  test("a run whose agents were all refused before starting fails; one with some refused completes and says why", async () => {
+    const bad = `agent("bad " + n, { provider: "claude-code", model: models.sonnet, codexPlugins: ["x@y"] })`
+    const write = (name: string, body: string) => {
+      const path = join(home, `${name}.workflow.js`)
+      writeFileSync(path, `export const meta = { name: "${name}", description: "refused agents" }\n${body}\n`)
+      return path
+    }
+    const all = write("all-refused", `return await parallel([1, 2].map((n) => () => ${bad}))`)
+    const why = /2 agent\(s\) refused before starting: .*codexPlugins are codex-only.* \(bad 1, bad 2\)/
+    const json = await runCli(["run", all, "--fake", "--no-serve", "--json"], { OMEGACODE_HOME: home })
+    assert.equal(json.code, 1, json.stderr)
+    const outcome = JSON.parse(json.stdout)
+    assert.equal(outcome.status, "failed")
+    assert.match(outcome.error, why)
+    assert.deepEqual(outcome.agentCounts, { done: 0, failed: 2, unfinished: 0, skipped: 0 })
+    assert.deepEqual(outcome.refused.map((r: { label: string }) => r.label), ["bad 1", "bad 2"])
+
+    const waited = await runCli(["wait", outcome.runId], { OMEGACODE_HOME: home })
+    assert.equal(waited.code, 1, waited.stderr)
+    assert.match(waited.stdout, why)
+    assert.match(waited.stdout, /0 done, 2 failed \(2 refused before starting\)/)
+
+    const some = write("some-refused", `return await parallel([() => agent("good"), ...[1, 2].map((n) => () => ${bad})])`)
+    const partial = await runCli(["run", some, "--fake", "--no-serve"], { OMEGACODE_HOME: home })
+    assert.equal(partial.code, 0, partial.stderr)
+    assert.match(partial.stderr, why)
+    assert.match(partial.stderr, /1 done, 2 failed \(2 refused before starting\)/)
+
+    // Its resume replays the finished agent and is refused the same calls: the same outcome, not a failed restart.
+    const runId = /runId: (\S+)/.exec(partial.stderr)![1]!
+    const resumed = await runCli(["run", some, "--resume", runId, "--fake", "--no-serve"], { OMEGACODE_HOME: home })
+    assert.equal(resumed.code, 0, resumed.stderr)
+    assert.match(resumed.stderr, why)
+  })
+
   test("run --json exits 1 when the workflow fails", async () => {
     const bad = join(home, "json-throws.workflow.js")
     writeFileSync(bad, `export const meta = { name: "json-throws", description: "throws in body" }\nthrow new Error("boom in foreground json")\n`)

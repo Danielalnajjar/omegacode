@@ -38,6 +38,16 @@ describe("resolveGitDiff", () => {
     assert.equal(r.additions, 3)
   })
 
+  test("default target from a subfolder includes untracked files from the whole repository", async (t) => {
+    const { dir } = repo(t)
+    mkdirSync(join(dir, "sub"))
+    writeFileSync(join(dir, "root-new.ts"), "export const atRoot = true\n")
+    writeFileSync(join(dir, "sub", "sub-new.ts"), "export const inSub = true\n")
+    const r = await resolveGitDiff(join(dir, "sub"))
+    assert.deepEqual(r.files.map((f) => f.path).sort(), ["a.ts", "root-new.ts", "sub/sub-new.ts"])
+    assert.ok(r.diff?.includes("+++ b/root-new.ts") && r.diff.includes("+++ b/sub/sub-new.ts"))
+  })
+
   test("default target on the default branch reviews the latest commit", async (t) => {
     const { dir, git } = repo(t)
     writeFileSync(join(dir, "b.ts"), "export const b = 2\n")

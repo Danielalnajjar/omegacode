@@ -311,7 +311,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   let result: unknown
   let error: string | undefined
   const allFreshAgentsFailed = () => opts.resumeRunId !== undefined && !sawProviderProgress
-    && [...agentStates.values()].includes("failed")
+    && [...agentStates].some(([index, state]) => state === "failed" && !refused.has(index))
   const restartFailure = "All fresh agents failed on resume without any provider progress; inspect the agent errors."
   let deadline: number | undefined
   // Read once, on the first local agent: a run with only remote or replayed agents never reads it.

@@ -376,6 +376,12 @@ describe("CLI end-to-end (--fake)", () => {
     assert.equal(partial.code, 0, partial.stderr)
     assert.match(partial.stderr, why)
     assert.match(partial.stderr, /1 done, 2 failed \(2 refused before starting\)/)
+
+    // Its resume replays the finished agent and is refused the same calls: the same outcome, not a failed restart.
+    const runId = /runId: (\S+)/.exec(partial.stderr)![1]!
+    const resumed = await runCli(["run", some, "--resume", runId, "--fake", "--no-serve"], { OMEGACODE_HOME: home })
+    assert.equal(resumed.code, 0, resumed.stderr)
+    assert.match(resumed.stderr, why)
   })
 
   test("run --json exits 1 when the workflow fails", async () => {

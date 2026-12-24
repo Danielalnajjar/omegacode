@@ -5,7 +5,7 @@ import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, re
 import { get as httpGet } from "node:http"
 import { homedir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
-import { fileURLToPath } from "node:url"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { newRunId, runWorkflow, type RunOutcome, type RunOverrides } from "./runtime/run.js"
 import { compileWorkflowBody, parseWorkflow, WorkflowSyntaxError } from "./runtime/sandbox.js"
 import { listWorkflows, resolveWorkflowName, WorkflowNotFoundError } from "./runtime/registry.js"
@@ -13,6 +13,7 @@ import { dataRoot, Journal, JournalNotFoundError, listRunIds, ResumePrecondition
 import { describeRefusals, expectedLogPath, isValidRunId, listRuns, loadRunStatus, parseEvents, type AgentCounts, type AgentSnapshot, type RunStatusSnapshot } from "./runtime/run-store.js"
 import { requestSkip } from "./runtime/skip.js"
 import { WorkflowError } from "./runtime/primitives.js"
+import { keptCli } from "./remote/build.js"
 import { MachineError } from "./remote/machines.js"
 import { parseTtl, type InstaboxOptions } from "./remote/instabox.js"
 import { startViewer } from "./server/serve.js"
@@ -170,8 +171,14 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   if (flags.help === true) return printHelp()
 
   switch (cmd) {
-    case "run":
-      return cmdRun(flags)
+    case "run": {
+      // The run goes on from its own copy of this build, so an install meanwhile changes nothing for it.
+      const kept = await keptCli()
+      if (!kept) return cmdRun(flags)
+      process.argv[1] = kept
+      await import(pathToFileURL(kept).href)
+      return
+    }
     case "status":
       return cmdStatus(flags)
     case "wait":

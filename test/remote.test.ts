@@ -4,7 +4,7 @@
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { execFileSync, spawn } from "node:child_process"
+import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
@@ -16,7 +16,7 @@ import { Journal, runDir } from "../src/runtime/journal.ts"
 import { MachineError, resolveMachines, type LiveMachine, type MachineSources, type RemoteMachine } from "../src/remote/machines.ts"
 import { planMachines, RemoteWorker } from "../src/remote/agent.ts"
 import { remoteCall, type RemoteTransport } from "../src/remote/client.ts"
-import { buildId } from "../src/remote/build.ts"
+import { buildId, hashCode, installBuildLine, packBuild, remoteBuildLine } from "../src/remote/build.ts"
 import type { AgentSpec } from "../src/dsl/types.ts"
 import { AgentError } from "../src/worker/index.ts"
 import { parseWorkflow, WorkflowSyntaxError } from "../src/runtime/sandbox.ts"
@@ -212,20 +212,50 @@ test("a machine running a different OmegaCode build is refused", async () => {
   })
 })
 
-test("a new VM still on its image's build is waited for, and refused with that reason when it never changes", async () => {
+test("a machine without the run's build is sent it, checks it, and runs it", { skip: process.platform === "win32" && "needs sh" }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "omega-build-"))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const pkg = join(root, "pkg")
+  mkdirSync(join(pkg, "dist", "web"), { recursive: true })
+  mkdirSync(join(pkg, "builtins"))
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "omegacode", type: "module" }))
+  writeFileSync(join(pkg, "dist", "cli.js"), `console.log(process.argv.slice(2).join(" ") + " from the sent build")`)
+  writeFileSync(join(pkg, "dist", "web", "viewer.js"), "")
+  // The machine's own bun installs the dependencies; this one only notes that it was asked.
+  const bin = join(root, "bin")
+  mkdirSync(bin)
+  writeFileSync(join(bin, "bun"), `#!/bin/sh\necho "$@" > bun-args\n`, { mode: 0o755 })
+  const home = join(root, "home")
+  const id = hashCode(join(pkg, "dist"))
+  const run = (line: string, input?: Buffer) => spawnSync("sh", ["-c", line], { input, encoding: "utf8", env: { PATH: `${bin}:${process.env.PATH}`, HOME: home } })
+  assert.match(run(remoteBuildLine(id, "hello")).stdout, /^\{"ocr":1,"t":"error","code":"no_build"/)
+  const installed = run(installBuildLine(id), Buffer.concat([Buffer.from("{}\n"), await packBuild(pkg)]))
+  assert.equal(installed.stdout, '{"ocr":1,"t":"done","value":{}}\n', installed.stderr)
+  assert.equal(run(remoteBuildLine(id, "hello")).stdout, "remote hello from the sent build\n")
+  const kept = join(home, ".omegacode", "builds", id)
+  assert.equal(hashCode(join(kept, "dist")), id)
+  assert.equal(readFileSync(join(kept, "bun-args"), "utf8"), "install --production --no-save\n")
+  // A run started on this machine later uses the same copy, and serves its viewer.
+  assert.ok(existsSync(join(kept, "dist", "web", "viewer.js")))
+  // A failed install leaves nothing that a later call would take for the build.
+  assert.notEqual(run(installBuildLine("0000000000000000"), Buffer.from("{}\nnot a tarball")).status, 0)
+  assert.deepEqual(readdirSync(join(home, ".omegacode", "builds")), [id])
+})
+
+test("a machine that cannot be sent the run's build is refused at once", async () => {
   await withFixture(async (f) => {
-    let hellos = 0
-    const refreshing: RemoteTransport = (machine, command) => ++hellos > 1 ? f.transport(machine, command) : spawn(process.execPath, ["-e", `console.log(JSON.stringify({ ocr: 1, t: "done", value: { protocol: 1, version: "0.0.6", build: "0000000000000000", platform: "linux", hostId: "host_far" } }))`], { stdio: ["pipe", "pipe", "pipe"] }) as ReturnType<RemoteTransport>
-    const signal = new AbortController().signal
-    await assert.rejects(planMachines(["Far"], refreshing, f.sources, [], { waitMs: 0, signal }), /different OmegaCode build .*waited 0 minutes for its own refresh/)
-    hellos = 0
-    const plan = await planMachines(["Far"], refreshing, f.sources, [], { waitMs: 60_000, signal })
-    assert.equal(plan.remotes().length, 1)
-    assert.equal(hellos, 2)
+    const asked: string[] = []
+    const bare: RemoteTransport = (_machine, command) => {
+      asked.push(command)
+      return spawn(process.execPath, ["-e", `console.log(JSON.stringify({ ocr: 1, t: "error", code: "no_build", message: "none" }))`], { stdio: ["pipe", "pipe", "pipe"] }) as ReturnType<RemoteTransport>
+    }
+    // These tests run from source, which has no build to send.
+    await assert.rejects(planMachines(["Far"], bare, f.sources, [], { waitMs: 60_000, signal: new AbortController().signal }), /cannot install this run's OmegaCode build on machine Far Machine: this OmegaCode runs from source/)
+    assert.deepEqual(asked, ["hello"])
   })
 })
 
-test("one failed call does not end the wait for a new VM's build; an abort does", async () => {
+test("one failed call does not end the wait for a new VM's answer; an abort does", async () => {
   await withFixture(async (f) => {
     let hellos = 0
     const dropped: RemoteTransport = () => spawn(process.execPath, ["-e", "process.exit(255)"], { stdio: ["pipe", "pipe", "pipe"] }) as ReturnType<RemoteTransport>

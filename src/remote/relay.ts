@@ -9,7 +9,6 @@
 import { execFile, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { promisify } from "node:util"
-import { remoteCommandLine } from "./client.js"
 
 const exec = promisify(execFile)
 
@@ -74,7 +73,7 @@ export async function relayMain(hostId: string | undefined, commandLine: string 
     process.exit(255)
   }
   try {
-    await bb(["terminal", "create", "--machine", hostId, "--id", id, "--title", "omegacode remote", "--command", remoteCommandLine("tty"), "--json"])
+    await bb(["terminal", "create", "--machine", hostId, "--id", id, "--title", "omegacode remote", "--command", `${process.env.OMEGACODE_REMOTE_COMMAND || "omegacode"} remote tty`, "--json"])
   } catch (err) {
     return fail((err as Error).message)
   }

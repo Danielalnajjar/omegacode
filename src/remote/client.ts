@@ -4,20 +4,29 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { createHash } from "node:crypto"
+import { buildId, installBuildLine, remoteBuildLine } from "./build.js"
 import type { RemoteMachine } from "./machines.js"
 import { FrameReader, parseReplyLine, PROTOCOL_VERSION, type RemoteCommand, type ReplyLine } from "./protocol.js"
 import type { WorkerProgress } from "../worker/index.js"
 import type { AgentUsage } from "../dsl/types.js"
 
+/** `install` is no helper command: it puts the run's build on a machine that lacks it. */
+export type RemoteCall = RemoteCommand | "install"
+
 /** Starts the remote helper for one call. Tests substitute a local process. */
-export type RemoteTransport = (machine: RemoteMachine, command: RemoteCommand) => ChildProcessWithoutNullStreams
+export type RemoteTransport = (machine: RemoteMachine, command: RemoteCall) => ChildProcessWithoutNullStreams
 
 /** SSH options: never prompt, and notice a dead link within about a minute. */
 export const SSH_OPTIONS = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
 
-export function remoteCommandLine(command: RemoteCommand | "tty", bbThreadId?: string): string {
-  // Run through the remote login shell so the machine's own PATH (mise, ~/.local/bin) applies.
-  return `${bbThreadId ? `BB_THREAD_ID=${bbThreadId} ` : ""}${process.env.OMEGACODE_REMOTE_COMMAND || "omegacode"} remote ${command}`
+/**
+ * What a call runs on the machine: the run's own build, whichever one is installed there. Goes through
+ * the remote login shell so the machine's own PATH (mise, ~/.local/bin) applies.
+ */
+export function remoteCommandLine(command: RemoteCall, bbThreadId?: string): string {
+  const override = process.env.OMEGACODE_REMOTE_COMMAND
+  const line = override ? `${override} remote ${command}` : command === "install" ? installBuildLine(buildId()) : remoteBuildLine(buildId(), command)
+  return `${bbThreadId ? `BB_THREAD_ID=${bbThreadId} ` : ""}${line}`
 }
 
 export const sshTransport: RemoteTransport = (machine, command) => {
@@ -58,7 +67,7 @@ export class RemoteReplyError extends Error {
 export interface RemoteCallOpts {
   machine: RemoteMachine
   transport: RemoteTransport
-  command: RemoteCommand
+  command: RemoteCall
   request: unknown
   payload?: Buffer
   signal?: AbortSignal

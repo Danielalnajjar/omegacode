@@ -52,7 +52,7 @@ Start step 2's command twice without waiting. Both runs complete, with different
 
 ## 5. Drop a remote machine
 
-Skip this only if the change cannot reach remote code. It creates one small thread VM, then a replacement.
+Skip this only if the change cannot reach remote code. It creates one small thread VM, then a replacement, and takes about 8 minutes.
 
 ```sh
 node "$OC" run "$SKILL/remote.workflow.js" --instabox-max 1 --instabox-ttl 1h --detach --json --no-serve

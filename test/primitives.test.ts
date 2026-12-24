@@ -103,7 +103,6 @@ function build(opts: {
   ac?: AbortController
   declaredPhases?: Array<{ title: string; detail?: string }>
   machines?: MachinePlan
-  stillRunningPid?: number
 } = {}): Built {
   const home = mkdtempSync(join(tmpdir(), "omega-prim-"))
   const prev = process.env.OMEGACODE_HOME
@@ -126,7 +125,6 @@ function build(opts: {
     signal: ac.signal,
     declaredPhases: opts.declaredPhases,
     machines: opts.machines,
-    stillRunningPid: opts.stillRunningPid,
     stopWaits: { graceMs: 200, limitMs: 1000 },
   })
   return {
@@ -1744,7 +1742,7 @@ test("claudeFallback: commits missing from the reported branch stay on a ref, wh
   }
 })
 
-test("claudeFallback: a resume keeps a checkout Git cannot read, starts from the branch, and refuses a run still going", async () => {
+test("claudeFallback: a resume keeps a checkout Git cannot read and starts from the branch", async () => {
   const { repo } = handoverRepo()
   const body = `return await agent("build it", { ${PINNED}, claudeFallback: "second", worktree: true })`
   const ac = new AbortController()
@@ -1760,11 +1758,6 @@ test("claudeFallback: a resume keeps a checkout Git cannot read, starts from the
     loaded = Journal.load("run_test")
   } finally { first.cleanup() }
   const worktrees = join(repo, ".omegacode", "worktrees")
-  const busy = build({ loaded, stillRunningPid: 1, defaults: { cwd: repo } })
-  try {
-    await assert.rejects(runBody(busy, body), /still running in process 1/)
-    assert.equal(busy.worker.calls.length, 0)
-  } finally { busy.cleanup() }
   writeFileSync(join(worktrees, "run_test-1", ".git"), "gitdir: /nowhere\n")
   const second = build({ loaded, defaults: { cwd: repo }, hooks: { run: async (spec) => {
     assert.ok(existsSync(join(spec.cwd, "one.txt")))

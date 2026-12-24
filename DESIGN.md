@@ -582,7 +582,8 @@ branch already has. The exception is a call with `claudeFallback`: it reopens th
 
 **In-flight on crash.** An agent with a `started` but no `result` entry is re-run on resume — its
 orphaned provider session (Codex thread or Claude `query()`) is abandoned, not reattached (v1) —
-matching Claude Code's started-hit-respawn rule.
+matching Claude Code's started-hit-respawn rule. The resume itself is refused while
+the run's earlier process still beats its heartbeat, so no agent runs twice at once.
 
 **CLI:** `--resume <runId>` resumes a specific run; `run` prints the `runId` + the exact resume command
 on completion/failure (as Claude Code does). Resuming a run whose file was edited is the intended path —

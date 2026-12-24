@@ -22,6 +22,7 @@ import {
   JournalNotFoundError,
   listRunIds,
   type LoadedJournal,
+  ResumePreconditionError,
   runDir,
   writeResult,
 } from "./journal.js"
@@ -180,6 +181,9 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     loaded = Journal.load(runId)
     // A journaled result is only safe to replay if the file/args/key-version still match.
     checkResumePreconditions(loaded.meta, { fileHash, args: opts.args ?? null, keyVersion: KEY_VERSION })
+    // Two processes on one run would each start its unfinished agents, over the same files.
+    const pid = beatingPid(join(runDir(runId), ".heartbeat"))
+    if (pid !== undefined) throw new ResumePreconditionError(`cannot resume: run ${runId} is still running in process ${pid}. Wait for it with \`omegacode wait ${runId}\`, or stop it first.`)
   } else if (opts.runId && Journal.exists(runId)) {
     throw new Error(`run "${runId}" already has a journal; use --resume ${runId} instead`)
   }
@@ -262,10 +266,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   // terminal cannot — those leave the run stuck at "started". The viewer and CLI treat
   // a "started" run with a stale heartbeat as dead, instead of a perpetual spinner.
   const heartbeatFile = join(runDir(runId), ".heartbeat")
-  const stillRunningPid = opts.resumeRunId === undefined ? undefined : beatingPid(heartbeatFile)
-  /** While the earlier attempt lives, the file stays its own, so a further resume still finds it. */
   const markBeat = (content: string): void => {
-    if (stillRunningPid !== undefined && alive(stillRunningPid)) return
     try {
       writeFileSync(heartbeatFile, content)
     } catch {
@@ -420,7 +421,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     return recovery
   }
   const runtime = new Runtime({
-    gate, runId, defaults, factory, journal, loaded, stillRunningPid, events, args: opts.args, seed, baseTimeMs, signal: ac.signal, declaredPhases: parsed.meta.phases,
+    gate, runId, defaults, factory, journal, loaded, events, args: opts.args, seed, baseTimeMs, signal: ac.signal, declaredPhases: parsed.meta.phases,
     observeStartCriticalAgent: opts.resumeRunId === undefined ? (agent) => {
       startCriticalAgents.add(agent)
       // A workflow can catch individual failures; the engine still owns required startup.

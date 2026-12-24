@@ -411,6 +411,19 @@ test("e2e: runWorkflow --resume replays a fake run at 100% cache hits", async ()
   })
 })
 
+test("resuming a run that is still going is refused before any agent starts, and leaves its files alone", async () => {
+  await withHome(async (home) => {
+    const file = join(home, "wf.js")
+    writeFileSync(file, WF)
+    const { outcome } = await runFile(file)
+    const events = join(home, "runs", outcome.runId, "events.jsonl")
+    const before = readFileSync(events, "utf8")
+    writeFileSync(join(home, "runs", outcome.runId, ".heartbeat"), String(process.ppid))
+    await assert.rejects(runFile(file, { resume: outcome.runId }), (e: unknown) => e instanceof ResumePreconditionError && /still running in process/.test(e.message))
+    assert.equal(readFileSync(events, "utf8"), before)
+  })
+})
+
 test("M21: resuming an unknown run id fails loudly and names known runs", async () => {
   await withHome(async (home) => {
     const file = join(home, "wf.js")

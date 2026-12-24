@@ -645,7 +645,7 @@ test("claudeFallback on a machine: a resume starts from the work the failed call
     const heartbeat = join(runDir(failed.runId), ".heartbeat")
     writeFileSync(heartbeat, String(process.ppid))
     for (let attempt = 0; attempt < 2; attempt++) {
-      assert.match(String((await runWorkflow({ ...opts, resumeRunId: failed.runId, remoteTransport: f.transport })).error), /still running in process/)
+      await assert.rejects(runWorkflow({ ...opts, resumeRunId: failed.runId, remoteTransport: f.transport }), /still running in process/)
     }
     assert.equal(readFileSync(heartbeat, "utf8"), String(process.ppid))
     rmSync(heartbeat)

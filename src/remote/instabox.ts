@@ -367,9 +367,9 @@ function writeRecord(runId: string, nonce: string, record: InstaboxRecord): void
 async function reap(runId: string, nonce: string): Promise<string[]> {
   const record = JSON.parse(readFileSync(recordPath(runId, nonce), "utf8")) as InstaboxRecord
   const problems: string[] = []
-  // Best effort: archiving the holder removes the VM and its terminal with it.
-  await Promise.all(Object.values(record.terminals).map((id) => bb(["terminal", "close", id, "--json"]).catch(() => {})))
-  record.terminals = {}
+  // Best effort: archiving the holder removes the VM and its terminal with it. One that did not
+  // close stays recorded for the reaper's next pass.
+  await Promise.all(Object.entries(record.terminals).map(([name, id]) => bb(["terminal", "close", id, "--json"]).then(() => { delete record.terminals[name] }, () => {})))
   const ids = new Set(Object.values(record.threads))
   try {
     for (const id of await titledThreads(record, (title) => title.startsWith(record.prefix))) ids.add(id)
@@ -408,10 +408,32 @@ async function titledThreads(record: InstaboxRecord, matches: (title: string) =>
 /** BB answered a call with an error of its own, so it did not carry it out. */
 class BbRefusal extends Error {}
 
+/**
+ * Where BB's server is now, from the machine's BB daemon. The address a run inherits in
+ * BB_SERVER_URL is a port that daemon opened, and a restarted daemon opens another one, so a run
+ * or reaper older than the restart is refused there for good. The daemon's own port stays.
+ */
+async function currentServer(): Promise<string | undefined> {
+  const port = process.env.BB_HOST_DAEMON_PORT
+  if (!port) return undefined
+  try {
+    const status = (await (await fetch(`http://127.0.0.1:${port}/status`, { signal: AbortSignal.timeout(5_000) })).json()) as { serverUrl?: unknown }
+    return typeof status.serverUrl === "string" ? status.serverUrl : undefined
+  } catch {
+    return undefined
+  }
+}
+
 async function bb(args: string[], signal?: AbortSignal, timeoutMs = 60_000): Promise<unknown> {
+  const call = (env?: NodeJS.ProcessEnv) => exec(process.env.BB_CLI || "bb", args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, signal, env })
   let stdout: string
   try {
-    ;({ stdout } = await exec(process.env.BB_CLI || "bb", args, { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024, signal }))
+    ;({ stdout } = await call().catch(async (err: { stderr?: string }) => {
+      // A refused connection carried nothing, so the call, a spawn too, can be made again.
+      const server = /\bCannot connect to BB server\b.*\bECONNREFUSED\b/s.test(err.stderr ?? "") ? await currentServer() : undefined
+      if (!server) throw err
+      return call({ ...process.env, BB_SERVER_URL: server })
+    }))
   } catch (err) {
     const e = err as { stdout?: string; stderr?: string; message: string }
     const refusal = bbError(e.stdout)

@@ -4,13 +4,16 @@
 
 import { test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
-import { execFileSync, spawn } from "node:child_process"
+import { execFileSync, spawn, spawnSync } from "node:child_process"
+import { once } from "node:events"
 import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createServer } from "node:http"
+import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { runWorkflow } from "../src/runtime/run.ts"
-import { instaboxNames, instaboxSizes, parseTtl } from "../src/remote/instabox.ts"
+import { instaboxNames, instaboxSizes, parseTtl, reaperMain } from "../src/remote/instabox.ts"
 import { setTestEnv } from "./test-env.ts"
 import { signinFailure } from "../src/runtime/preflight.ts"
 import { AgentError } from "../src/worker/index.ts"
@@ -416,6 +419,25 @@ test("the reaper archives a killed run's holder threads", { timeout: 120_000 }, 
   }
   if (running) execFileSync("pkill", ["-f", `instabox-reap ${runId}`])
   assert.equal(running, false, "the reaper exited once everything was released")
+})
+
+test("VMs are released after a restart of BB's daemon moved the address the run inherited", async (t) => {
+  const movedTo = "http://bb.example.test"
+  const daemon = createServer((req, res) => res.end(JSON.stringify(req.url === "/status" ? { hostId: "host_local", serverUrl: movedTo } : {}))).listen(0, "127.0.0.1")
+  t.after(() => daemon.close())
+  await once(daemon, "listening")
+  const f = setup(t, { BB_SERVER_URL: "http://127.0.0.1:1", BB_HOST_DAEMON_PORT: String((daemon.address() as AddressInfo).port), FAKE_BB_MOVED_TO: movedTo })
+  const prefix = "omegacode-wf_moved-n1-"
+  writeFileSync(join(f.bbDir, "state.json"), JSON.stringify({ threads: [{ id: "thr_a", title: `${prefix}instabox-1`, archivedAt: null }], terminals: [{ terminalId: "term_a", open: true }] }))
+  const dir = join(f.home, "runs", "wf_moved")
+  mkdirSync(dir, { recursive: true })
+  const ended = spawnSync(process.execPath, ["-e", ""]).pid
+  writeFileSync(join(dir, "instabox-n1.json"), JSON.stringify({ pid: ended, deadline: Date.now() + 600_000, project: "proj_fake", prefix, names: ["instabox-1"], sizes: {}, threads: { "instabox-1": "thr_a" }, terminals: { "instabox-1": "term_a" }, archived: [] }))
+  await reaperMain("wf_moved", "n1")
+  assert.notEqual(threads(f)[0]!.archivedAt, null)
+  const state = JSON.parse(readFileSync(join(f.bbDir, "state.json"), "utf8")) as { terminals: { open: boolean }[] }
+  assert.equal(state.terminals[0]!.open, false)
+  assert.equal((JSON.parse(readFileSync(join(dir, "instabox-n1.json"), "utf8")) as { released?: boolean }).released, true)
 })
 
 test("--fake, a nested run and a remote turn create no instabox, with no bb call", async (t) => {

@@ -1,6 +1,7 @@
 import { test, beforeEach, afterEach } from "node:test"
 import assert from "node:assert/strict"
-import { execFile } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
+import { once } from "node:events"
 import { promisify } from "node:util"
 import { mkdtempSync, rmSync, writeFileSync, existsSync, readdirSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -173,6 +174,20 @@ test("a branch with commits HEAD lacks is continued, not reset, whether the auth
   await git(repo, ["commit", "-q", "--allow-empty", "-m", "main advance"])
   const stale = await createWorktree({ gitRoot: repo, runId: "keep", index: 2, branch: "stale" })
   assert.equal(await git(stale.path, ["rev-parse", "HEAD"]), await git(repo, ["rev-parse", "main"]))
+})
+
+test("createWorktree stops a killed run's worker that still works in the checkout", { skip: process.platform === "win32" }, async () => {
+  const first = await createWorktree({ gitRoot: repo, runId: "orphan", index: 0 })
+  // Its own session, as Claude gives each shell command: it has no terminal and outlives the run.
+  const left = spawn("sleep", ["600"], { cwd: first.path, detached: true, stdio: "ignore" })
+  try {
+    await once(left, "spawn")
+    const exited = once(left, "exit")
+    await createWorktree({ gitRoot: repo, runId: "orphan", index: 0 })
+    assert.deepEqual(await exited, [null, "SIGKILL"])
+  } finally {
+    left.kill("SIGKILL")
+  }
 })
 
 test("H9: createWorktree recovers when the on-disk dir was deleted but the registration lingers", async () => {

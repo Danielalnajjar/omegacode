@@ -191,6 +191,10 @@ Claude account to take over. Parallel and pipeline siblings
 continue, and the failed agent is recorded in the journal, transcript, and events.
 Run cancellation remains a distinct interruption.
 
+An `agent()` call turned down before its worker starts, for example for an option its provider does not
+support, counts as a failed agent. `run`, `status` and `wait` say how many were refused and why (`refused` in
+their JSON). A run whose every agent was refused is `failed` and exits 1.
+
 `omegacode skip <runId> <label|index>`, run on the machine that owns the run, ends one
 agent: its processes stop (allow about ten seconds), its `agent()` returns null, and nothing retries it, including a
 later `--resume`. Its edits are kept on its branch or worktree, as a failed agent's are. It

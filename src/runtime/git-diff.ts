@@ -72,12 +72,12 @@ async function patch(cwd: string, command: "diff" | "show", args: string[], file
   return output.slice(0, start) + output.slice(end + 2)
 }
 
-/** Staged, unstaged and untracked changes against `base`, as one patch. */
-async function workingTreeDiff(cwd: string, base: string, files: GitDiffFile[]): Promise<string> {
-  let out = await patch(cwd, "diff", [base], files)
-  const untracked = (await git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"])).split("\0").filter(Boolean)
+/** Staged, unstaged and untracked changes against `base`, as one patch. `ls-files --others` lists only the folder it runs in. */
+async function workingTreeDiff(root: string, base: string, files: GitDiffFile[]): Promise<string> {
+  let out = await patch(root, "diff", [base], files)
+  const untracked = (await git(root, ["ls-files", "--others", "--exclude-standard", "-z"])).split("\0").filter(Boolean)
   for (const f of untracked) {
-    out += await patch(cwd, "diff", ["--no-index", "--", "/dev/null", f], files, [0, 1])
+    out += await patch(root, "diff", ["--no-index", "--", "/dev/null", f], files, [0, 1])
   }
   return out
 }
@@ -147,7 +147,7 @@ export async function resolveGitDiff(requestedCwd: string, opts: GitDiffOptions 
     } else {
       label = `this branch against ${def} (merge-base ${base.slice(0, 12)}) plus uncommitted changes`
     }
-    diff = await workingTreeDiff(cwd, base, parsed)
+    diff = await workingTreeDiff(root, base, parsed)
   } else if (target.includes("..")) {
     const [a, b] = target.split(/\.{2,3}/)
     for (const side of [a, b]) {

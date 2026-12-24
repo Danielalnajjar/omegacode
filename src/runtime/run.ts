@@ -30,7 +30,7 @@ import { checkProviderModelPair, checkSpecEnum, Runtime, type StartCriticalAgent
 import { compileWorkflowBody, parseWorkflow } from "./sandbox.js"
 import { TerminalRenderer } from "./progress.js"
 import { runInSandbox } from "./sandbox.js"
-import { countAgentStates, isValidRunId, STALE_MS, type AgentCounts } from "./run-store.js"
+import { countAgentStates, describeRefusals, isValidRunId, STALE_MS, type AgentCounts, type Refusal } from "./run-store.js"
 import { resolveRunModes } from "./run-modes.js"
 import { answersHello, BUILD_WAIT_MS, planMachines } from "../remote/agent.js"
 import { sshTransport, type RemoteTransport } from "../remote/client.js"
@@ -102,6 +102,8 @@ export interface RunOutcome {
   result: unknown
   status: "completed" | "failed" | "interrupted"
   agentCounts: AgentCounts
+  /** The agent() calls turned down before any worker started; `agentCounts.failed` includes them. */
+  refused: Refusal[]
   error?: string
   errorCode?: RunErrorCode
 }
@@ -204,6 +206,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   opts.onStart?.(runId)
   const renderer = new TerminalRenderer({ enabled: !opts.quiet })
   const agentStates = new Map<number, AgentState>()
+  const refused = new Map<number, Refusal>()
   const providerStartups = new Map<number, { deadline: number; expire: () => void }>()
   const startCriticalAgents = new Set<StartCriticalAgent>()
   const ac = new AbortController()
@@ -225,6 +228,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   const countAgent: EventListener = (event) => {
     if (event.type !== "agent") return
     agentStates.set(event.index, event.state)
+    if (event.refused) refused.set(event.index, { label: event.label, error: event.error ?? "" })
     if (event.state !== "running") providerStartups.delete(event.index)
     if (!event.cached && (event.state === "done"
       || (event.inputTokens ?? 0) > 0 || (event.outputTokens ?? 0) > 0)) {
@@ -475,6 +479,11 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     await runtime.settle()
     ac.signal.throwIfAborted()
     if (runtime.hold) throw runtime.hold
+    // Its workflow ran to the end, but only on the nulls of calls that never started.
+    if (refused.size > 0 && refused.size === agentStates.size) {
+      result = undefined
+      throw new Error(`no agent started: ${describeRefusals([...refused.values()])}`)
+    }
     if (allFreshAgentsFailed()) throw new Error(restartFailure)
     writeResult(runId, result ?? null)
   } catch (err) {
@@ -530,7 +539,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     await events.close()
   }
 
-  return { runId, result, status, agentCounts: countAgentStates(agentStates.values()), error, errorCode }
+  return { runId, result, status, agentCounts: countAgentStates(agentStates.values()), refused: [...refused.values()], error, errorCode }
 }
 
 /**

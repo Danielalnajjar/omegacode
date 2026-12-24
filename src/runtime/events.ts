@@ -58,6 +58,8 @@ export type WorkflowEvent =
       promptPreview?: string
       resultPreview?: string
       error?: string
+      /** With `state: "failed"`: the call was turned down before any worker started; `error` says why. */
+      refused?: boolean
       /** Another account is taking this call over from the worker described here; one event per handover. */
       handover?: Handover
       /**

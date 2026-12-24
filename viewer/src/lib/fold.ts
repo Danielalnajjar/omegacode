@@ -31,6 +31,8 @@ export function foldEvents(runId: string, events: WorkflowEvent[]): RunSnapshot 
       case "run": {
         if (ev.status === "started") {
           status = "started"
+          // Refused calls are not journaled, so this attempt may give their indices to other agents.
+          for (const [index, agent] of agentByIndex) if (agent.refused) agentByIndex.delete(index)
           if (startedAt === undefined) startedAt = ev.t
           if (ev.workflowFile) workflowFile = ev.workflowFile
         } else {
@@ -74,6 +76,7 @@ export function foldEvents(runId: string, events: WorkflowEvent[]): RunSnapshot 
           promptPreview: ev.promptPreview ?? prev?.promptPreview,
           resultPreview: ev.resultPreview ?? prev?.resultPreview,
           error: ev.error ?? prev?.error,
+          refused: ev.refused,
           t: ev.t,
         })
         break

@@ -34,6 +34,8 @@ export interface AgentSnapshot {
   promptPreview?: string
   resultPreview?: string
   error?: string
+  /** Turned down before any worker started. */
+  refused?: boolean
   t: number
 }
 

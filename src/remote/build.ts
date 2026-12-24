@@ -52,10 +52,10 @@ function files(dir: string, skip: (name: string) => boolean): string[] {
   return out
 }
 
-/** A hash of the code in a directory; the viewer and source maps do not change what a run does. */
+/** A hash of the files in a directory; source maps do not change what a run does. */
 export function hashCode(code: string): string {
   const hash = createHash("sha256")
-  for (const file of files(code, (name) => name === "web" || name.endsWith(".map")).sort()) {
+  for (const file of files(code, (name) => name.endsWith(".map")).sort()) {
     hash.update(relative(code, file)).update("\0").update(readFileSync(file)).update("\0")
   }
   return hash.digest("hex").slice(0, 16)
@@ -122,7 +122,7 @@ export async function keptCli(): Promise<string | undefined> {
 }
 
 let archive: Promise<Buffer> | undefined
-/** This build as a tarball for a machine that lacks it, without the viewer. */
+/** This build as a tarball for a machine that lacks it. */
 export function buildArchive(): Promise<Buffer> {
   return (archive ??= (async () => {
     const root = bundledPackage()
@@ -133,7 +133,7 @@ export function buildArchive(): Promise<Buffer> {
 
 export async function packBuild(root: string): Promise<Buffer> {
   // macOS tar otherwise adds a `._` file beside each file with extended attributes.
-  const { stdout } = await exec("tar", ["--exclude=*.map", "--exclude=dist/web", "-czf", "-", "-C", root, "package.json", "dist", "builtins"], { encoding: "buffer", maxBuffer: 64 * 1024 * 1024, env: { ...process.env, COPYFILE_DISABLE: "1" } })
+  const { stdout } = await exec("tar", ["--exclude=*.map", "-czf", "-", "-C", root, "package.json", "dist", "builtins"], { encoding: "buffer", maxBuffer: 64 * 1024 * 1024, env: { ...process.env, COPYFILE_DISABLE: "1" } })
   return stdout
 }
 

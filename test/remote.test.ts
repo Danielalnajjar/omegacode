@@ -235,7 +235,8 @@ test("a machine without the run's build is sent it, checks it, and runs it", { s
   const kept = join(home, ".omegacode", "builds", id)
   assert.equal(hashCode(join(kept, "dist")), id)
   assert.equal(readFileSync(join(kept, "bun-args"), "utf8"), "install --production --no-save\n")
-  assert.ok(!existsSync(join(kept, "dist", "web")), "the viewer stays here")
+  // A run started on this machine later uses the same copy, and serves its viewer.
+  assert.ok(existsSync(join(kept, "dist", "web", "viewer.js")))
   // A failed install leaves nothing that a later call would take for the build.
   assert.notEqual(run(installBuildLine("0000000000000000"), Buffer.from("{}\nnot a tarball")).status, 0)
   assert.deepEqual(readdirSync(join(home, ".omegacode", "builds")), [id])

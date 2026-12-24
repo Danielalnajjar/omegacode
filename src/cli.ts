@@ -570,7 +570,7 @@ async function cmdRun(flags: Flags): Promise<void> {
     const url = base ? `${base}#/run/${outcome.runId}` : undefined
     process.stdout.write(JSON.stringify({
       runId: outcome.runId, status: outcome.status, agentCounts: outcome.agentCounts, refused: outcome.refused,
-      agents: agentOutcomes((await loadRunStatus(outcome.runId))?.agents ?? []), url,
+      agents: await agentOutcomes(outcome.runId), url,
       result: outcome.result, error: outcome.error, errorCode: outcome.errorCode,
     }, null, 2) + "\n")
     warnFailedAgents(outcome)

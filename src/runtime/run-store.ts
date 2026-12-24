@@ -35,12 +35,17 @@ export type AgentSnapshot = {
 }
 
 /** What a caller needs of one agent once the run is over; `run --json` lists these. */
-export type AgentOutcome = Pick<AgentSnapshot, "index" | "label" | "state" | "machine" | "error"> & { branch?: string }
+export type AgentOutcome = Pick<AgentSnapshot, "index" | "label" | "state" | "machine" | "error"> & { branch?: string; worktree?: string }
 
-export function agentOutcomes(agents: AgentSnapshot[]): AgentOutcome[] {
-  return agents.map(({ index, label, state, machine, worktreeBranch, error }) => ({
-    index, label, state, machine, branch: worktreeBranch, ...(state === "done" ? {} : { error }),
-  }))
+/** The agents of the run's latest attempt, those it replayed included. */
+export async function agentOutcomes(runId: string): Promise<AgentOutcome[]> {
+  const events = await readEvents(runId)
+  const attempt = events.slice(events.findLastIndex((ev) => ev.type === "run" && ev.status === "started"))
+  const indices = new Set(attempt.flatMap((ev) => ev.type === "agent" ? [ev.index] : []))
+  return foldSnapshotRaw(runId, events).agents.filter((agent) => indices.has(agent.index))
+    .map(({ index, label, state, machine, worktreeBranch, worktreePath, error }) => ({
+      index, label, state, machine, branch: worktreeBranch, worktree: worktreePath, ...(state === "done" ? {} : { error }),
+    }))
 }
 
 export type RunStatus = "started" | "completed" | "failed" | "interrupted" | "unknown" | "stale"
@@ -211,7 +216,9 @@ export function foldSnapshot(runId: string, events: WorkflowEvent[], lastBeat?: 
       case "agent": {
         currentAttemptStates.set(ev.index, ev.state)
         if (ev.refused) refused.set(ev.index, { label: ev.label, error: ev.error ?? "" })
-        const prev = agentByIndex.get(ev.index)
+        const last = agentByIndex.get(ev.index)
+        // An agent that runs again has none of what its earlier attempt left; a replayed one does.
+        const prev = last && ev.state === "queued" ? { ...last, error: undefined, machine: undefined, worktreeBranch: undefined, worktreePath: undefined } : last
         const next: AgentSnapshot = {
           index: ev.index,
           phaseIndex: ev.phaseIndex ?? prev?.phaseIndex,

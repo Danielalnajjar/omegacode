@@ -474,7 +474,7 @@ export function checkTool(sandbox: Sandbox, cwd: string, toolName: string, input
     const targets = writeTargets(input)
     if (targets.length === 0) return `${toolName} write target could not be determined`
     for (const p of targets) {
-      if (!withinCwd(cwd, p)) return `${toolName} target ${p} is outside the workspace`
+      if (!withinCwd(cwd, p)) return `${toolName} target ${p} is outside the workspace; write under ${cwd}`
     }
     return undefined
   }
@@ -485,7 +485,7 @@ export function checkTool(sandbox: Sandbox, cwd: string, toolName: string, input
     // way file tools are. Catch the unambiguous escapes (redirect targets / well-known write
     // programs naming paths outside cwd); the file-tool gate carries the hard boundary.
     const escape = bashWriteOutsideCwd(cwd, command)
-    if (escape) return `${toolName} writes outside the workspace: ${escape}`
+    if (escape) return `${toolName} writes outside the workspace: ${escape} (write under ${cwd}, temporary files too)`
     return undefined
   }
 
@@ -563,10 +563,10 @@ const DEV_SINKS = new Set(["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"
  * workspace. Returns the offending target, or undefined if no escape is detected.
  */
 export function bashWriteOutsideCwd(cwd: string, command: string): string | undefined {
-  // Redirect targets are unambiguous write targets regardless of the program.
+  // Redirect targets are unambiguous write targets regardless of the program. A `)` after a sink closes a `$(…)`.
   for (const m of command.matchAll(/\d*>>?\s*([^\s|;&<>]+)/g)) {
     const target = unquote(m[1]!)
-    if (!target || DEV_SINKS.has(target)) continue
+    if (!target || DEV_SINKS.has(target.split(")")[0]!)) continue
     if (!withinCwd(cwd, expandHome(target))) return target
   }
   for (const seg of command.split(/&&|\|\||\||;|&|\r?\n/)) {

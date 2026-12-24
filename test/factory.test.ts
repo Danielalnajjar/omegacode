@@ -337,6 +337,8 @@ test("H4: workspace-write Bash leaves non-write programs alone", () => {
   assert.equal(bashWriteOutsideCwd(CWD, "cat /etc/hosts"), undefined)
   assert.equal(bashWriteOutsideCwd(CWD, "npm install && npm test"), undefined)
   assert.equal(bashWriteOutsideCwd(CWD, "node script.js"), undefined)
+  assert.equal(bashWriteOutsideCwd(CWD, "n=$(ls 2>/dev/null)"), undefined)
+  assert.ok(bashWriteOutsideCwd(CWD, "n=$(ls >/tmp/out)"))
 })
 
 // ---- H4 residual: symlinks must not smuggle writes past the workspace boundary ----

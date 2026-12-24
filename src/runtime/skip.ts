@@ -1,7 +1,7 @@
-// How `omegacode skip`, a separate process, reaches the run that owns an agent: one empty file per
-// agent index in the run directory, which the run polls.
+// How `omegacode skip` and `omegacode stop`, separate processes, reach a live run: empty files in the
+// run directory, which the run polls. No signal is sent, so a reused process id can never be hit.
 
-import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { runDir } from "./journal.js"
 
@@ -21,7 +21,18 @@ export function skipRequests(runId: string): number[] {
   }
 }
 
-/** A request names an agent of one attempt, so a resume starts with none. */
-export function clearSkipRequests(runId: string): void {
+const stopFile = (runId: string): string => join(runDir(runId), "stop")
+
+export function requestStop(runId: string): void {
+  writeFileSync(stopFile(runId), "")
+}
+
+export function stopRequested(runId: string): boolean {
+  return existsSync(stopFile(runId))
+}
+
+/** A request is for one attempt, so a resume starts with none. */
+export function clearRequests(runId: string): void {
   rmSync(skipDir(runId), { recursive: true, force: true })
+  rmSync(stopFile(runId), { force: true })
 }

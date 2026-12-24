@@ -177,8 +177,6 @@ export interface RuntimeOpts {
   factory: WorkerFactory
   journal: Journal
   loaded: LoadedJournal
-  /** On resume: the process in which the run's earlier attempt still runs, if it does. */
-  stillRunningPid?: number
   /** Test seam: shorter waits for a worker stopped for a handover. */
   stopWaits?: { graceMs: number; limitMs: number }
   events: EventSink
@@ -610,9 +608,6 @@ export class Runtime {
 
     /** An earlier attempt of the run started this agent, whose fallbacks promise to keep its work. */
     const resumed = fallbacks.length > 0 && this.o.loaded.indexByKey.has(key)
-    if (resumed && this.o.stillRunningPid !== undefined) {
-      throw new WorkflowError(`run ${this.o.runId} is still running in process ${this.o.stillRunningPid}; [${label}] cannot carry on its work until that run ends`)
-    }
 
     if (instabox) {
       try {

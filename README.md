@@ -168,6 +168,7 @@ omegacode run <name> --detach --json      # launch in background and print run m
 omegacode status <runId> --json           # read native status from events.jsonl + heartbeat
 omegacode wait <runId> --json             # wait for terminal native JSON
 omegacode skip <runId> <label|index>      # end one agent; its agent() returns null, the rest go on
+omegacode stop <runId>                    # end the whole run; returns once it is over
 omegacode doctor                          # check all provider binaries + minimum versions
 omegacode guide                           # print the full authoring guide
 ```
@@ -199,6 +200,12 @@ their JSON). A run whose every agent was refused is `failed` and exits 1.
 agent: its processes stop (allow about ten seconds), its `agent()` returns null, and nothing retries it, including a
 later `--resume`. Its edits are kept on its branch or worktree, as a failed agent's are. It
 names a started agent; a queued one can be skipped once it starts.
+
+`omegacode stop <runId>`, run on the machine that owns the run, ends the whole run as Ctrl-C does: its
+agents are aborted, their commits and edits are kept, and the thread VMs it created are released. It
+returns once the run is recorded as `interrupted` (exit 0), which can take a few minutes with remote agents; a run that has
+already ended, or was killed, returns with the status it has. It sends no signal, so it cannot hit another process.
+`--resume` continues a stopped run.
 
 Claude Code also has a 30-minute no-message watchdog on its SDK query stream,
 matching the Codex and Grok silence guards. It aborts the query and raises

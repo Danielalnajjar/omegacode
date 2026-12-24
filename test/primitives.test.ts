@@ -1493,6 +1493,23 @@ test("H10: teardown trusts the THREADED creation base when the shared-config fal
   }
 })
 
+test("a worktree makes a read-only agent writable and leaves full access as it is", async () => {
+  const repo = makeGitRepo()
+  try {
+    for (const [asked, given] of [["read-only", "workspace-write"], ["danger-full-access", "danger-full-access"]] as const) {
+      const b = build({ defaults: { cwd: repo } })
+      try {
+        await runBody(b, `return await agent("x", { worktree: true, sandbox: "${asked}" })`)
+        assert.equal(b.worker.calls[0]!.sandbox, given)
+      } finally {
+        b.cleanup()
+      }
+    }
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
 test("an agent naming the run's own machine still gets its own worktree and branch, keeping its sandbox", async () => {
   // A workflow that places agents on machines must behave the same from whichever machine runs it.
   const repo = makeGitRepo()

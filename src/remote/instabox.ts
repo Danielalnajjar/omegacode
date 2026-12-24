@@ -9,7 +9,7 @@
 import { execFile, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { once } from "node:events"
-import { closeSync, existsSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
@@ -345,6 +345,23 @@ async function provisioningError(threadId: string, signal: AbortSignal): Promise
   const events = (await bb(["thread", "log", threadId, "--all", "--json"], signal).catch(() => [])) as Array<{ type?: string; data?: { message?: string; detail?: string } }>
   const error = events.findLast((e) => e.type === "system/error")?.data
   return (error?.detail || error?.message)?.trim().replace(/\s*\n\s*/g, " ").slice(0, 500)
+}
+
+/**
+ * Release the VMs a run that has ended left up, a killed one's included, without waiting for its
+ * reaper; returns those still up, whose reaper goes on trying.
+ */
+export async function releaseLeftInstaboxes(runId: string): Promise<string[]> {
+  const left: string[] = []
+  for (const file of readdirSync(runDir(runId))) {
+    const nonce = /^instabox-([0-9a-f]{6})\.json$/.exec(file)?.[1]
+    if (!nonce) continue
+    const read = () => JSON.parse(readFileSync(recordPath(runId, nonce), "utf8")) as InstaboxRecord
+    if (read().released) continue
+    const problems = await reap(runId, nonce)
+    if (!read().released) left.push(...(problems.length > 0 ? problems : ["a thread VM's creation was still in flight"]))
+  }
+  return left
 }
 
 function recordPath(runId: string, nonce: string): string {

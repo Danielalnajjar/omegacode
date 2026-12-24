@@ -1393,7 +1393,7 @@ export class Runtime {
     return check
   }
 
-  /** `writable`: an explicit `worktree` makes it `workspace-write`; one implied by `machine` keeps the sandbox. */
+  /** `writable`: an explicit `worktree` makes a read-only agent `workspace-write`; one implied by `machine` keeps the sandbox. */
   private async setupWorktree(spec: AgentSpec, wt: boolean | string, index: number, writable: boolean, resumed: boolean): Promise<Worktree & { gitRoot: string }> {
     const gitRoot = await findGitRoot(spec.cwd)
     if (!gitRoot) throw new WorkflowError("worktree: true requires the cwd to be a git repository")
@@ -1402,7 +1402,7 @@ export class Runtime {
       ? resumeWorktree(args, new HandoverRefs(gitRoot, args.runId, index), (message) => this.log(`agent ${index}: ${message}`))
       : createWorktree(args))
     spec.cwd = created.path
-    if (writable) spec.sandbox = "workspace-write"
+    if (writable && spec.sandbox === "read-only") spec.sandbox = "workspace-write"
     spec.instructions = `${spec.instructions ?? ""}\n\nYou are in an isolated git worktree at ${created.path}; changes here do not affect the main directory or other agents.`.trim()
     const start = await headOf(created.path)
     // A resumed agent with fallbacks is told in its prompt.
@@ -1476,9 +1476,9 @@ export class Runtime {
       throw new AgentError({ provider: spec.provider, code: "remote_checkout_failed", message: `could not prepare a checkout on ${machine.label}: ${(err as Error).message}`, cause: err })
     }
     spec.cwd = checkout.path
-    // As for a local worktree, an explicit `worktree` makes the checkout writable; an implied one
-    // keeps the resolved sandbox, so a read-only reviewer stays read-only.
-    if (wt) spec.sandbox = "workspace-write"
+    // As for a local worktree, an explicit `worktree` makes a read-only agent's checkout writable; an
+    // implied one keeps the resolved sandbox, so a read-only reviewer stays read-only.
+    if (wt && spec.sandbox === "read-only") spec.sandbox = "workspace-write"
     spec.instructions = `${spec.instructions ?? ""}\n\nYou are in an isolated git worktree at ${checkout.path} on ${machine.label}; changes here do not affect the main directory or other agents.`.trim()
     if (!resumed && !continues && checkout.base !== checkout.origin) spec.instructions += ` ${earlierCommitsNote(branch, checkout.origin, checkout.base)}`
     return checkout

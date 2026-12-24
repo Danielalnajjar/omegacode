@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url"
 import { runWorkflow } from "../src/runtime/run.ts"
 import { loadRunStatus } from "../src/runtime/run-store.ts"
 import { Journal, runDir } from "../src/runtime/journal.ts"
-import { MachineError, resolveMachines, type LiveMachine, type MachineSources, type RemoteMachine } from "../src/remote/machines.ts"
+import { defaultMachineSources, MachineError, resolveMachines, type LiveMachine, type MachineSources, type RemoteMachine } from "../src/remote/machines.ts"
 import { planMachines, RemoteWorker } from "../src/remote/agent.ts"
 import { remoteCall, type RemoteTransport } from "../src/remote/client.ts"
 import { buildId, hashCode, installBuildLine, packBuild, remoteBuildLine } from "../src/remote/build.ts"
@@ -802,4 +802,16 @@ test("remote runner rechecks carried scope after transfer and returns new crew I
     assert.ok(crew.calls().some(c => !c.remote && c.originCrewIds?.includes("remote")))
     assert.deepEqual(calls(f), ["remote"])
   })
+})
+
+test("a machine enrolled with a BB server elsewhere is that enrollment, not the ~/.bb it also has", { skip: process.platform === "win32" }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "omega-host-id-"))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  for (const [dir, id] of [[".bb", "host_old_server"], [join(".bb-machines", "server"), "host_enrolled"]] as const) {
+    mkdirSync(join(home, dir), { recursive: true })
+    writeFileSync(join(home, dir, "host-id"), id + "\n")
+  }
+  const { BB_DATA_DIR: _, ...env } = process.env
+  setTestEnv(t, { ...env, HOME: home, BB_CLI: "/nonexistent/bb" })
+  assert.equal(await defaultMachineSources.localHostId(), "host_enrolled")
 })

@@ -9,7 +9,7 @@ import { DEFAULTS, type Effort, type ProviderId, type RunDefaults, type Sandbox 
 import { BbOutage, isBbOutage, throughBbOutage } from "../worker/bb-outage.js"
 import { DefaultWorkerFactory } from "../worker/factory.js"
 import { MUSE_DEFAULT_STALL_TIMEOUT_MS } from "../worker/muse.js"
-import { clearSkipRequests, skipRequests } from "./skip.js"
+import { clearRequests, skipRequests, stopRequested } from "./skip.js"
 import { providerHeld } from "./provider-gate.js"
 import { runGate } from "./bb-origin.js"
 import { type EventListener, FileEventSink } from "./event-sink.js"
@@ -111,8 +111,8 @@ export interface RunOutcome {
 
 /** How often a live run refreshes its heartbeat file (see the deadman switch below). */
 const HEARTBEAT_MS = 5000
-/** How often a live run looks for `omegacode skip` requests. */
-const SKIP_POLL_MS = 1000
+/** How often a live run looks for `omegacode skip` and `omegacode stop` requests. */
+const REQUEST_POLL_MS = 1000
 /** Over 3x the slowest observed healthy generation's first provider event (75s). */
 const STARTUP_STALL_MS = 5 * 60_000
 const CRITICAL_STARTUP_FAILURE = "Startup blocked: no start-critical agent reached authenticated provider work."
@@ -199,7 +199,8 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   const baseTimeMs = loaded.meta?.createdAt ?? Date.now()
 
   ensureRunDir(runId)
-  clearSkipRequests(runId)
+  // A stop asked of a new run before it got here is still meant for it.
+  if (opts.resumeRunId) clearRequests(runId)
   const journal = new Journal(runId)
   const gate = runGate(runId, baseTimeMs, journal, loaded)
   if (!loaded.meta) {
@@ -457,8 +458,17 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     },
     remote: { transport: remoteTransport, fake: modes.fake, claudeModel: opts.overrides?.claudeModel ?? (defaults.provider === "claude-code" ? defaults.model : undefined) },
   })
-  const skipPoll = setInterval(() => skipRequests(runId).forEach((index) => runtime.skip(index)), SKIP_POLL_MS)
-  skipPoll.unref()
+  let stopped = false
+  const readRequests = () => {
+    if (!ac.signal.aborted && stopRequested(runId)) {
+      stopped = true
+      ac.abort()
+    }
+    skipRequests(runId).forEach((index) => runtime.skip(index))
+  }
+  readRequests()
+  const requestPoll = setInterval(readRequests, REQUEST_POLL_MS)
+  requestPoll.unref()
   try {
     if (boxes.length > 0 && opts.resumeRunId === undefined) {
       // Nothing is created for a body that cannot compile.
@@ -503,6 +513,8 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       result = undefined
       error = signinFailure
       errorCode = "signin_failed"
+    } else if (stopped && status === "interrupted") {
+      error = "ended by omegacode stop"
     } else if (ttlExpired) {
       error = `the instabox TTL (--instabox-ttl) ran out; the run was stopped and its thread VMs released`
     } else if (machineFailure !== undefined) {
@@ -524,7 +536,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       result = undefined
     }
     clearInterval(heartbeat)
-    clearInterval(skipPoll)
+    clearInterval(requestPoll)
     clearTimeout(ttlTimer)
     creationStop.abort()
     await Promise.allSettled([...placed.values(), ...recoveries.values()])

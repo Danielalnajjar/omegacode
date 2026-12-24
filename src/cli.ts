@@ -11,11 +11,11 @@ import { compileWorkflowBody, parseWorkflow, WorkflowSyntaxError } from "./runti
 import { listWorkflows, resolveWorkflowName, WorkflowNotFoundError } from "./runtime/registry.js"
 import { dataRoot, Journal, JournalNotFoundError, listRunIds, ResumePreconditionError, runDir } from "./runtime/journal.js"
 import { describeRefusals, expectedLogPath, isValidRunId, listRuns, loadRunStatus, parseEvents, type AgentCounts, type AgentSnapshot, type RunStatusSnapshot } from "./runtime/run-store.js"
-import { requestSkip } from "./runtime/skip.js"
+import { requestSkip, requestStop } from "./runtime/skip.js"
 import { WorkflowError } from "./runtime/primitives.js"
 import { keptCli } from "./remote/build.js"
 import { MachineError } from "./remote/machines.js"
-import { parseTtl, type InstaboxOptions } from "./remote/instabox.js"
+import { parseTtl, releaseLeftInstaboxes, type InstaboxOptions } from "./remote/instabox.js"
 import { startViewer } from "./server/serve.js"
 import { AgentError, AgentInterrupted } from "./worker/index.js"
 import { proveClaudeIsolation } from "./worker/claude-preflight.js"
@@ -185,6 +185,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       return cmdWait(flags)
     case "skip":
       return cmdSkip(flags)
+    case "stop":
+      return cmdStop(flags)
     case "otel-export":
       return cmdOtelExport(flags)
     case "serve":
@@ -710,6 +712,8 @@ function appendValue(args: string[], name: string, value: string | number | null
 
 /** How long `skip` waits for the run to confirm; the run looks for requests every second. */
 const SKIP_CONFIRM_MS = 30_000
+/** How long `stop` waits: a remote agent may take 2 minutes to hand back its commits, and each VM's release as long. */
+const STOP_TIMEOUT_MS = 10 * 60_000
 
 const isTerminalAgent = (a: AgentSnapshot): boolean => a.state === "done" || a.state === "failed" || a.state === "skipped"
 
@@ -762,38 +766,52 @@ async function cmdWait(flags: Flags): Promise<void> {
   if (!isValidRunId(runId)) return commandError(flags, `invalid runId: ${runId}`)
   const pollMs = positiveIntFlag(flags, "poll-ms") ?? 1000
   const timeoutMs = intFlag(flags, "timeout-ms")
-  const staleDebounceMs = intFlag(flags, "stale-debounce-ms") ?? 12_000
+  const staleDebounceMs = intFlag(flags, "stale-debounce-ms")
+  const ended = await waitForEnd(runId, { pollMs, timeoutMs, staleDebounceMs })
+  if (!ended) return commandError(flags, `run not found: ${runId}`)
+  const { snapshot, timedOut } = ended
+  writeStatus(timedOut ? { ...snapshot, status: "stale", error: `timed out after ${timeoutMs}ms` } : snapshot, flags)
+  if (timedOut || snapshot.status !== "completed") process.exitCode = 1
+  else failWhenNoAgentSucceeded(snapshot.agentCounts)
+}
+
+/** Poll a run until it has ended or `timeoutMs` is over; undefined when there is no such run. */
+async function waitForEnd(runId: string, o: { pollMs: number; timeoutMs?: number; staleDebounceMs?: number; onLive?: () => void }): Promise<{ snapshot: RunStatusSnapshot; timedOut: boolean } | undefined> {
   const start = Date.now()
   let staleSince: number | undefined
   for (;;) {
     const snapshot = await loadRunStatus(runId)
-    if (!snapshot) return commandError(flags, `run not found: ${runId}`)
+    if (!snapshot) return undefined
     const now = Date.now()
     // A stale heartbeat must persist for the debounce window before it counts as terminal:
     // right after a machine sleep the first poll usually beats the next heartbeat write.
     if (snapshot.status === "stale") {
       const since = (staleSince ??= now)
-      if (now - since >= staleDebounceMs) {
-        writeStatus(snapshot, flags)
-        process.exitCode = 1
-        return
-      }
+      if (now - since >= (o.staleDebounceMs ?? 12_000)) return { snapshot, timedOut: false }
     } else {
       staleSince = undefined
-      if (isTerminalStatus(snapshot.status)) {
-        writeStatus(snapshot, flags)
-        if (snapshot.status !== "completed") process.exitCode = 1
-        else failWhenNoAgentSucceeded(snapshot.agentCounts)
-        return
-      }
+      if (isTerminalStatus(snapshot.status)) return { snapshot, timedOut: false }
     }
-    if (timeoutMs !== undefined && now - start >= timeoutMs) {
-      writeStatus({ ...snapshot, status: "stale", error: `timed out after ${timeoutMs}ms` }, flags)
-      process.exitCode = 1
-      return
-    }
-    await sleep(pollMs)
+    if (o.timeoutMs !== undefined && now - start >= o.timeoutMs) return { snapshot, timedOut: true }
+    o.onLive?.()
+    await sleep(o.pollMs)
   }
+}
+
+/** End a whole run, and return once it is recorded as over and its instaboxes are released. */
+async function cmdStop(flags: Flags): Promise<void> {
+  const runId = (flags._ as string[])[1]
+  if (!runId) return commandError(flags, "usage: omegacode stop <runId> [--json] [--timeout-ms <N>]")
+  if (!isValidRunId(runId)) return commandError(flags, `invalid runId: ${runId}`)
+  const timeoutMs = intFlag(flags, "timeout-ms") ?? STOP_TIMEOUT_MS
+  // Asked again on each poll: a resume that was just starting clears requests made before it.
+  const ended = await waitForEnd(runId, { pollMs: 500, timeoutMs, onLive: () => requestStop(runId) })
+  if (!ended) return commandError(flags, `run not found: ${runId}`)
+  const { snapshot, timedOut } = ended
+  if (timedOut) return commandError(flags, `run ${runId} has not ended after ${timeoutMs / 1000}s (${snapshot.status}); the request stands. A run started by a build without \`stop\` never sees it`)
+  const left = await releaseLeftInstaboxes(runId)
+  if (left.length > 0) return commandError(flags, `run ${runId} has ended (${snapshot.status}), but not every instabox is released yet; its reaper goes on: ${left.join("; ")}`)
+  writeStatus(snapshot, flags)
 }
 
 async function cmdOtelExport(flags: Flags): Promise<void> {
@@ -1190,6 +1208,7 @@ Usage:
   omegacode status <runId> [--json]             Read native status from events.jsonl + heartbeat
   omegacode wait <runId> [--json] [--poll-ms N] [--timeout-ms N] [--stale-debounce-ms N]   Wait for a terminal native status
   omegacode skip <runId> <label|index> [--json]   End one agent of a live run; its agent() returns null, the rest go on
+  omegacode stop <runId> [--json] [--timeout-ms N]   End a run: abort its agents, keep their work, release its instaboxes; returns once it is over
   omegacode otel-export <runId> [--endpoint <url|->]   Export OTLP/HTTP JSON (default: stdout)
   omegacode runs [--prune --keep <N>] [--prune-stale]   List runs (--prune old, --prune-stale dead)
   omegacode workflows [--json]                  List saved/named workflows (project, user, builtin)

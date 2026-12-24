@@ -349,6 +349,20 @@ describe("CLI end-to-end (--fake)", () => {
     assert.match(waited.stderr, message)
   })
 
+  test("stop ends a live detached run and returns once it is recorded as interrupted; stopping it again is no error", async () => {
+    const endless = join(home, "endless.workflow.js")
+    writeFileSync(endless, `export const meta = { name: "endless", description: "never returns" }\nwhile (true) await agent("one")\n`)
+    const launch = await runCli(["run", endless, "--fake", "--no-serve", "--detach", "--json"], { OMEGACODE_HOME: home })
+    const { runId } = JSON.parse(launch.stdout)
+    for (let i = 0; i < 2; i++) {
+      const stop = await runCli(["stop", runId, "--json"], { OMEGACODE_HOME: home })
+      assert.equal(stop.code, 0, stop.stdout + stop.stderr)
+      const ended = JSON.parse(stop.stdout)
+      assert.equal(ended.status, "interrupted")
+      assert.equal(ended.error, "ended by omegacode stop")
+    }
+  })
+
   test("a run whose agents were all refused before starting fails; one with some refused completes and says why", async () => {
     const bad = `agent("bad " + n, { provider: "claude-code", model: models.sonnet, codexPlugins: ["x@y"] })`
     const write = (name: string, body: string) => {

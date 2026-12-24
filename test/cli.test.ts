@@ -351,7 +351,7 @@ describe("CLI end-to-end (--fake)", () => {
 
   test("stop ends a live detached run and returns once it is recorded as interrupted; stopping it again is no error", async () => {
     const endless = join(home, "endless.workflow.js")
-    writeFileSync(endless, `export const meta = { name: "endless", description: "never returns" }\nwhile (true) await agent("one")\n`)
+    writeFileSync(endless, `export const meta = { name: "endless", description: "never returns" }\nwhile (true) await gitDiff({ target: "HEAD" }).catch(() => null)\n`)
     const launch = await runCli(["run", endless, "--fake", "--no-serve", "--detach", "--json"], { OMEGACODE_HOME: home })
     const { runId } = JSON.parse(launch.stdout)
     for (let i = 0; i < 2; i++) {

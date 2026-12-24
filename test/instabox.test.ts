@@ -421,7 +421,7 @@ test("the reaper archives a killed run's holder threads", { timeout: 120_000 }, 
   assert.equal(running, false, "the reaper exited once everything was released")
 })
 
-test("VMs are released after a restart of BB's daemon moved the address the run inherited", async (t) => {
+test("VMs are released after a restart of BB's daemon moved the address the run inherited", { skip: process.platform === "win32" && "Windows cannot start the fake bb, and the reaper retries for 10 minutes" }, async (t) => {
   const movedTo = "http://bb.example.test"
   const daemon = createServer((req, res) => res.end(JSON.stringify(req.url === "/status" ? { hostId: "host_local", serverUrl: movedTo } : {}))).listen(0, "127.0.0.1")
   t.after(() => daemon.close())

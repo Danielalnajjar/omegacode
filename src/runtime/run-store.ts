@@ -26,7 +26,21 @@ export type AgentSnapshot = {
   resultPreview?: string
   error?: string
   refused?: boolean
+  /** The machine of a remote agent; absent for a local one. */
+  machine?: string
+  /** Where the agent's commits and edits are, when it left any. */
+  worktreeBranch?: string
+  worktreePath?: string
   t: number
+}
+
+/** What a caller needs of one agent once the run is over; `run --json` lists these. */
+export type AgentOutcome = Pick<AgentSnapshot, "index" | "label" | "state" | "machine" | "error"> & { branch?: string }
+
+export function agentOutcomes(agents: AgentSnapshot[]): AgentOutcome[] {
+  return agents.map(({ index, label, state, machine, worktreeBranch, error }) => ({
+    index, label, state, machine, branch: worktreeBranch, ...(state === "done" ? {} : { error }),
+  }))
 }
 
 export type RunStatus = "started" | "completed" | "failed" | "interrupted" | "unknown" | "stale"
@@ -219,6 +233,9 @@ export function foldSnapshot(runId: string, events: WorkflowEvent[], lastBeat?: 
           resultPreview: ev.resultPreview ?? prev?.resultPreview,
           error: ev.error ?? prev?.error,
           refused: ev.refused,
+          machine: ev.machine ?? prev?.machine,
+          worktreeBranch: ev.worktreeBranch ?? prev?.worktreeBranch,
+          worktreePath: ev.worktreePath ?? prev?.worktreePath,
           t: ev.t,
         }
         agentByIndex.set(ev.index, next)

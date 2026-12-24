@@ -857,7 +857,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       const loaded: LoadedJournal = resume ? Journal.load(runId) : { results: new Map(), indexByKey: new Map() }
       const runtime = new Runtime({
         runId,
-        defaults: { ...DEFAULTS, cwd: repo, sandbox: "read-only" },
+        defaults: { ...DEFAULTS, localConcurrency: 4, cwd: repo, sandbox: "read-only" },
         factory,
         journal: new Journal(runId),
         loaded,

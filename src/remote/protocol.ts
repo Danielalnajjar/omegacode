@@ -48,6 +48,8 @@ export interface RunRequest {
   name: string
   fake: boolean
   claudeModel?: string
+  /** `WorkerContext.accountTurn`: each remote call is a process of its own, so only the run can count. */
+  accountTurn?: number
   /** What is left of the agent's time limit; the machine stops the turn when it runs out. */
   timeoutMs?: number
 }
@@ -85,7 +87,7 @@ export const REQUEST_KEYS: Record<RemoteCommand, readonly string[]> = {
   hello: [],
   have: ["repoKey", "root"],
   prepare: ["repoKey", "name", "base", "generation", "branches", "payloadBytes", "payloadSha256"],
-  run: ["origin", "spec", "name", "fake", "claudeModel", "timeoutMs"],
+  run: ["origin", "spec", "name", "fake", "claudeModel", "accountTurn", "timeoutMs"],
   collect: ["repoKey", "name", "base", "index", "continues"],
   cleanup: ["repoKey", "name"],
   signin: ["origin", "route", "fake", "claudeModel"],

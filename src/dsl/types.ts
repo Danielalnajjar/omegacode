@@ -235,6 +235,8 @@ export interface WorkflowGlobals {
   reviewCompleted?: (key: string) => boolean
   agent: <T = string>(prompt: string, opts?: AgentOpts) => Promise<T>
   parallel: <T>(thunks: Array<() => Promise<T>>) => Promise<T[]>
+  /** `parallel`, with each failure and its reason in the result instead of null. */
+  parallelSettled: <T>(thunks: Array<() => Promise<T>>) => Promise<Array<Settled<T>>>
   pipeline: (items: unknown[], ...stages: PipelineStage[]) => Promise<unknown[]>
   phase: (title: string) => void
   log: (msg: string) => void
@@ -255,6 +257,9 @@ export interface WorkflowGlobals {
   models?: Models
 }
 
+/** One `parallelSettled` item. A skipped agent is `ok` with a null value. */
+export type Settled<T> = { ok: true; value: T } | { ok: false; error: string }
+
 export type PipelineStage = (prev: unknown, item: unknown, index: number) => unknown | Promise<unknown>
 
 /** Resolved per-run defaults (filled at the CLI/config boundary). */
@@ -265,7 +270,10 @@ export interface RunDefaults {
   sandbox: Sandbox
   approval: Approval
   cwd: string
+  /** Agents at a time, wherever they run. */
   concurrency: number
+  /** Of those, how many may run on this machine. */
+  localConcurrency: number
   /** Lifetime agent() call cap (runaway-loop backstop). */
   maxAgents: number
   /** Max items per parallel()/pipeline() call. */
@@ -276,7 +284,7 @@ export interface RunDefaults {
   budget: number | null
 }
 
-export const DEFAULTS: Omit<RunDefaults, "cwd"> = {
+export const DEFAULTS: Omit<RunDefaults, "cwd" | "localConcurrency"> = {
   provider: "codex",
   sandbox: "read-only",
   approval: "never",

@@ -18,6 +18,7 @@ import type {
   AgentUsage,
   PipelineStage,
   RunDefaults,
+  Settled,
   WorkflowGlobals,
 } from "../dsl/types.js"
 import { addUsage, emptyUsage, PROVIDER_IDS } from "../dsl/types.js"
@@ -254,6 +255,8 @@ function seedFromKey(key: string, runSeed: number): number {
 export class Runtime {
   private displayIndex = 0
   private agentCalls = 0
+  /** Started Claude calls that name no account (see WorkerContext.accountTurn). */
+  private accountTurns = 0
   private phaseIndex = 0
   private currentPhase: PhaseRef | undefined
   private readonly phaseByTitle = new Map<string, number>()
@@ -262,6 +265,8 @@ export class Runtime {
   // that second emit is what places the terminal renderer's header at the right spot in the stream.
   private readonly announcedPhases = new Set<number>()
   private readonly sem: Semaphore
+  /** Taken before `sem`, by agents on this machine. */
+  private readonly localSem: Semaphore
   private readonly worktreeMutex = new Semaphore(1)
   private readonly explicitKeys = new Set<string>()
   /** Local branches that in-flight remote agents will publish to; two may not share one. */
@@ -282,6 +287,7 @@ export class Runtime {
 
   constructor(private readonly o: RuntimeOpts) {
     this.sem = new Semaphore(o.defaults.concurrency)
+    this.localSem = new Semaphore(o.defaults.localConcurrency)
     this.rootCtx = newKeyContext(ROOT_KEY, o.seed)
     // Fresh display indices start past anything a prior attempt journaled, so an agent whose key is
     // NOT in the journal can never collide with a journaled agent's index/transcript (see agentImpl).
@@ -319,6 +325,7 @@ export class Runtime {
         }
       },
       parallel: this.parallel.bind(this),
+      parallelSettled: this.parallelSettled.bind(this),
       pipeline: this.pipeline.bind(this),
       phase: this.phase.bind(this),
       log: this.log.bind(this),
@@ -681,7 +688,8 @@ export class Runtime {
       promptPreview: preview(spec.prompt),
     })
 
-    return (await this.sem.run(async () => {
+    const inSlot = <R>(work: () => Promise<R>) => machine ? this.sem.run(work) : this.localSem.run(() => this.sem.run(work))
+    return (await inSlot(async () => {
       if (this.o.signal.aborted) throw new AgentInterrupted()
       // Budget is re-checked INSIDE the slot: queued agents all passed the pre-admission check at
       // usage≈0, so without this they would overrun the ceiling on a fan-out.
@@ -689,6 +697,7 @@ export class Runtime {
       if (budgetTotal != null && this.totalUsage.outputTokens >= budgetTotal) {
         throw new WorkflowError(`token budget exceeded (${this.totalUsage.outputTokens} / ${budgetTotal} output tokens)`)
       }
+      const accountTurn = spec.provider === "claude-code" && spec.claudeProfile === undefined ? this.accountTurns++ : undefined
       const startedAt = Date.now()
       const emitStarted = (state: "sending-checkout" | "running") =>
         this.o.events.emit({ type: "agent", ...where, index, phaseIndex, phaseTitle, label, provider: spec.provider, model: spec.model, state, startedAt })
@@ -842,6 +851,7 @@ export class Runtime {
           const workerCtx = {
             gate,
             signal: own.signal,
+            ...(accountTurn === undefined ? {} : { accountTurn }),
             onProgress: (e: WorkerProgress) => {
               if (own.signal.aborted) return
               if (isProviderProgress(e)) noteProviderProgress()
@@ -1493,6 +1503,10 @@ export class Runtime {
   }
 
   private async parallel<T>(thunks: Array<() => Promise<T>>): Promise<T[]> {
+    return (await this.parallelSettled(thunks)).map((item) => item.ok ? item.value : null as unknown as T)
+  }
+
+  private async parallelSettled<T>(thunks: Array<() => Promise<T>>): Promise<Array<Settled<T>>> {
     if (!Array.isArray(thunks)) throw new WorkflowError("parallel() expects an array of functions")
     if (thunks.length > this.o.defaults.maxFanout)
       throw new WorkflowError(`parallel(): ${thunks.length} items exceeds the ${this.o.defaults.maxFanout} fan-out cap`)
@@ -1501,23 +1515,23 @@ export class Runtime {
     // their agents collide on the same journal slots → wrong-result replay on resume (C1).
     const ctx = this.ctx()
     const callKey = branchKey(ctx.branchKey, "parallel", ctx.fanoutIndex++)
-    const results = await Promise.all(
-      thunks.map(async (fn, i) => {
+    return await Promise.all(
+      thunks.map(async (fn, i): Promise<Settled<T>> => {
         if (typeof fn !== "function")
           throw new WorkflowError("parallel() expects an array of functions, not promises. Wrap each call: () => agent(...)")
         const child = newKeyContext(branchKey(callKey, "branch", i), this.o.seed)
         try {
-          return await this.ctxStore.run(child, fn)
+          return { ok: true, value: await this.ctxStore.run(child, fn) }
         } catch (err) {
           // Control-flow errors (Ctrl-C, budget/fan-out caps, runaway-loop) must propagate — turning
           // them into null silently poisons results and lets a doomed body keep running/spinning.
           if (isControlFlow(err)) throw err
-          this.log(`parallel[${i}] failed: ${(err as Error).message}`)
-          return null as unknown as T
+          const error = err instanceof Error ? err.message : String(err)
+          this.log(`parallel[${i}] failed: ${error}`)
+          return { ok: false, error }
         }
       }),
     )
-    return results
   }
 
   private async pipeline(items: unknown[], ...stages: PipelineStage[]): Promise<unknown[]> {

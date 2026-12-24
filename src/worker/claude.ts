@@ -16,6 +16,7 @@ import type { PreparedAgentCall, Worker, WorkerContext } from "./index.js"
 import { AgentError, AgentInterrupted } from "./index.js"
 import { isolatedClaudeOptions, loadClaudeIsolation } from "./claude-isolation.js"
 import { inheritsClaudeLogin, prepareClaudeProfile, resolveClaudeProfile, type ClaudeProfilePicker, type ClaudeProfileResolver, type OmegaProfile } from "./claude-profile.js"
+import { Semaphore } from "../runtime/semaphore.js"
 import { readOnlyShell } from "./read-only-shell.js"
 import { DEFAULT_STALL_TIMEOUT_MS } from "./subprocess-jsonl.js"
 import { assertValidSchema, toClaudeOutputFormat } from "./schema.js"
@@ -105,8 +106,8 @@ export class ClaudeWorker implements Worker {
   // bound to the worker's lifetime rather than to the first lane, so one lane's abort cannot fail
   // the others; a failed resolution is dropped so a later lane resolves again.
   private readonly profiles = new Map<string, Promise<OmegaProfile>>()
-  // One pick per run for agents that name no profile, so every such lane uses the same account.
-  private picked?: Promise<string | null>
+  /** Picks at a time: each is one or two `bb` processes, and a fan-out asks for all its accounts at once. */
+  private readonly picks = new Semaphore(4)
   private readonly lifetime = new AbortController()
   constructor(private readonly opts: ClaudeWorkerOpts = {}) {}
 
@@ -117,20 +118,28 @@ export class ClaudeWorker implements Worker {
     return (attemptSpec, attemptContext) => this.runAgentWithEnv(attemptSpec, attemptContext, prepared.env)
   }
 
-  // An agent that names no profile and inherits no Claude login or credential uses the profile Subscription Picker
+  // An agent that names no profile and inherits no Claude login or credential uses a profile Subscription Picker
   // chooses, as BB's own Claude threads do; a host's default ~/.claude login is often absent (thread VMs) or stale.
+  // Each call is picked for by itself, so a fan-out spreads over the accounts and a retry leaves one that is full.
   async runAgent(spec: AgentSpec, ctx: WorkerContext): Promise<AgentResult> {
     const env = this.opts.baseEnv ?? process.env
     const picker = this.opts.profilePicker
     if (!picker || inheritsClaudeLogin(env)) return this.runAgentWithEnv(spec, ctx)
-    if (!this.picked) {
-      const picking = picker(this.lifetime.signal)
-      picking.catch(() => { if (this.picked === picking) this.picked = undefined })
-      this.picked = picking
+    const picked = await this.picks.run(() => picker(ctx.signal, ctx.accountTurn ?? 0), ctx.signal).catch((err: unknown) => {
+      throw ctx.signal.aborted ? new AgentInterrupted() : err
+    })
+    if (!picked) return this.runAgentWithEnv(spec, ctx)
+    let started = false
+    const call: WorkerContext = { ...ctx, onProgress: (e) => {
+      if (e.kind !== "claude-profile") started = true
+      ctx.onProgress(e)
+    } }
+    try {
+      return await (await this.prepareAgentCall({ ...spec, claudeProfile: picked.profileId }, call))(spec, call)
+    } catch (err) {
+      if (!started) await picked.release()
+      throw err
     }
-    const profileId = await this.picked
-    if (!profileId) return this.runAgentWithEnv(spec, ctx)
-    return (await this.prepareAgentCall({ ...spec, claudeProfile: profileId }, ctx))(spec, ctx)
   }
 
   private resolveProfile(profileId: string, signal: AbortSignal): Promise<OmegaProfile> {

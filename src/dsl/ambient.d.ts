@@ -92,6 +92,9 @@ declare global {
   /** Run thunks concurrently (under the cap) and await all. Wrap each call: () => agent(...). */
   function parallel<T>(thunks: Array<() => Promise<T>>): Promise<T[]>
 
+  /** parallel(), with each failure and its reason in the result instead of null. */
+  function parallelSettled<T>(thunks: Array<() => Promise<T>>): Promise<Array<{ ok: true; value: T } | { ok: false; error: string }>>
+
   /** Stream each item through all stages independently (no barrier). Stages get (prev, item, i). */
   function pipeline(items: unknown[], ...stages: OmegacodePipelineStage[]): Promise<unknown[]>
 

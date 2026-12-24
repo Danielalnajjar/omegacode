@@ -142,7 +142,7 @@ test("the runtime refuses a local agent before any launch and checks each provid
   const sink = new RecordingSink()
   const runtime = new Runtime({
     runId: "run_launch",
-    defaults: { ...DEFAULTS, cwd: home },
+    defaults: { ...DEFAULTS, localConcurrency: 4, cwd: home },
     factory,
     journal: new Journal("run_launch"),
     loaded: { results: new Map(), indexByKey: new Map() },
@@ -206,7 +206,7 @@ test("a sibling waits for a slow local launch check, so a sign-in failure behind
   let signinFailure: string | undefined
   const runtime = new Runtime({
     runId: "run_launch_barrier",
-    defaults: { ...DEFAULTS, cwd: home },
+    defaults: { ...DEFAULTS, localConcurrency: 4, cwd: home },
     factory: { get: () => worker, async shutdownAll() {} },
     journal: new Journal("run_launch_barrier"),
     loaded: { results: new Map(), indexByKey: new Map() },

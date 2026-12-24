@@ -75,6 +75,7 @@ function defaults(over: Partial<RunDefaults> = {}): RunDefaults {
     approval: "never",
     cwd: process.cwd(),
     concurrency: DEFAULTS.concurrency,
+    localConcurrency: DEFAULTS.concurrency,
     maxAgents: DEFAULTS.maxAgents,
     maxFanout: DEFAULTS.maxFanout,
     agentTimeoutMs: DEFAULTS.agentTimeoutMs,
@@ -1490,6 +1491,39 @@ test("H10: teardown trusts the THREADED creation base when the shared-config fal
   } finally {
     b.cleanup()
     rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test("parallelSettled gives each failure's reason where parallel gives null", async () => {
+  const b = build({ hooks: { run: async (spec) => {
+    if (spec.prompt === "bad") throw new AgentError({ provider: "codex", code: "x", message: "it broke", retryable: false })
+    return { text: "fine", status: "completed", usage: emptyUsage() }
+  } } })
+  try {
+    const out = await runBody(b, `
+      const thunks = [() => agent("good"), () => agent("bad")]
+      return { plain: await parallel(thunks), settled: await parallelSettled(thunks) }`)
+    assert.deepEqual(JSON.parse(JSON.stringify(out)), { plain: ["fine", null], settled: [{ ok: true, value: "fine" }, { ok: false, error: "it broke" }] })
+  } finally {
+    b.cleanup()
+  }
+})
+
+test("the local limit holds agents on this machine back, and lets the others through", async () => {
+  let running = 0
+  let most = 0
+  const b = build({ defaults: { localConcurrency: 2 }, hooks: { run: async () => {
+    most = Math.max(most, ++running)
+    await new Promise((r) => setTimeout(r, 20))
+    running--
+    return { text: "ok", status: "completed", usage: emptyUsage() }
+  } } })
+  try {
+    await runBody(b, `return await parallel([1, 2, 3, 4, 5, 6].map((n) => () => agent("a" + n)))`)
+    assert.equal(most, 2)
+    assert.equal(b.worker.calls.length, 6)
+  } finally {
+    b.cleanup()
   }
 })
 

@@ -104,7 +104,7 @@ type RequestOf<C extends RemoteCommand> = {
 /** Every AgentSpec field; the compile-time check below fails when a new field is not listed. */
 export const AGENT_SPEC_KEYS = [
   "prompt", "provider", "model", "effort", "cwd", "sandbox", "approval", "instructions", "schema", "maxTurns",
-  "serviceTier", "codexExecutionProfile", "museExecutionProfile", "claudeAgent", "grokAgent", "claudeProfile",
+  "serviceTier", "codexExecutionProfile", "museExecutionProfile", "claudeAgent", "grokAgent", "claudeProfile", "claudeMcpTools",
   "codexChildRole", "codexWebSearch", "codexNetworkAccess", "codexMcpServers", "codexPlugins", "codexPermissions",
 ] as const satisfies readonly (keyof AgentSpec)[]
 type UnlistedSpecKey = Exclude<keyof AgentSpec, (typeof AGENT_SPEC_KEYS)[number]>

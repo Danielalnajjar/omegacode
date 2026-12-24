@@ -2,7 +2,7 @@
 // Structured output uses the SDK's native `outputFormat: { type: "json_schema" }`; sandbox maps to a
 // canUseTool gate by default. The explicit benchmark isolation configuration replaces this
 // with mandatory tool gating and an OS-confined Bash child. Without that opt-in:
-//   read-only           → no write tools; Bash limited to a read-only allowlist.
+//   read-only           → listed tools and named MCP tools only; Bash runs in an OS sandbox (read-only-shell.ts).
 //   workspace-write      → write tools allowed only for paths inside spec.cwd; Bash allowed.
 //   danger-full-access   → everything allowed.
 // One query() per agent turn.
@@ -16,47 +16,19 @@ import type { PreparedAgentCall, Worker, WorkerContext } from "./index.js"
 import { AgentError, AgentInterrupted } from "./index.js"
 import { isolatedClaudeOptions, loadClaudeIsolation } from "./claude-isolation.js"
 import { inheritsClaudeLogin, prepareClaudeProfile, resolveClaudeProfile, type ClaudeProfilePicker, type ClaudeProfileResolver, type OmegaProfile } from "./claude-profile.js"
+import { readOnlyShell } from "./read-only-shell.js"
 import { DEFAULT_STALL_TIMEOUT_MS } from "./subprocess-jsonl.js"
 import { assertValidSchema, toClaudeOutputFormat } from "./schema.js"
 
 const WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"])
 // Tool input keys that name a filesystem target a write tool will modify.
 const PATH_KEYS = ["file_path", "filePath", "path", "notebook_path", "notebookPath"]
-// Read-only shell programs we permit under the read-only sandbox so agents can still
-// inspect the repo (git log/grep, ls, cat, …). argv[0] of the resolved command must match.
-// Deliberately excludes interpreters (node/python/perl/sh/bash) — they can execute arbitrary code
-// that writes to disk, which would defeat the read-only boundary.
-const READONLY_BASH = new Set([
-  "ls", "cat", "head", "tail", "grep", "rg", "find", "fd", "wc", "echo", "pwd", "which", "type",
-  "stat", "file", "tree", "sort", "uniq", "cut", "diff", "git", "jq", "date", "basename",
-  "dirname", "realpath", "true", "false", "test", "gh",
+/** The tools a read-only agent has besides the MCP tools its call names. The shell tools are confined by readOnlyShell. */
+const READ_ONLY_TOOLS = new Set([
+  "Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch", "Bash", "Monitor", "BashOutput", "KillShell", "TaskOutput", "TaskStop",
+  "Agent", "Task", "Skill", "ToolSearch", "StructuredOutput", "TodoWrite", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate",
 ])
-// git subcommands that mutate; everything else (log, status, diff, show, …) is read-only.
-const GIT_WRITE = new Set([
-  "add", "commit", "push", "pull", "fetch", "merge", "rebase", "reset", "checkout", "switch",
-  "branch", "tag", "clean", "rm", "mv", "stash", "apply", "cherry-pick", "revert", "restore",
-  "init", "clone", "worktree", "config",
-])
-// Pre-subcommand git global flags that consume a SEPARATE following token. Their value must not be
-// mistaken for the subcommand — e.g. `git -C dir reset` writes via `reset`, not the directory `dir`.
-const GIT_VALUE_FLAGS = new Set([
-  "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--attr-source",
-])
-// gh commands that only read GitHub, so read-only research (librarians) can use authenticated gh.
-// `gh api` is classified separately; every other command, and write verbs such as clone,
-// checkout, download, create, edit, and merge, fails closed.
-const GH_READ: ReadonlyMap<string, ReadonlySet<string> | "any"> = new Map<string, ReadonlySet<string> | "any">([
-  ["search", "any"],
-  ["repo", new Set(["view", "list"])],
-  ["release", new Set(["view", "list"])],
-  ["issue", new Set(["view", "list", "status"])],
-  ["pr", new Set(["view", "list", "diff", "checks", "status"])],
-  ["run", new Set(["view", "list"])],
-  ["workflow", new Set(["view", "list"])],
-  ["gist", new Set(["view", "list"])],
-  ["label", new Set(["list"])],
-  ["auth", new Set(["status"])],
-])
+const SHELL_TOOLS = new Set(["Bash", "Monitor"])
 
 /**
  * The slice of the SDK's query() the worker consumes (the message stream). Injectable via
@@ -209,7 +181,7 @@ export class ClaudeWorker implements Worker {
       ...(spec.claudeAgent !== undefined
         ? { agent: spec.claudeAgent, settingSources: ["user"] as const }
         : { settingSources: [] }),
-      settings: { autoMemoryEnabled: false },
+      settings: { autoMemoryEnabled: false, ...(spec.sandbox === "read-only" ? { permissions: { ask: [...SHELL_TOOLS] } } : {}) },
       // Opus 5.6 returns empty thinking text unless a summary is requested; adaptive is already the default mode.
       thinking: { type: "adaptive", display: "summarized" },
       // Nobody can answer: canUseTool would approve the question with no answer in it.
@@ -218,13 +190,18 @@ export class ClaudeWorker implements Worker {
       abortController: abort,
       env: buildClaudeWorkerEnv(env ?? process.env),
       canUseTool: (toolName: string, input: Record<string, unknown>): Promise<PermissionResult> => {
-        const verdict = checkTool(spec.sandbox, spec.cwd, toolName, input)
+        const verdict = checkTool(spec.sandbox, spec.cwd, toolName, input, spec.claudeMcpTools)
         if (verdict) return Promise.resolve({ behavior: "deny", message: verdict })
-        return Promise.resolve({ behavior: "allow", updatedInput: input })
+        if (spec.sandbox !== "read-only" || !SHELL_TOOLS.has(toolName)) return Promise.resolve({ behavior: "allow", updatedInput: input })
+        const shell = readOnlyShell(typeof input.command === "string" ? input.command : "")
+        return Promise.resolve("denied" in shell
+          ? { behavior: "deny", message: shell.denied }
+          : { behavior: "allow", updatedInput: { ...input, command: shell.command } })
       },
     }
     const isolationFile = env?.OMEGACODE_CLAUDE_ISOLATION_CONFIG ?? process.env.OMEGACODE_CLAUDE_ISOLATION_CONFIG
     if (isolationFile) Object.assign(options, isolatedClaudeOptions(loadClaudeIsolation(isolationFile, spec.cwd)))
+    else if (spec.sandbox === "read-only") options.hooks = readOnlyHooks(spec.cwd, spec.claudeMcpTools)
     // codex-only "none"/"minimal" map to the SDK's lowest; the rest match the SDK effort levels.
     if (spec.effort) options.effort = toClaudeEffort(spec.effort)
     if (spec.schema) options.outputFormat = toClaudeOutputFormat(spec.schema)
@@ -461,11 +438,34 @@ function executorLauncher(env: NodeJS.ProcessEnv): string | undefined {
   }
 }
 
-export function checkTool(sandbox: Sandbox, cwd: string, toolName: string, input: Record<string, unknown>): string | undefined {
+/**
+ * User settings and a user agent's own permission mode can approve a tool before canUseTool is asked. A
+ * hook runs ahead of both: it refuses what a read-only agent may not use, and sends every shell command
+ * on to canUseTool, which puts it in the sandbox.
+ */
+function readOnlyHooks(cwd: string, mcpTools?: readonly string[]): Options["hooks"] {
+  return { PreToolUse: [{ hooks: [(event) => {
+    if (event.hook_event_name !== "PreToolUse") return Promise.resolve({})
+    const refusal = checkTool("read-only", cwd, event.tool_name, (event.tool_input ?? {}) as Record<string, unknown>, mcpTools)
+    const permissionDecision = refusal ? "deny" : SHELL_TOOLS.has(event.tool_name) ? "ask" : undefined
+    if (!permissionDecision) return Promise.resolve({})
+    return Promise.resolve({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision, ...(refusal ? { permissionDecisionReason: refusal } : {}) } })
+  }] }] }
+}
+
+export function checkTool(sandbox: Sandbox, cwd: string, toolName: string, input: Record<string, unknown>, mcpTools: readonly string[] = []): string | undefined {
   if (sandbox === "danger-full-access") return undefined
 
+  if (sandbox === "read-only") {
+    if (toolName.startsWith("mcp__")) {
+      return mcpTools.includes(toolName) ? undefined : `${toolName} not allowed in read-only mode: the agent() call does not name it in claudeMcpTools`
+    }
+    if (!READ_ONLY_TOOLS.has(toolName)) return `${toolName} not allowed in read-only mode`
+    if ((toolName === "Agent" || toolName === "Task") && input.isolation !== undefined) return `${toolName} isolation creates a checkout, which is not allowed in read-only mode`
+    return undefined
+  }
+
   if (WRITE_TOOLS.has(toolName)) {
-    if (sandbox === "read-only") return `${toolName} not allowed in read-only mode`
     // workspace-write: target path(s) must stay inside cwd; a write tool naming no recognizable
     // target fails closed rather than slipping through the boundary.
     const targets = writeTargets(input)
@@ -476,12 +476,8 @@ export function checkTool(sandbox: Sandbox, cwd: string, toolName: string, input
     return undefined
   }
 
-  // Monitor runs its `command` in the same shell as Bash; one without a command (a WebSocket) is refused in read-only mode.
-  if (toolName === "Bash" || toolName === "Monitor") {
+  if (SHELL_TOOLS.has(toolName)) {
     const command = typeof input.command === "string" ? input.command : ""
-    if (sandbox === "read-only") {
-      return isReadOnlyBash(command) ? undefined : `${toolName} command not allowed in read-only mode: ${command}`
-    }
     // workspace-write: Claude has no OS sandbox, so arbitrary shell can't be hard-confined the
     // way file tools are. Catch the unambiguous escapes (redirect targets / well-known write
     // programs naming paths outside cwd); the file-tool gate carries the hard boundary.
@@ -549,99 +545,6 @@ function writeTargets(input: Record<string, unknown>): string[] {
     if (typeof v === "string" && v.length > 0) out.push(v)
   }
   return out
-}
-
-/**
- * Conservatively decide whether a shell command only reads. Splits on shell operators and requires
- * EVERY segment's program to be a known read-only command (git limited to read-only subcommands).
- * Any redirection to a real file, command substitution, or an unknown program fails closed.
- */
-export function isReadOnlyBash(command: string): boolean {
-  const trimmed = command.trim()
-  if (!trimmed) return false
-  // Command/process substitution executes arbitrary programs regardless of argv[0].
-  if (/\$\(|`|<\(|>\(/.test(trimmed)) return false
-  // Strip harmless redirects (fd dups like 2>&1 / >&2, redirects to /dev sinks), then treat any
-  // remaining `>` as a disk write — `2>err.txt` writes a file just like `> err.txt` does.
-  const sanitized = trimmed
-    .replace(/\d*>&\s*\d+/g, " ")
-    .replace(/\d*>>?\s*\/dev\/(?:null|stdout|stderr|tty)\b/g, " ")
-  if (sanitized.includes(">")) return false
-  for (const seg of sanitized.split(/&&|\|\||\||;|&|\r?\n/)) {
-    const tokens = seg.trim().split(/\s+/).filter(Boolean)
-    if (tokens.length === 0) continue
-    let i = 0
-    // Skip leading VAR=value assignments and transparent `env` prefixes — `env cmd` executes cmd,
-    // so the program under env is what must be classified.
-    while (i < tokens.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i]!) || tokens[i] === "env")) i++
-    const prog = tokens[i]
-    if (!prog) continue // assignment-only / bare `env` segment is harmless
-    const base = prog.split("/").pop()!
-    if (!READONLY_BASH.has(base)) return false
-    const args = tokens.slice(i + 1)
-    // Flags that turn read-only programs into writers.
-    if (args.some((t) => t.startsWith("--output"))) return false
-    // sort/tree `-o FILE` write to a file — catch both the separate (`-o f`) and attached (`-of`) forms.
-    if ((base === "sort" || base === "tree") && args.some((t) => t.startsWith("-o"))) return false
-    if (base === "git") {
-      const sub = gitSubcommand(args)
-      // null = pre-subcommand config injection (-c / --config-env), which can run arbitrary commands
-      // via pagers/hooks (core.fsmonitor, …); undefined = no subcommand (e.g. `git --version`).
-      if (sub === null) return false
-      if (sub && GIT_WRITE.has(sub)) return false
-    }
-    if (base === "find") {
-      // find can write/execute: -delete, -exec/-execdir, -fprint…/-fls (write to a file), -ok…
-      if (args.some((t) => t === "-delete" || t === "-fls" || t.startsWith("-exec") || t.startsWith("-ok") || t.startsWith("-fprint"))) return false
-    }
-    if (base === "gh" && !isReadOnlyGh(args)) return false
-    // `uniq IN OUT` writes OUT; `date -s` sets the clock.
-    if (base === "uniq" && args.filter((t) => !t.startsWith("-")).length >= 2) return false
-    if (base === "date" && args.some((t) => t === "-s" || t.startsWith("--set"))) return false
-  }
-  return true
-}
-
-/**
- * `gh api` reads with GET, or with a GraphQL query; any other method, a request body on a REST
- * endpoint, `--input`, or a GraphQL mutation is a write. Other gh commands must be in GH_READ.
- */
-function isReadOnlyGh(args: string[]): boolean {
-  const [command, sub] = args
-  if (command !== "api") {
-    const allowed = command === undefined ? undefined : GH_READ.get(command)
-    return allowed === "any" || (allowed !== undefined && sub !== undefined && allowed.has(sub))
-  }
-  const graphql = args.slice(1).some(t => t.replace(/^['"]|['"]$/g, "") === "graphql")
-  for (let j = 1; j < args.length; j++) {
-    const t = args[j]!
-    const method = t === "-X" || t === "--method" ? args[++j] : /^(?:-X|--method=)(.+)$/.exec(t)?.[1]
-    if (method !== undefined && !(method.toUpperCase() === "GET" || (graphql && method.toUpperCase() === "POST"))) return false
-    if (t === "--input" || t.startsWith("--input=")) return false
-    if (!graphql && (/^-[fF]/.test(t) || t.startsWith("--field") || t.startsWith("--raw-field"))) return false
-    // The query must be literal: `@file` and `$VAR` inputs could hide a mutation from this check.
-    if (graphql && (/mutation/i.test(t) || t.includes("$") || /=@|^@/.test(t))) return false
-  }
-  return true
-}
-
-/**
- * Find a git invocation's subcommand, skipping pre-subcommand global options and the value tokens
- * they consume (`git -C dir reset` → `reset`, not `dir`). Returns the subcommand, `undefined` when
- * there is none (`git --version`), or `null` when a config-injection flag (`-c key=val` /
- * `--config-env`, which can run arbitrary commands via pagers/hooks) appears before the subcommand.
- * `git log -c` is a read-only combined-diff flag, so only PRE-subcommand `-c` counts as injection.
- */
-function gitSubcommand(args: string[]): string | null | undefined {
-  for (let j = 0; j < args.length; j++) {
-    const t = args[j]!
-    if (!t.startsWith("-")) return t // first non-flag token is the subcommand
-    // Config injection: -c key=val, -ckey=val, --config-env / --config-env=VAR.
-    if (t === "-c" || /^-c./.test(t) || t === "--config-env" || t.startsWith("--config-env=")) return null
-    // A global flag taking a separate-token value consumes the next token (the =form is self-contained).
-    if (GIT_VALUE_FLAGS.has(t)) j++
-  }
-  return undefined
 }
 
 // Programs whose positional arguments name filesystem write targets (best-effort workspace-write

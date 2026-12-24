@@ -75,6 +75,7 @@ test("provider-native options each invalidate the cache key", () => {
     { codexNetworkAccess: true },
     { codexPermissions: "research" },
     { codexMcpServers: ["btca"] },
+    { claudeMcpTools: ["mcp__btca__ask"] },
     { codexPlugins: ["computer-use@openai-bundled"] },
   ]) {
     assert.notEqual(chainKey(b, 0, "p", fields(opts)), baseline)
@@ -87,7 +88,7 @@ test("Codex tool selections join resume identity through keyedSpec", () => {
     chainKey(b, 0, "p", keyedSpec({ provider: "codex", model: "codex-model-1", ...over }, undefined))
   const base = key()
   assert.equal(key({ codexMcpServers: undefined as unknown as string[] }), base)
-  for (const field of ["codexMcpServers", "codexPlugins"] as const) {
+  for (const field of ["codexMcpServers", "codexPlugins", "claudeMcpTools"] as const) {
     assert.notEqual(key({ [field]: ["a"] }), base)
     assert.notEqual(key({ [field]: ["a"] }), key({ [field]: ["b"] }))
     assert.equal(key({ [field]: ["a"] }), key({ [field]: ["a"] }))

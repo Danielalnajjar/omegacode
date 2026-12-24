@@ -603,7 +603,7 @@ for (const how of ["", ":quota"]) {
   test(`claudeFallback on a machine: ${how ? "a usage limit" : "a time limit"} hands the commit and the uncommitted file to the next account`, async () => {
     await withFixture(async (f) => {
       const file = workflow(f, `return await agent("handover:x.txt${how}", { machine: "Claude", worktree: "feat/x", provider: "claude-code", model: "opus", claudeProfile: "first", claudeFallback: ["second"] })`, `["Claude"]`)
-      const out = await runWorkflow({ file, quiet: true, overrides: { cwd: f.repo, agentTimeoutMs: how ? 60_000 : 6000 }, machineSources: f.sources, remoteTransport: f.transport })
+      const out = await runWorkflow({ file, quiet: true, overrides: { cwd: f.repo, agentTimeoutMs: how ? 60_000 : 20_000 }, machineSources: f.sources, remoteTransport: f.transport })
       assert.equal(out.status, "completed", out.error)
       assert.equal(git(f.repo, ["log", "--format=%s", "main..feat/x"]), "add second-x.txt\nomegacode: uncommitted changes left by agent 1\nadd x.txt")
       assert.equal(git(f.repo, ["show", "feat/x:dirty-x.txt"]), "half")

@@ -263,7 +263,7 @@ and typechecking. Schemas are **JSON Schema** (the portable default that maps st
 only the levels its backend does not support), cwd?, sandbox?:
 "read-only"|"workspace-write"|"danger-full-access", approval?: "never"|"on-request", instructions?,
 schema?: JSONSchema, worktree?: boolean | string, key?: string, maxTurns?: number, serviceTier?:
-string, claudeAgent?: string, claudeProfile?: string, claudeFallback?: string | string[], codexChildRole?: string, codexWebSearch?:
+string, claudeAgent?: string, claudeProfile?: string, claudeFallback?: string | string[], claudeMcpTools?: string[], codexChildRole?: string, codexWebSearch?:
 "disabled"|"cached"|"live", codexNetworkAccess?: boolean }`.
 - `provider` selects the backend for this call; default = `--provider` → `meta.defaultProvider` →
   built-in (`codex`). `provider` and `model` are **both-or-neither** at every specification site
@@ -457,16 +457,22 @@ working turn, then a schema-constrained extraction turn carrying `outputSchema` 
 ### 6.4 Sandbox / approvals — the one semantic gap, mapped per provider
 The shared `sandbox` enum means different *kinds* of enforcement per provider:
 
-| `sandbox` | Codex (OS-level sandbox) | Claude Code (`canUseTool` permission gate) |
+| `sandbox` | Codex (OS-level sandbox) | Claude Code |
 |---|---|---|
-| `read-only` | `sandboxPolicy: readOnly` | deny write/edit tools; shell limited to read-only commands |
+| `read-only` | `sandboxPolicy: readOnly` | only listed tools and the MCP tools the call names; every shell command in an OS sandbox |
 | `workspace-write` | `workspaceWrite`, `writableRoots = cwd/worktree` | write tools allowed, path-checked against the agent's `cwd` |
 | `danger-full-access` | `dangerFullAccess` | no tool gate |
 
 **Caveat worth stating in the workflow author's mental model:** on Codex, `read-only` is an OS guarantee
-(the agent *cannot* write even if it tries); on Claude it's a tool-gate (we deny the write tools and
-path-check the rest, but there's no OS jail — arbitrary shell can't be fully confined). For
-untrusted/destructive tasks prefer Codex's sandbox or worktree isolation. Approvals are
+(the agent *cannot* write even if it tries). On Claude, `read-only` runs each shell command under
+bubblewrap (Linux) or Seatbelt (macOS): the disk is read-only except a scratch `$TMPDIR`, and there is
+no network and no local service socket, so what the command text says does not matter
+(`src/worker/read-only-shell.ts`). A `gh` read is the one command that needs the network; it runs
+outside, as exactly the arguments that `src/worker/plain-command.ts` checked. That same check is all a
+host without the sandbox allows, and all Antigravity can use, because its permission request takes only
+yes or no. A PreToolUse hook applies the tool list ahead of user permission rules and a user agent's own
+permission mode. `workspace-write` on Claude is still a tool-gate: arbitrary shell can't be fully
+confined there. For untrusted/destructive tasks prefer Codex's sandbox or worktree isolation. Approvals are
 non-interactive: Codex auto-answers `item/*requestApproval` — fail-closed (decline) for `read-only`
 agents and whenever the request can't be matched to a known turn, but command/file escalations from
 `workspace-write`/`danger-full-access` agents are **auto-accepted** (an accepted escalation can run

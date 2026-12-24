@@ -95,6 +95,11 @@ Workflow files read pinned model IDs through the injected `models` global (owned
 Provider-native options stay deliberately provider-specific:
 - Claude Code: `claudeAgent` selects a user-level custom agent. OmegaCode loads only the user
   setting source for that call; ordinary calls continue to load no settings sources.
+- Claude Code: a `read-only` agent's shell commands run in an OS sandbox (bubblewrap on Linux, Seatbelt
+  on macOS): any program may run, the disk is read-only except a `$TMPDIR` emptied after each command,
+  and there is no network. A plain `gh` read, alone or piped into readers such as `jq`, still reaches
+  GitHub. On a host that cannot start the sandbox only plain read commands run. Such an agent calls no
+  MCP tool unless the call names it: `claudeMcpTools: ["mcp__btca__ask"]`, exact names only.
 - Grok: `grokAgent` selects a user-level agent by name (for example `"librarian"`), loading
   its prompt, tools, disallowed tools, and MCP servers. Isolated Grok runs reject this option.
 - Claude Code: on macOS, a call without `claudeProfile` launches through
@@ -275,7 +280,7 @@ rejects `xhigh`). Unsuffixed models with no `thought_level` selector (such as
 
 Sandbox enforcement fails closed on permission requests and file paths: `read-only` maps to
 ACP mode `default` (denying edits, mutations, unknown tool kinds, and outside-`cwd` file paths,
-with `execute` using Claude read-only Bash parity plus in-`cwd` `cd`/`Cwd` checks),
+with `execute` allowing only plain read commands, judged on their exact arguments, with no `cd` and an in-`cwd` `Cwd`),
 `workspace-write` maps to `accept-edits` (enforcing `cwd` containment on file tools including
 `~` expansion, rejecting `$HOME`/`${HOME}`/`~user` and symlink escapes, plus best-effort
 outside-`cwd` Bash write detection without an OS sandbox), and `danger-full-access` alone

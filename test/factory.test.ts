@@ -5,7 +5,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DefaultWorkerFactory } from "../src/worker/factory.ts"
 import { FakeWorker } from "../src/worker/fake.ts"
-import { ClaudeWorker, bashWriteOutsideCwd, checkTool, isReadOnlyBash, usageFromResult } from "../src/worker/claude.ts"
+import { ClaudeWorker, bashWriteOutsideCwd, checkTool, usageFromResult } from "../src/worker/claude.ts"
+import { isReadOnlyBash } from "../src/worker/plain-command.ts"
 import { CodexWorker } from "../src/worker/codex.ts"
 import { OpencodeWorker } from "../src/worker/opencode.ts"
 import { PiWorker } from "../src/worker/pi.ts"
@@ -169,15 +170,13 @@ test("H4: danger-full-access allows everything", () => {
   assert.equal(checkTool("danger-full-access", CWD, "Bash", { command: "rm -rf /" }), undefined)
 })
 
-test("H4: read-only allows harmless read-only Bash but denies writes/unknowns", () => {
-  assert.equal(checkTool("read-only", CWD, "Bash", { command: "git log --oneline" }), undefined)
-  assert.equal(checkTool("read-only", CWD, "Bash", { command: "grep -r foo ." }), undefined)
-  assert.equal(checkTool("read-only", CWD, "Bash", { command: "ls -la && cat README.md" }), undefined)
-  // writes / mutations denied
-  assert.ok(checkTool("read-only", CWD, "Bash", { command: "git commit -m x" }))
-  assert.ok(checkTool("read-only", CWD, "Bash", { command: "rm -rf node_modules" }))
-  assert.ok(checkTool("read-only", CWD, "Bash", { command: "echo hi > out.txt" }))
-  assert.ok(checkTool("read-only", CWD, "Bash", { command: "python script.py" })) // interpreter denied
+test("read-only allows listed tools, and only the MCP tools the call names", () => {
+  assert.equal(checkTool("read-only", CWD, "Bash", { command: "ls" }), undefined) // confined by readOnlyShell, not refused here
+  assert.equal(checkTool("read-only", CWD, "Agent", { prompt: "x" }), undefined)
+  assert.ok(checkTool("read-only", CWD, "Agent", { prompt: "x", isolation: "worktree" }))
+  for (const tool of ["mcp__executor__execute", "EnterWorktree", "CronCreate", "SomeLaterTool"]) assert.match(checkTool("read-only", CWD, tool, {})!, /read-only/)
+  assert.equal(checkTool("read-only", CWD, "mcp__btca__ask", {}, ["mcp__btca__ask"]), undefined)
+  assert.ok(checkTool("read-only", CWD, "mcp__btca__ask_all", {}, ["mcp__btca__ask"]))
 })
 
 test("H4: workspace-write allows Bash (file-tool boundary carries the guarantee)", () => {
@@ -201,7 +200,7 @@ test("isReadOnlyBash classification", () => {
   assert.equal(isReadOnlyBash("find . -delete"), false)
   assert.equal(isReadOnlyBash("find . -exec rm {} +"), false)
   assert.equal(isReadOnlyBash("cat a >> b"), false)
-  assert.equal(isReadOnlyBash("FOO=bar git log"), true) // leading env assignment
+  assert.equal(isReadOnlyBash("GIT_EXTERNAL_DIFF=./x git diff"), false) // a variable can name a program to run
   assert.equal(isReadOnlyBash(""), false)
   assert.equal(isReadOnlyBash("unknowncmd"), false)
 })
@@ -259,10 +258,9 @@ test("H4: isReadOnlyBash denies newline/&-chained writes hidden behind a read", 
   assert.equal(isReadOnlyBash("git log\ngit diff"), true)
 })
 
-test("H4: isReadOnlyBash treats `env` as a transparent prefix (env cmd executes cmd)", () => {
+test("H4: isReadOnlyBash refuses `env`, which starts the program it names", () => {
   assert.equal(isReadOnlyBash("env rm -rf x"), false)
-  assert.equal(isReadOnlyBash("env FOO=1 git log"), true)
-  assert.equal(isReadOnlyBash("env"), true) // bare env just prints
+  assert.equal(isReadOnlyBash("env FOO=1 git log"), false)
 })
 
 test("H4: isReadOnlyBash denies writer flags on read-only programs", () => {

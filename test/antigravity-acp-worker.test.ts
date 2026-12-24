@@ -412,6 +412,10 @@ test("strict sandbox & mode mapping: read-only fails closed, auto allowed only u
     "reject_once",
   )
 
+  for (const CommandLine of ["'cd' .. && pwd", "cd . && pwd"]) {
+    assert.equal(evaluatePermissionDecision("read-only", workspace, { kind: "execute", rawInput: { CommandLine } }), "reject_once", CommandLine)
+  }
+
   // Fails closed before prompting if session drops requested mode
   setEnv("FAKE_AGY_SCENARIO", undefined)
   setEnv("FAKE_AGY_DROP_MODE", "1")

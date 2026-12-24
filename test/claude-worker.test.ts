@@ -377,6 +377,14 @@ test("spec → SDK options: cwd/model/maxTurns/effort floor/instructions preset 
   assert.equal(calls[4]!.options.effort, "xhigh") // codex-only "persistent" maps like "ultra"
 })
 
+test("Claude workers do not leave subagents or commands running in the background by default", async (t) => {
+  setTestEnv(t, { ORDINARY: "kept" })
+  const calls: QueryCall[] = []
+  const worker = new ClaudeWorker({ queryFn: scripted([resultMsg()], calls) })
+  await worker.runAgent(spec(), ctx())
+  assert.equal(calls[0]!.options.env?.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS, "1")
+})
+
 test("claudeAgent selects a user-level SDK agent without loading project or local settings", async t => {
   setTestEnv(t, { ORDINARY: "kept" })
   const calls: QueryCall[] = []

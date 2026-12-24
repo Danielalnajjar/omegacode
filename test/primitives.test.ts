@@ -744,6 +744,19 @@ test("H8: changing the DEFAULT provider invalidates the resume cache (resolved-s
   }
 })
 
+test("a resumed agent that had started is told its earlier edits may be in place", async () => {
+  const key = explicitKey("unfinished")
+  for (const [sandbox, told] of [["workspace-write", true], ["read-only", false]] as const) {
+    const b = build({ defaults: { sandbox }, loaded: { results: new Map(), indexByKey: new Map([[key, 1]]) } })
+    try {
+      await runBody(b, `return await agent("p", { key: "unfinished" })`)
+      assert.equal(/before the run was stopped and resumed/.test(b.worker.calls[0]!.instructions ?? ""), told)
+    } finally {
+      b.cleanup()
+    }
+  }
+})
+
 test("L11: a fire-and-forget agent() rejection does not escape after the body returns", async () => {
   const b = build({
     hooks: {
@@ -1116,6 +1129,7 @@ test("a valid Claude profile is trimmed and prepared exactly once for a correcti
     assert.equal(preparations, 1)
     assert.equal(attempts.length, 2)
     assert.match(attempts[1]!.instructions ?? "", /did not match the required JSON schema/)
+    assert.doesNotMatch(attempts[1]!.instructions ?? "", /output text \(/) // the earlier output is not repeated as instructions
     assert.equal(readFileSync(join(b.home, "runs", "run_test", "journal.jsonl"), "utf8").includes("profile-a"), false)
     assert.equal(readFileSync(agentTranscriptPath("run_test", 1), "utf8").includes("profile-a"), false)
   } finally {
@@ -1332,6 +1346,29 @@ test("a stalled agent that has used tools is not restarted, unless it is read-on
       if (attempts === 1) await assert.rejects(run, /not retried, because it had already used tools/)
       else await run
       assert.equal(calls, attempts)
+    } finally {
+      b.cleanup()
+    }
+  }
+})
+
+test("a retry after a provider error is told about the cut-off session, if that one may have changed files", async () => {
+  for (const [sandbox, told] of [["workspace-write", true], ["read-only", false]] as const) {
+    const attempts: AgentSpec[] = []
+    const b = build({
+      defaults: { sandbox },
+      hooks: {
+        run: async (attemptSpec, ctx) => {
+          attempts.push(attemptSpec)
+          if (attempts.length > 1) return { text: "ok", status: "completed", usage: emptyUsage() }
+          ctx.onProgress({ kind: "tool", name: "Edit" })
+          throw new AgentError({ provider: "claude-code", code: "transient", message: "529 overloaded", retryable: true })
+        },
+      },
+    })
+    try {
+      await runBody(b, `return await agent("p")`)
+      assert.equal(/cut off by a provider error/.test(attempts[1]!.instructions ?? ""), told)
     } finally {
       b.cleanup()
     }

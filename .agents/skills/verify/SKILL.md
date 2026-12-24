@@ -58,11 +58,7 @@ Skip this only if the change cannot reach remote code. It creates one small thre
 node "$OC" run "$SKILL/remote.workflow.js" --instabox-max 1 --instabox-ttl 1h --detach --json --no-serve
 ```
 
-A new VM has main's build, and the run waits 6 minutes for it to get yours. Push your branch, and as soon as `events.jsonl` logs `thread VM host_…`, install it there. Do the same for the replacement.
-
-```sh
-bb terminal run --machine <host ID> -- bash -lc 'cd ~/code/omegacode && git fetch -q origin +<branch>:refs/remotes/origin/verify && git checkout -q --detach origin/verify && pnpm install --frozen-lockfile && bash scripts/refresh-global.sh --fast'
-```
+The run sends each VM your build; install nothing there.
 
 When `events.jsonl` logs `commits are arriving`, drop the VM within a minute: `bb thread archive <holder thread>`, the ID in the same `thread VM` line.
 

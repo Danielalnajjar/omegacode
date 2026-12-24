@@ -32,7 +32,8 @@ import { TerminalRenderer } from "./progress.js"
 import { runInSandbox } from "./sandbox.js"
 import { countAgentStates, describeRefusals, isValidRunId, STALE_MS, type AgentCounts, type Refusal } from "./run-store.js"
 import { resolveRunModes } from "./run-modes.js"
-import { answersHello, BUILD_WAIT_MS, planMachines } from "../remote/agent.js"
+import { answersHello, ANSWER_WAIT_MS, planMachines } from "../remote/agent.js"
+import { buildArchive } from "../remote/build.js"
 import { sshTransport, type RemoteTransport } from "../remote/client.js"
 import { defaultMachineSources, MachineError, type MachinePlan, type MachineSources, type RemoteMachine } from "../remote/machines.js"
 import { alive, INSTABOX_SIZES, instaboxNames, Instaboxes, instaboxSizes, isInstaboxName, type HolderRoute, type InstaboxOptions, type InstaboxSize } from "../remote/instabox.js"
@@ -168,6 +169,8 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
         throw new MachineError(`meta.machines declares ${boxes.join(", ")}; creating thread VMs needs the run's default provider (codex or claude-code) and model, from --provider and --model or meta, for each VM's holder thread`)
       }
       holder = { provider, model }
+      // Every new VM is sent this build; without one to send, say so before a VM is paid for.
+      if (remoteTransport === sshTransport && !process.env.OMEGACODE_REMOTE_COMMAND) await buildArchive()
     }
     machines = await planMachines(declared.filter((name) => !isInstaboxName(name)), remoteTransport, sources)
   } catch (err) {
@@ -334,13 +337,13 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   const up = new Set<string>()
   /** Each name's current VM creation, its replacement included; rejects when the name gets no VM. */
   const creations = new Map<string, Promise<void>>()
-  /** Create a name's VM, once more if the first one fails, does not come up in time or never reaches this build. */
+  /** Create a name's VM, once more if the first one fails, does not come up in time or cannot run this build. */
   const createBox = async (name: string): Promise<void> => {
     for (let replaced = false; ; replaced = true) {
       try {
         const created = await instaboxes.create(name, holder!, creationSignal, opts.instaboxReadyMs)
         // The VM was just reached, so when BB now lists it as disconnected, it is cut off by a restart.
-        machines.extend(await throughBbOutage(() => planMachines([name], remoteTransport, sources, [created], { waitMs: BUILD_WAIT_MS, signal: creationSignal }).catch((err: unknown) => {
+        machines.extend(await throughBbOutage(() => planMachines([name], remoteTransport, sources, [created], { waitMs: ANSWER_WAIT_MS, signal: creationSignal }).catch((err: unknown) => {
           throw isBbOutage(undefined, errorMessage(err)) ? new BbOutage(errorMessage(err)) : err
         }), creationSignal))
         up.add(name)

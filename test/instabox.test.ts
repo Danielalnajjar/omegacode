@@ -361,18 +361,17 @@ test("a run whose every VM fails twice ends, naming each one", async (t) => {
   assert.equal(spawns(f).length, 4)
 })
 
-test("an instabox that gets no VM is left out, and stays unreleased for the reaper", async (t) => {
+test("an instabox that BB refuses is left out, and does not keep the run unreleased", async (t) => {
   const f = setup(t, { FAKE_BB_SPAWN_FAIL: "instabox-2" })
   const file = workflow(f, `return await agent("commit:one.txt", { machine: "instabox-2" })`)
   const outcome = await runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed })
-  execFileSync("pkill", ["-f", `instabox-reap ${outcome.runId}`])
   assert.equal(outcome.status, "completed", outcome.error)
   assert.match(eventLog(f, outcome.runId), /instabox instabox-2: left out, its agents run on instabox-1: .*spawn failed/)
   assert.deepEqual(vmLog(threads(f)[0]!, "calls.log"), ["commit:one.txt"])
   assert.ok(threads(f).every((h) => h.archivedAt !== null))
   const dir = join(f.home, "runs", outcome.runId)
   const record = JSON.parse(readFileSync(join(dir, readdirSync(dir).find((n) => /^instabox-[0-9a-f]+\.json$/.test(n))!), "utf8")) as { released?: boolean }
-  assert.notEqual(record.released, true)
+  assert.equal(record.released, true)
 })
 
 test("the TTL stops the run and releases its VMs", async (t) => {

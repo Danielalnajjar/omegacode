@@ -68,7 +68,7 @@ interface InstaboxRecord {
   prefix: string
   /** Thread a holder is parented to, when the run is inside one. */
   parent?: string
-  /** Every declared name; the attempt is released only when each has an archived holder. */
+  /** Names whose creation was asked for and not refused; the attempt is released only when each has an archived holder. */
   names: string[]
   /** Declared name -> holder thread id, written as soon as each spawn returns. */
   threads: Record<string, string>
@@ -165,7 +165,6 @@ export class Instaboxes {
     await Promise.all(this.checks)
     this.started ??= this.start(project, sources, deadline, signal)
     await this.started
-    this.record!.names.push(...names.filter((name) => !this.record!.names.includes(name)))
     for (const name of names) this.record!.sizes[name] = this.sizes[name] ?? null
     writeRecord(this.runId, this.nonce, this.record!)
   }
@@ -210,6 +209,8 @@ export class Instaboxes {
     const record = this.record!
     const providers = await this.started
     const size = this.sizes[name]
+    record.names.push(name)
+    writeRecord(this.runId, this.nonce, record)
     const spawned = (await bb([
       "thread", "spawn", "--project", record.project, "--environment-provider", "boat-thread-vm-worktree",
       ...(size ? ["--machine-inputs", JSON.stringify({ size })] : []),
@@ -218,7 +219,8 @@ export class Instaboxes {
       "--provider", holder.provider, "--model", holder.model,
       "--prompt", "Reply with the single word OK.", "--json",
     ], signal, 5 * 60_000).catch((err: unknown) => {
-      if (!(err instanceof BbRefusal)) this.unanswered.add(name)
+      if (err instanceof BbRefusal) this.forget(name)
+      else this.unanswered.add(name)
       throw err
     })) as { id?: string }
     if (typeof spawned?.id !== "string") throw new Error("bb thread spawn returned no thread id")
@@ -285,7 +287,7 @@ export class Instaboxes {
     // A spawn whose answer was lost left a holder only its title names.
     for (const until = Date.now() + UNANSWERED_MS; !record.threads[name]; await sleep(POLL_MS, undefined, { signal })) {
       const [found] = await throughBbOutage(() => titledThreads(record, (title) => title === record.prefix + name), signal)
-      if (found) record.threads[name] = found
+      if (found) record.threads[name] = found.id
       else if (!this.unanswered.has(name) || Date.now() > until) break
     }
     this.unanswered.delete(name)
@@ -314,7 +316,13 @@ export class Instaboxes {
       if (Date.now() > until) throw new Error(`the thread VM of ${threadId} was still ${shown?.environment?.hostLifecycle ?? "of unknown state"} ${GONE_TIMEOUT_MS / 60_000} minutes after it was given up`)
       await sleep(POLL_MS, undefined, { signal })
     }
-    // With no holder recorded, the reaper keeps looking for a replacement whose spawn is in flight.
+    this.forget(name)
+  }
+
+  /** Drop a name that has no VM, so nothing waits for one to be released. */
+  private forget(name: string): void {
+    const record = this.record!
+    record.names = record.names.filter((other) => other !== name)
     delete record.threads[name]
     delete record.terminals[name]
     writeRecord(this.runId, this.nonce, record)
@@ -389,7 +397,10 @@ async function reap(runId: string, nonce: string): Promise<string[]> {
   await Promise.all(Object.entries(record.terminals).map(([name, id]) => bb(["terminal", "close", id, "--json"]).then(() => { delete record.terminals[name] }, () => {})))
   const ids = new Set(Object.values(record.threads))
   try {
-    for (const id of await titledThreads(record, (title) => title.startsWith(record.prefix))) ids.add(id)
+    for (const { id, title } of await titledThreads(record, (title) => title.startsWith(record.prefix))) {
+      ids.add(id)
+      record.threads[title.slice(record.prefix.length)] ??= id
+    }
   } catch (err) {
     problems.push(`cannot list threads to find unrecorded instabox holders: ${(err as Error).message}`)
   }
@@ -411,12 +422,12 @@ async function reap(runId: string, nonce: string): Promise<string[]> {
 }
 
 /** The attempt's live (unarchived) threads whose title matches, read page by page. */
-async function titledThreads(record: InstaboxRecord, matches: (title: string) => boolean): Promise<string[]> {
+async function titledThreads(record: InstaboxRecord, matches: (title: string) => boolean): Promise<Array<{ id: string; title: string }>> {
   const scope = record.parent ? ["--parent-thread", record.parent] : ["--project", record.project]
-  const found: string[] = []
+  const found: Array<{ id: string; title: string }> = []
   for (let page = 0; page < MAX_PAGES; page++) {
     const rows = (await bb(["thread", "list", ...scope, "--include-hidden", "--limit", String(PAGE), "--offset", String(page * PAGE), "--json"])) as Array<{ id: string; title?: string | null }>
-    for (const row of rows) if (row.title && matches(row.title)) found.push(row.id)
+    for (const row of rows) if (row.title && matches(row.title)) found.push({ id: row.id, title: row.title })
     if (rows.length < PAGE) return found
   }
   throw new Error(`more than ${MAX_PAGES * PAGE} threads to search`)
@@ -525,7 +536,12 @@ export async function reaperMain(runId: string | undefined, nonce: string | unde
     if ((problems.length === 0 && read().released) || Date.now() >= until) break
     await sleep(RESCAN_EVERY_MS)
   }
-  if (problems.length === 0) return
+  if (problems.length === 0) {
+    // A spawn that has shown no holder by now left none.
+    const record = read()
+    if (!record.released) writeRecord(runId, nonce, { ...record, released: true })
+    return
+  }
   const events = new FileEventSink(runId)
   for (const problem of problems) {
     console.error(`instabox reaper: ${problem}`)

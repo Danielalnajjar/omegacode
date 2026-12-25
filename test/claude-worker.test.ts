@@ -125,9 +125,31 @@ test("a read-only call confines every shell command and refuses tools ahead of a
   assert.equal(await decide("Read"), undefined)
 })
 
-test("a call that is not read-only gets no read-only hook or ask rule", async () => {
+test("a workspace-write call installs PreToolUse and permissions.ask to enforce cwd writes ahead of user permission rules", async () => {
   const calls: QueryCall[] = []
-  await new ClaudeWorker({ queryFn: scripted([resultMsg()], calls) }).runAgent(spec({ sandbox: "workspace-write" }), ctx())
+  await new ClaudeWorker({ queryFn: scripted([resultMsg()], calls) }).runAgent(spec({ sandbox: "workspace-write", cwd: "/work/repo" }), ctx())
+  const { hooks, settings } = calls[0]!.options
+  assert.deepEqual((settings as { permissions: unknown }).permissions, {
+    ask: ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "Monitor"],
+  })
+  const hook = hooks!.PreToolUse![0]!.hooks[0]!
+  const decide = async (tool_name: string, tool_input: Record<string, unknown> = {}) => {
+    const out = await hook({ hook_event_name: "PreToolUse", tool_name, tool_input } as never, undefined, { signal: new AbortController().signal })
+    return (out as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } }).hookSpecificOutput
+  }
+  const deniedWrite = await decide("Write", { file_path: "/etc/passwd" })
+  assert.equal(deniedWrite?.permissionDecision, "deny")
+  assert.match(deniedWrite?.permissionDecisionReason ?? "", /outside the workspace/)
+  const deniedBash = await decide("Bash", { command: "echo hi > /tmp/escape.txt" })
+  assert.equal(deniedBash?.permissionDecision, "deny")
+  assert.equal((await decide("Write", { file_path: "/work/repo/ok.txt" }))?.permissionDecision, "ask")
+  assert.equal((await decide("Bash", { command: "echo hi" }))?.permissionDecision, "ask")
+  assert.equal(await decide("Read", { file_path: "/etc/passwd" }), undefined)
+})
+
+test("a danger-full-access call gets no sandbox hook or ask rule", async () => {
+  const calls: QueryCall[] = []
+  await new ClaudeWorker({ queryFn: scripted([resultMsg()], calls) }).runAgent(spec({ sandbox: "danger-full-access" }), ctx())
   assert.equal(calls[0]!.options.hooks, undefined)
   assert.deepEqual(calls[0]!.options.settings, { autoMemoryEnabled: false })
 })
@@ -392,7 +414,7 @@ test("claudeAgent selects a user-level SDK agent without loading project or loca
   await worker.runAgent(spec({ claudeAgent: "librarian" }), ctx())
   assert.equal(calls[0]!.options.agent, "librarian")
   assert.deepEqual(calls[0]!.options.settingSources, ["user"])
-  assert.deepEqual(calls[0]!.options.settings, { autoMemoryEnabled: false })
+  assert.equal((calls[0]!.options.settings as { autoMemoryEnabled?: boolean }).autoMemoryEnabled, false)
   assert.deepEqual(calls[0]!.options.env, { ...DEFAULT_CLAUDE_WORKER_ENV, ORDINARY: "kept" })
 
   await worker.runAgent(spec(), ctx())
@@ -407,7 +429,7 @@ test("bare worker env receives explicit caching/feature defaults and autoMemoryE
 
   await worker.runAgent(spec(), ctx())
   assert.deepEqual(calls[0]!.options.settingSources, [])
-  assert.deepEqual(calls[0]!.options.settings, { autoMemoryEnabled: false })
+  assert.equal((calls[0]!.options.settings as { autoMemoryEnabled?: boolean }).autoMemoryEnabled, false)
   assert.deepEqual(calls[0]!.options.env, {
     ...DEFAULT_CLAUDE_WORKER_ENV,
     ORDINARY: "kept",
@@ -446,7 +468,7 @@ test("bare worker env receives explicit caching/feature defaults and autoMemoryE
   })
   const prepared = await profiledWorker.prepareAgentCall(spec({ claudeProfile: "a" }), ctx())
   await prepared(spec({ claudeProfile: "a" }), ctx())
-  assert.deepEqual(profiledCalls[0]!.options.settings, { autoMemoryEnabled: false })
+  assert.equal((profiledCalls[0]!.options.settings as { autoMemoryEnabled?: boolean }).autoMemoryEnabled, false)
   assert.equal(profiledCalls[0]!.options.env?.CLAUDE_CODE_PROMPT_CACHE_TTL, "1h")
   assert.equal(profiledCalls[0]!.options.env?.ENABLE_TOOL_SEARCH, "true")
   assert.equal(profiledCalls[0]!.options.env?.CLAUDE_CODE_DISABLE_AUTO_MEMORY, "1")

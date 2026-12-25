@@ -56,6 +56,7 @@ export class MuseWorker implements Worker {
   private versionCheck: Promise<void> | null = null
   private readonly readGithubToken: ReadGithubToken
   private githubToken: Promise<string | undefined> | null = null
+  private readonly lifetime = new AbortController()
   private resolvedVersion = ""
 
   constructor(opts: MuseWorkerOpts = {}) {
@@ -116,9 +117,12 @@ export class MuseWorker implements Worker {
           const extractTurns = spec.maxTurns === undefined
             ? EXTRACTION_MAX_TURNS
             : Math.min(EXTRACTION_MAX_TURNS, spec.maxTurns)
+          const extractEnv = privateConfigEnv(scratch, spec.sandbox === "read-only", undefined, "extract-xdg")
+          delete extractEnv.GH_TOKEN
+          delete extractEnv.GITHUB_TOKEN
           const extraction = await this.runExec(spec, {
             prompt: extractionPrompt(outputSchema, text, errors),
-            env, scratch, sessionId: extractSessionId, ctx,
+            env: extractEnv, scratch, sessionId: extractSessionId, ctx,
             effort: "low", maxTurns: extractTurns, forwardProgress: false,
             promptFile: "extract.txt", denyTools: true, outputSchema,
             onSpawn: (started) => { run = started },
@@ -231,14 +235,23 @@ export class MuseWorker implements Worker {
     return { text: terminal.payload.text, run }
   }
 
-  async shutdown(): Promise<void> {}
+  async shutdown(): Promise<void> {
+    this.lifetime.abort()
+  }
 
   /** Muse's sandbox hides gh's keychain login; research runs require the token, so a logged-out gh fails closed. */
   private async ghToken(signal: AbortSignal): Promise<string> {
-    this.githubToken ??= this.readGithubToken(signal).catch((err: unknown) => { this.githubToken = null; throw err })
-    const token = await this.githubToken
+    if (signal.aborted) throw new AgentInterrupted()
+    let pending = this.githubToken
+    if (!pending) {
+      const reading = this.readGithubToken(this.lifetime.signal)
+      reading.catch(() => { if (this.githubToken === reading) this.githubToken = null })
+      this.githubToken = reading
+      pending = reading
+    }
+    const token = await raceAbort(pending, signal)
     if (!token) {
-      this.githubToken = null
+      if (this.githubToken === pending) this.githubToken = null
       throw new AgentError({ provider: PROVIDER, code: "invalid_config", message: "Muse profile workflow-research-v1 needs a logged-in gh (gh auth token returned nothing)" })
     }
     return token
@@ -258,6 +271,15 @@ export class MuseWorker implements Worker {
   }
 }
 
+function raceAbort<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new AgentInterrupted())
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new AgentInterrupted())
+    signal.addEventListener("abort", onAbort, { once: true })
+    pending.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort))
+  })
+}
+
 function extractionPrompt(outputSchema: JSONSchema, workingText: string, errors: string): string {
   return (
     `Earlier you produced this answer:\n\n${workingText}\n\n` +
@@ -269,11 +291,22 @@ function extractionPrompt(outputSchema: JSONSchema, workingText: string, errors:
   )
 }
 
+const PRESERVED_RUNTIME_ENV = new Set(["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "SHELL", "TERM", "LANG"])
+
+function isPreservedRuntimeEnv(variable: string): boolean {
+  return PRESERVED_RUNTIME_ENV.has(variable) || variable.startsWith("LC_") || variable.startsWith("XDG_")
+}
+
 /** Only settings are copied; all other entries, including auth, remain source-owned symlinks. */
-function privateConfigEnv(scratch: string, readOnly: boolean, profile?: MuseExecutionProfileName): NodeJS.ProcessEnv {
+function privateConfigEnv(scratch: string, readOnly: boolean, profile?: MuseExecutionProfileName, xdgSubdir = "xdg"): NodeJS.ProcessEnv {
   const env = { ...process.env }
   // Research workers read untrusted web content, so they never inherit the full-access Executor key.
   if (profile === "workflow-research-v1") delete env.EXECUTOR_API_KEY
+  // Non-research read-only runs have no network access and no need for ambient GitHub credentials.
+  if (!profile && readOnly) {
+    delete env.GH_TOKEN
+    delete env.GITHUB_TOKEN
+  }
   const source = resolve(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "muse")
   let settingsText = "{}"
   try { settingsText = readFileSync(join(source, "settings.json"), "utf8") } catch (err) {
@@ -289,7 +322,12 @@ function privateConfigEnv(scratch: string, readOnly: boolean, profile?: MuseExec
     throw new AgentError({ provider: PROVIDER, code: "invalid_config", message: `Muse settings file is not valid JSON: ${join(source, "settings.json")}` })
   }
   if (!isObject(settings)) throw new AgentError({ provider: PROVIDER, code: "invalid_config", message: "Muse settings.json must contain an object" })
-  const profileServers = profile && profileMcpServers(settings.mcpServers, profile)
+  const expandedVars = new Set<string>()
+  const profileServers = profile && profileMcpServers(settings.mcpServers, profile, expandedVars)
+  // Credentials expanded into settings.json belong only to their MCP server, not the child shell env.
+  for (const variable of expandedVars) {
+    if (!isPreservedRuntimeEnv(variable)) delete env[variable]
+  }
   delete settings.mcpServers
   if (profileServers) settings.mcpServers = profileServers
   if (readOnly) {
@@ -303,7 +341,7 @@ function privateConfigEnv(scratch: string, readOnly: boolean, profile?: MuseExec
       "omegacode-read-only": { extends: ":read-only", approval: "allow_all", reviewer: "none", ...(profile ? { network: { mode: "enabled" } } : {}) },
     } }
   }
-  const xdg = join(scratch, "xdg")
+  const xdg = join(scratch, xdgSubdir)
   const target = join(xdg, "muse")
   mkdirSync(target, { recursive: true, mode: 0o700 })
   writeFileSync(join(target, "settings.json"), JSON.stringify(settings), { mode: 0o600 })
@@ -323,7 +361,7 @@ function privateConfigEnv(scratch: string, readOnly: boolean, profile?: MuseExec
  * Muse does not expand `${VAR}`, so header and env values are expanded here; the literal
  * credential then exists only in the private 0600 settings file.
  */
-function profileMcpServers(source: unknown, profile: MuseExecutionProfileName): Record<string, unknown> {
+function profileMcpServers(source: unknown, profile: MuseExecutionProfileName, expandedVars?: Set<string>): Record<string, unknown> {
   const servers = isObject(source) ? source : {}
   const names = MUSE_PROFILE_MCP_SERVERS[profile]
   const missing = names.filter(name => !isObject(servers[name]))
@@ -342,6 +380,7 @@ function profileMcpServers(source: unknown, profile: MuseExecutionProfileName): 
           if (resolved === undefined || resolved === "") {
             throw new AgentError({ provider: PROVIDER, code: "invalid_config", message: `Muse mcpServers.${name}.${field}.${key} needs environment variable ${variable}` })
           }
+          expandedVars?.add(variable)
           return resolved
         })]))
     }

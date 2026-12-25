@@ -18,6 +18,7 @@ import { promisify } from "node:util"
 const exec = promisify(execFile)
 
 const BASE_CONFIG_KEY = "omegacode.base"
+const preexistingBranchConfigKey = (branch: string) => `branch.${branch}.omegacodePreexisting`
 /** How the subject of every commit made from an agent's uncommitted changes begins. */
 export const SNAPSHOT_SUBJECT = "omegacode: uncommitted changes"
 
@@ -26,6 +27,8 @@ export interface Worktree {
   branch: string
   /** The commit this worktree was branched from, recorded at creation (for honest teardown). */
   base?: string
+  /** True when the branch already existed before createWorktree; teardown never deletes it. */
+  preexistingBranch?: boolean
 }
 
 /** The tip of a branch that has commits `HEAD` lacks. A new checkout of it starts there: resetting it would drop them. */
@@ -73,9 +76,14 @@ export async function resumeWorktree(args: WorktreeArgs, saved: HandoverRefs, lo
   // The path is inside the main checkout, which answers for it when it is no worktree of its own.
   const top = await git(path, ["rev-parse", "--show-toplevel"]).catch(() => "")
   if (top && realpathSync(top) === realpathSync(path)) {
-    const base = await git(args.gitRoot, ["merge-base", "HEAD", await headOf(path)])
+    if (process.platform !== "win32") await stopProcessesIn(path)
+    const recordedBase = await git(path, ["config", "--get", BASE_CONFIG_KEY]).catch(() => "")
+    const base = recordedBase || await git(args.gitRoot, ["merge-base", "HEAD", await headOf(path)])
+    const preexistingBranch = (await git(path, ["config", "--get", preexistingBranchConfigKey(branch)]).catch(() => "")) === "true"
+    const currentRef = await git(path, ["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => "")
+    if (currentRef === "HEAD") await git(path, ["checkout", "-B", branch])
     await git(args.gitRoot, ["worktree", "lock", path, "--reason", `omegacode ${name}`]).catch(() => {})
-    return { path, branch, base }
+    return { path, branch, base, preexistingBranch }
   }
   if (existsSync(path) && readdirSync(path).length > 0) {
     const aside = `${path}-unreadable-${Date.now()}`
@@ -92,6 +100,7 @@ export async function resumeWorktree(args: WorktreeArgs, saved: HandoverRefs, lo
 export async function createWorktree(args: WorktreeArgs & { start?: string }): Promise<Worktree> {
   const { name, branch, path } = worktreeLocation(args)
   const base = await git(args.gitRoot, ["rev-parse", "HEAD"])
+  const preexistingBranch = Boolean(await headOf(args.gitRoot, `refs/heads/${branch}`).catch(() => ""))
 
   // A crashed prior attempt can leave this exact path/branch behind (H9). `git worktree add` then
   // errors and the agent can never be resumed. Clear any stale registration + dir before adding.
@@ -103,6 +112,8 @@ export async function createWorktree(args: WorktreeArgs & { start?: string }): P
   // commit even though the caller may reconstruct the Worktree object without `base`.
   try {
     await git(path, ["config", BASE_CONFIG_KEY, base])
+    if (preexistingBranch) await git(path, ["config", preexistingBranchConfigKey(branch), "true"])
+    else await git(path, ["config", "--unset", preexistingBranchConfigKey(branch)]).catch(() => {})
   } catch {
     // best-effort; teardown falls back to the threaded base and, failing that, preserves
   }
@@ -111,7 +122,7 @@ export async function createWorktree(args: WorktreeArgs & { start?: string }): P
   } catch {
     // lock is best-effort
   }
-  return { path, branch, base }
+  return { path, branch, base, preexistingBranch }
 }
 
 /** Remove a leftover worktree registration/dir from a crashed attempt so a fresh add succeeds. */
@@ -334,11 +345,14 @@ export async function teardownWorktree(args: { gitRoot: string; worktree: Worktr
     return { changed: true, preservedBranch: worktree.branch, preservedPath: worktree.path }
   }
 
-  // Clean: safe to remove.
+  const preexistingBranch = worktree.preexistingBranch
+    ?? ((await git(worktree.path, ["config", "--get", preexistingBranchConfigKey(worktree.branch)]).catch(() => "")) === "true")
+
+  // Clean: safe to remove. Never delete a branch that pre-existed before createWorktree.
   try {
     await git(gitRoot, ["worktree", "unlock", worktree.path]).catch(() => {})
     await git(gitRoot, ["worktree", "remove", "--force", worktree.path])
-    await git(gitRoot, ["branch", "-D", worktree.branch]).catch(() => {})
+    if (!preexistingBranch) await git(gitRoot, ["branch", "-D", worktree.branch]).catch(() => {})
     return { changed: false }
   } catch {
     // Removal failed — leave it in place rather than risk losing anything.

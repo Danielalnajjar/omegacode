@@ -1823,3 +1823,35 @@ test("claudeFallback: a resume keeps a checkout Git cannot read and starts from 
     rmSync(repo, { recursive: true, force: true })
   }
 })
+
+test("W2-omegacode-5: resuming a worktree agent without fallbacks preserves dirty uncommitted files", async () => {
+  const { repo } = handoverRepo()
+  const body = `return await agent("build it", { worktree: true })`
+  const ac = new AbortController()
+  const first = build({ ac, defaults: { cwd: repo }, hooks: { run: async (spec) => {
+    writeFileSync(join(spec.cwd, "wip.txt"), "keep-me")
+    ac.abort()
+    throw new AgentInterrupted()
+  } } })
+  let loaded: LoadedJournal
+  try {
+    await assert.rejects(runBody(first, body), AgentInterrupted)
+    loaded = Journal.load("run_test")
+  } finally { first.cleanup() }
+
+  let sawWip = false
+  let sawNote = false
+  const second = build({ loaded, defaults: { cwd: repo }, hooks: { run: async (spec) => {
+    sawWip = existsSync(join(spec.cwd, "wip.txt")) && readFileSync(join(spec.cwd, "wip.txt"), "utf8") === "keep-me"
+    sawNote = /Any file changes it made are still in place/.test(spec.instructions ?? "")
+    return { text: "finished", status: "completed", usage: tokens(1) }
+  } } })
+  try {
+    assert.equal(await runBody(second, body), "finished")
+    assert.equal(sawWip, true, "dirty worktree edits must survive --resume without fallbacks")
+    assert.equal(sawNote, true, "resumed worktree agent must be told earlier edits are in place")
+  } finally {
+    second.cleanup()
+    rmSync(repo, { recursive: true, force: true })
+  }
+})

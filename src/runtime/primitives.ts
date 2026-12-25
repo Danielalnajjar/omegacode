@@ -651,7 +651,8 @@ export class Runtime {
     }
 
     /** An earlier attempt of the run started this agent, whose fallbacks promise to keep its work. */
-    const resumed = fallbacks.length > 0 && this.o.loaded.indexByKey.has(key)
+    const priorAttempt = this.o.loaded.indexByKey.has(key)
+    const resumed = fallbacks.length > 0 && priorAttempt
 
     if (instabox) {
       try {
@@ -790,7 +791,7 @@ export class Runtime {
         const gate = this.o.gate
         if (gate?.origin) await withinDeadline(gate.check(runSpec, deadline.signal))
         const prepareWorktree = async () => {
-          const setup = this.setupWorktree(runSpec, isolated!, index, Boolean(opts?.worktree), resumed)
+          const setup = this.setupWorktree(runSpec, isolated!, index, Boolean(opts?.worktree), priorAttempt, resumed)
           try {
             worktree = await withinDeadline(setup)
           } catch (err) {
@@ -798,7 +799,7 @@ export class Runtime {
             // cannot see it. Tear that late worktree down without delaying the timed-out agent.
             settingUp = setup.then((late) => this.worktreeMutex.run(() => teardownWorktree({
               gitRoot: late.gitRoot,
-              worktree: { path: late.path, branch: late.branch, base: late.base },
+              worktree: { path: late.path, branch: late.branch, base: late.base, preexistingBranch: late.preexistingBranch },
             }))).catch(() => {})
             throw err
           }
@@ -1026,7 +1027,7 @@ export class Runtime {
         }
         if (resumed && !isolated && !readOnly()) await carryOnResumed(undefined)
         // Without fallbacks a resumed agent starts its task again, in the same directory as its own earlier edits.
-        else if (!resumed && !isolated && !readOnly() && this.o.loaded.indexByKey.has(key)) {
+        else if (!resumed && !isolated && !readOnly() && priorAttempt) {
           runSpec = withNote(runSpec, "An earlier session may have started this task before the run was stopped and resumed. You cannot see that session. Any file changes it made are still in place, so check them before repeating work.")
         }
         let turn: Awaited<ReturnType<typeof runTurn>> | undefined
@@ -1307,7 +1308,7 @@ export class Runtime {
           // Thread the creation-time base through teardown (H10): the git-config fallback lives in
           // the SHARED .git/config, so parallel worktrees overwrite each other (last-writer-wins).
           const teardown = await this.worktreeMutex
-            .run(() => teardownWorktree({ gitRoot: worktree!.gitRoot, worktree: { path: worktree!.path, branch: worktree!.branch, base: worktree!.base } }))
+            .run(() => teardownWorktree({ gitRoot: worktree!.gitRoot, worktree: { path: worktree!.path, branch: worktree!.branch, base: worktree!.base, preexistingBranch: worktree!.preexistingBranch } }))
             .catch(() => undefined)
           if (teardown?.changed) {
             // Trailing event re-stating the terminal state with where the preserved edits live (L14)
@@ -1404,19 +1405,22 @@ export class Runtime {
   }
 
   /** `writable`: an explicit `worktree` makes a read-only agent `workspace-write`; one implied by `machine` keeps the sandbox. */
-  private async setupWorktree(spec: AgentSpec, wt: boolean | string, index: number, writable: boolean, resumed: boolean): Promise<Worktree & { gitRoot: string }> {
+  private async setupWorktree(spec: AgentSpec, wt: boolean | string, index: number, writable: boolean, resumeExisting: boolean, handover: boolean): Promise<Worktree & { gitRoot: string }> {
     const gitRoot = await findGitRoot(spec.cwd)
     if (!gitRoot) throw new WorkflowError("worktree: true requires the cwd to be a git repository")
     const args = { gitRoot, runId: this.o.runId, index, branch: typeof wt === "string" ? wt : undefined }
-    const created = await this.worktreeMutex.run(() => resumed
+    const created = await this.worktreeMutex.run(() => resumeExisting
       ? resumeWorktree(args, new HandoverRefs(gitRoot, args.runId, index), (message) => this.log(`agent ${index}: ${message}`))
       : createWorktree(args))
     spec.cwd = created.path
     if (writable && spec.sandbox === "read-only") spec.sandbox = "workspace-write"
     spec.instructions = `${spec.instructions ?? ""}\n\nYou are in an isolated git worktree at ${created.path}; changes here do not affect the main directory or other agents.`.trim()
+    if (resumeExisting && !handover && spec.sandbox !== "read-only") {
+      spec.instructions = `${spec.instructions}\n\nAn earlier session may have started this task before the run was stopped and resumed. You cannot see that session. Any file changes it made are still in place, so check them before repeating work.`
+    }
     const start = await headOf(created.path)
     // A resumed agent with fallbacks is told in its prompt.
-    if (!resumed && start !== created.base) spec.instructions += ` ${earlierCommitsNote(created.branch, created.base!, start)}`
+    if (!handover && start !== created.base) spec.instructions += ` ${earlierCommitsNote(created.branch, created.base!, start)}`
     return { ...created, gitRoot }
   }
 

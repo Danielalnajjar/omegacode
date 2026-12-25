@@ -9,7 +9,7 @@
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Runtime } from "../src/runtime/primitives.ts"
@@ -422,6 +422,62 @@ test("resuming a run that is still going is refused before any agent starts, and
     writeFileSync(join(home, "runs", outcome.runId, ".heartbeat"), String(process.ppid))
     await assert.rejects(runFile(file, { resume: outcome.runId }), (e: unknown) => e instanceof ResumePreconditionError && /still running in process/.test(e.message))
     assert.equal(readFileSync(events, "utf8"), before)
+  })
+})
+
+test("W2-omegacode-6: concurrent --resume calls race atomically on .run.lock and stale locks are reclaimed", async () => {
+  await withHome(async (home) => {
+    const file = join(home, "wf.js")
+    writeFileSync(file, `export const meta = { name: "race", description: "slow resume" }
+await agent("one")
+await new Promise((r) => setTimeout(r, 150))
+return await agent("two")`)
+    const first = await runFile(file)
+    assert.equal(first.outcome.status, "completed")
+
+    // Leave a stale lock from a dead PID (simulating SIGKILL).
+    const lockFile = join(home, "runs", first.outcome.runId, ".run.lock")
+    writeFileSync(lockFile, "99999999\n")
+
+    // Launch two concurrent resumes at once: exactly one reclaims and succeeds; the other is rejected.
+    const [a, b] = await Promise.allSettled([
+      runFile(file, { resume: first.outcome.runId }),
+      runFile(file, { resume: first.outcome.runId }),
+    ])
+    const fulfilled = [a, b].filter((r) => r.status === "fulfilled")
+    const rejected = [a, b].filter((r): r is PromiseRejectedResult => r.status === "rejected")
+    assert.equal(fulfilled.length, 1, "exactly one concurrent resume must succeed")
+    assert.equal(rejected.length, 1, "the losing concurrent resume must fail")
+    assert.ok(rejected[0]!.reason instanceof ResumePreconditionError)
+
+    // After clean completion, both .run.lock and .heartbeat are cleared.
+    assert.equal(existsSync(lockFile), false)
+    assert.equal(readFileSync(join(home, "runs", first.outcome.runId, ".heartbeat"), "utf8"), "")
+  })
+})
+
+test("W2-omegacode-6: heartbeat and run lock stay held until after the terminal run event is emitted", async () => {
+  await withHome(async (home) => {
+    const file = join(home, "wf.js")
+    writeFileSync(file, WF)
+    let beatAtTerminal: string | undefined
+    let lockAtTerminal: boolean | undefined
+    const outcome = await runWorkflow({
+      file,
+      fake: true,
+      quiet: true,
+      onEvent: (e) => {
+        if (e.type === "run" && e.status === "completed") {
+          beatAtTerminal = readFileSync(join(home, "runs", e.runId, ".heartbeat"), "utf8")
+          lockAtTerminal = existsSync(join(home, "runs", e.runId, ".run.lock"))
+        }
+      },
+    })
+    assert.equal(outcome.status, "completed")
+    assert.equal(beatAtTerminal, String(process.pid), "heartbeat must still be alive when terminal run event is emitted")
+    assert.equal(lockAtTerminal, true, "run lock must still be held when terminal run event is emitted")
+    assert.equal(readFileSync(join(home, "runs", outcome.runId, ".heartbeat"), "utf8"), "")
+    assert.equal(existsSync(join(home, "runs", outcome.runId, ".run.lock")), false)
   })
 })
 

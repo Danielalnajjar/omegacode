@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 import { mkdtempSync, rmSync, writeFileSync, existsSync, readdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { createWorktree, teardownWorktree, findGitRoot, type Worktree } from "../src/runtime/worktree.ts"
+import { createWorktree, HandoverRefs, resumeWorktree, teardownWorktree, findGitRoot, type Worktree } from "../src/runtime/worktree.ts"
 
 const exec = promisify(execFile)
 async function git(cwd: string, args: string[]): Promise<string> {
@@ -209,4 +209,41 @@ test("worktrees live under .omegacode/worktrees and are isolated from each other
   const dir = join(repo, ".omegacode", "worktrees")
   const names = readdirSync(dir).sort()
   assert.deepEqual(names, ["iso-0", "iso-1"])
+})
+
+test("W2-omegacode-4: clean teardown removes worktree but preserves a preexisting branch (threaded and config fallback)", async () => {
+  await git(repo, ["branch", "feat/preexisting"])
+  const wt = await createWorktree({ gitRoot: repo, runId: "pre", index: 0, branch: "feat/preexisting" })
+  assert.equal(wt.preexistingBranch, true)
+  const res = await teardownWorktree({ gitRoot: repo, worktree: wt })
+  assert.equal(res.changed, false)
+  assert.ok(!existsSync(wt.path))
+  assert.equal(await git(repo, ["branch", "--list", "feat/preexisting"]), "feat/preexisting")
+
+  // Reconstructed Worktree without preexistingBranch still honors worktree git config.
+  const wt2 = await createWorktree({ gitRoot: repo, runId: "pre", index: 1, branch: "feat/preexisting" })
+  const res2 = await teardownWorktree({ gitRoot: repo, worktree: { path: wt2.path, branch: wt2.branch, base: wt2.base } })
+  assert.equal(res2.changed, false)
+  assert.equal(await git(repo, ["branch", "--list", "feat/preexisting"]), "feat/preexisting")
+})
+
+test("W2-omegacode-5: resumeWorktree preserves dirty files on disk and stops orphaned processes", { skip: process.platform === "win32" }, async () => {
+  const first = await createWorktree({ gitRoot: repo, runId: "dirty-res", index: 0 })
+  writeFileSync(join(first.path, "wip.txt"), "uncommitted\n")
+  const left = spawn("sleep", ["600"], { cwd: first.path, detached: true, stdio: "ignore" })
+  try {
+    await once(left, "spawn")
+    const exited = once(left, "exit")
+    const resumed = await resumeWorktree(
+      { gitRoot: repo, runId: "dirty-res", index: 0 },
+      new HandoverRefs(repo, "dirty-res", 0),
+      () => {},
+    )
+    assert.deepEqual(await exited, [null, "SIGKILL"])
+    assert.equal(resumed.path, first.path)
+    assert.equal(resumed.base, first.base)
+    assert.ok(existsSync(join(resumed.path, "wip.txt")))
+  } finally {
+    left.kill("SIGKILL")
+  }
 })

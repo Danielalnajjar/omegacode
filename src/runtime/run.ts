@@ -2,7 +2,7 @@
 // run the sandbox, write the result. One process per run (foreground or detached by the CLI).
 
 import { createHash, randomBytes } from "node:crypto"
-import { readFileSync, statSync, writeFileSync } from "node:fs"
+import { linkSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { totalmem } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -129,6 +129,96 @@ function beatingPid(heartbeatFile: string): number | undefined {
   }
 }
 
+function readLockPid(lockFile: string): number | undefined {
+  try {
+    const pid = Number(readFileSync(lockFile, "utf8").trim())
+    return Number.isInteger(pid) && pid > 0 ? pid : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Atomically claim the run directory so two concurrent `--resume` calls cannot both pass the
+ * heartbeat check before either writes `.heartbeat`. Returns a release callback that removes
+ * the lock only if this process still owns it.
+ */
+async function acquireRunLock(runId: string): Promise<() => void> {
+  const dir = runDir(runId)
+  const lockFile = join(dir, ".run.lock")
+  const heartbeatFile = join(dir, ".heartbeat")
+  const token = `${process.pid}\n`
+  const busy = (pid: number | undefined) => new ResumePreconditionError(
+    pid !== undefined
+      ? `cannot resume: run ${runId} is still running in process ${pid}. Wait for it with \`omegacode wait ${runId}\`, or stop it first.`
+      : `cannot resume: run ${runId} is already starting in another process. Wait for it with \`omegacode wait ${runId}\`, or stop it first.`,
+  )
+  const liveBeat = beatingPid(heartbeatFile)
+  if (liveBeat !== undefined) throw busy(liveBeat)
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const tmp = join(dir, `.run.lock.${process.pid}.${randomBytes(4).toString("hex")}`)
+    writeFileSync(tmp, token, { mode: 0o600 })
+    let linked = false
+    try {
+      linkSync(tmp, lockFile)
+      linked = true
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err
+    } finally {
+      try { unlinkSync(tmp) } catch { /* best effort */ }
+    }
+    if (linked) {
+      const release = () => {
+        try {
+          if (readFileSync(lockFile, "utf8") === token) unlinkSync(lockFile)
+        } catch {
+          // already gone or unreadable
+        }
+      }
+      // Re-check heartbeat after acquiring the lock in case an older process beat without a lockfile.
+      const racedBeat = beatingPid(heartbeatFile)
+      if (racedBeat !== undefined) {
+        release()
+        throw busy(racedBeat)
+      }
+      return release
+    }
+
+    const holder = readLockPid(lockFile)
+    if (holder !== undefined && holder !== process.pid && alive(holder)) throw busy(holder)
+    // Same-PID lock means another concurrent runWorkflow() in this process already owns runId.
+    if (holder === process.pid) throw busy(holder)
+    // Dead or malformed lock left by SIGKILL: serialize reclamation per stale holder PID so two
+    // simultaneous resumers cannot unlink each other's newly acquired lock.
+    const reclaimFile = join(dir, `.run.lock.reclaim.${holder ?? "corrupt"}`)
+    let reclaiming = false
+    try {
+      writeFileSync(reclaimFile, token, { flag: "wx", mode: 0o600 })
+      reclaiming = true
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err
+      const reclaimer = readLockPid(reclaimFile)
+      if (reclaimer !== undefined && reclaimer !== process.pid && !alive(reclaimer)) {
+        try { unlinkSync(reclaimFile) } catch { /* another resumer beat us */ }
+      }
+    }
+    if (reclaiming) {
+      try {
+        const current = readLockPid(lockFile)
+        if (current === holder) {
+          try { unlinkSync(lockFile) } catch { /* already removed */ }
+        }
+      } finally {
+        try { unlinkSync(reclaimFile) } catch { /* best effort */ }
+      }
+    } else {
+      await delay(50)
+    }
+  }
+  throw busy(readLockPid(lockFile) ?? beatingPid(heartbeatFile))
+}
+
 export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   if (opts.runId && opts.resumeRunId) throw new Error("runId and resumeRunId are mutually exclusive")
   if (opts.runId && !isValidRunId(opts.runId)) throw new Error(`invalid runId: ${opts.runId}`)
@@ -200,6 +290,20 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   const baseTimeMs = loaded.meta?.createdAt ?? Date.now()
 
   ensureRunDir(runId)
+  const releaseRunLock = await acquireRunLock(runId)
+  const heartbeatFile = join(runDir(runId), ".heartbeat")
+  const markBeat = (content: string): void => {
+    try {
+      writeFileSync(heartbeatFile, content)
+    } catch {
+      // best effort — never let heartbeat failure break a run
+    }
+  }
+  // Claim the heartbeat immediately once the atomic run lock is held.
+  markBeat(String(process.pid))
+  let heartbeat: ReturnType<typeof setInterval> | undefined
+  let finishedCleanly = false
+  try {
   // A stop asked of a new run before it got here is still meant for it.
   if (opts.resumeRunId) clearRequests(runId)
   const journal = new Journal(runId)
@@ -274,19 +378,12 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   // crashes still write a terminal event below, but a SIGKILL / power loss / closed
   // terminal cannot — those leave the run stuck at "started". The viewer and CLI treat
   // a "started" run with a stale heartbeat as dead, instead of a perpetual spinner.
-  const heartbeatFile = join(runDir(runId), ".heartbeat")
-  const markBeat = (content: string): void => {
-    try {
-      writeFileSync(heartbeatFile, content)
-    } catch {
-      // best effort — never let heartbeat failure break a run
-    }
-  }
   let errorCode: RunErrorCode | undefined
+  let tearingDown = false
   const beat = (): void => {
     const now = Date.now()
     markBeat(String(process.pid))
-    if (ac.signal.aborted) return
+    if (tearingDown || ac.signal.aborted) return
     let criticalStartupActive = false
     if (!sawCriticalProgress) {
       // Give each worker its own provider window. A silent worker must release
@@ -309,7 +406,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     }
   }
   beat()
-  const heartbeat = setInterval(beat, HEARTBEAT_MS)
+  heartbeat = setInterval(beat, HEARTBEAT_MS)
   heartbeat.unref()
 
   let status: RunOutcome["status"] = "completed"
@@ -536,7 +633,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       errorCode = "agent_restart_failed"
       result = undefined
     }
-    clearInterval(heartbeat)
+    tearingDown = true
     clearInterval(requestPoll)
     clearTimeout(ttlTimer)
     creationStop.abort()
@@ -545,17 +642,27 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       process.stderr.write(`omegacode: ${problem}\n`)
       events.emit({ type: "log", message: problem })
     }
-    // The run is over, though this process may live on.
-    markBeat("")
     process.removeListener("SIGINT", onSig)
     process.removeListener("SIGTERM", onSig)
     opts.signal?.removeEventListener("abort", onSig)
     await factory.shutdownAll()
     events.emit({ type: "run", status, runId, error, errorCode })
     await events.close()
+    // Stop beating and release the run lock only after teardown and the terminal event have flushed.
+    if (heartbeat) clearInterval(heartbeat)
+    markBeat("")
+    releaseRunLock()
+    finishedCleanly = true
   }
 
   return { runId, result, status, agentCounts: countAgentStates(agentStates.values()), refused: [...refused.values()], error, errorCode }
+  } finally {
+    if (!finishedCleanly) {
+      if (heartbeat) clearInterval(heartbeat)
+      markBeat("")
+      releaseRunLock()
+    }
+  }
 }
 
 /**

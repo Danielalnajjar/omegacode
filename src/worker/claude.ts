@@ -206,7 +206,14 @@ export class ClaudeWorker implements Worker {
       ...(spec.claudeAgent !== undefined
         ? { agent: spec.claudeAgent, settingSources: ["user"] as const }
         : { settingSources: [] }),
-      settings: { autoMemoryEnabled: false, ...(spec.sandbox === "read-only" ? { permissions: { ask: [...SHELL_TOOLS] } } : {}) },
+      settings: {
+        autoMemoryEnabled: false,
+        ...(spec.sandbox === "read-only"
+          ? { permissions: { ask: [...SHELL_TOOLS] } }
+          : spec.sandbox === "workspace-write"
+            ? { permissions: { ask: [...WRITE_TOOLS, ...SHELL_TOOLS] } }
+            : {}),
+      },
       // Opus 5.6 returns empty thinking text unless a summary is requested; adaptive is already the default mode.
       thinking: { type: "adaptive", display: "summarized" },
       // Nobody can answer: canUseTool would approve the question with no answer in it.
@@ -226,7 +233,7 @@ export class ClaudeWorker implements Worker {
     }
     const isolationFile = env?.OMEGACODE_CLAUDE_ISOLATION_CONFIG ?? process.env.OMEGACODE_CLAUDE_ISOLATION_CONFIG
     if (isolationFile) Object.assign(options, isolatedClaudeOptions(loadClaudeIsolation(isolationFile, spec.cwd)))
-    else if (spec.sandbox === "read-only") options.hooks = readOnlyHooks(spec.cwd, spec.claudeMcpTools)
+    else if (spec.sandbox !== "danger-full-access") options.hooks = sandboxHooks(spec.sandbox, spec.cwd, spec.claudeMcpTools)
     // codex-only "none"/"minimal" map to the SDK's lowest; the rest match the SDK effort levels.
     if (spec.effort) options.effort = toClaudeEffort(spec.effort)
     if (spec.schema) options.outputFormat = toClaudeOutputFormat(spec.schema)
@@ -465,14 +472,18 @@ function executorLauncher(env: NodeJS.ProcessEnv): string | undefined {
 
 /**
  * User settings and a user agent's own permission mode can approve a tool before canUseTool is asked. A
- * hook runs ahead of both: it refuses what a read-only agent may not use, and sends every shell command
- * on to canUseTool, which puts it in the sandbox.
+ * hook runs ahead of both: it refuses what the active sandbox forbids, and sends tools that need
+ * canUseTool enforcement (shell commands in read-only; write and shell tools in workspace-write) on to
+ * canUseTool.
  */
-function readOnlyHooks(cwd: string, mcpTools?: readonly string[]): Options["hooks"] {
+function sandboxHooks(sandbox: "read-only" | "workspace-write", cwd: string, mcpTools?: readonly string[]): Options["hooks"] {
   return { PreToolUse: [{ hooks: [(event) => {
     if (event.hook_event_name !== "PreToolUse") return Promise.resolve({})
-    const refusal = checkTool("read-only", cwd, event.tool_name, (event.tool_input ?? {}) as Record<string, unknown>, mcpTools)
-    const permissionDecision = refusal ? "deny" : SHELL_TOOLS.has(event.tool_name) ? "ask" : undefined
+    const refusal = checkTool(sandbox, cwd, event.tool_name, (event.tool_input ?? {}) as Record<string, unknown>, mcpTools)
+    const ask = sandbox === "read-only"
+      ? SHELL_TOOLS.has(event.tool_name)
+      : WRITE_TOOLS.has(event.tool_name) || SHELL_TOOLS.has(event.tool_name)
+    const permissionDecision = refusal ? "deny" : ask ? "ask" : undefined
     if (!permissionDecision) return Promise.resolve({})
     return Promise.resolve({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision, ...(refusal ? { permissionDecisionReason: refusal } : {}) } })
   }] }] }

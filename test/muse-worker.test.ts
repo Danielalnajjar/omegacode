@@ -565,6 +565,87 @@ test("Muse research profile environment lacks EXECUTOR_API_KEY while other runs 
   }
 })
 
+test("Muse decouples githubToken from per-call aborts and scopes MCP/GH credentials", { skip: process.platform === "win32" }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "muse-cred-scope-"))
+  const previous = process.env.XDG_CONFIG_HOME
+  const previousSecret = process.env.OMEGACODE_TEST_MCP_SECRET
+  const previousGh = process.env.GH_TOKEN
+  try {
+    process.env.XDG_CONFIG_HOME = root
+    process.env.OMEGACODE_TEST_MCP_SECRET = "mcp-secret-token"
+    mkdirSync(join(root, "muse"))
+    writeFileSync(join(root, "muse", "settings.json"), JSON.stringify({ mcpServers: {
+      executor_research: { type: "streamable-http", url: "https://executor.example/mcp", headers: { Authorization: "Bearer ${OMEGACODE_TEST_MCP_SECRET}" } },
+      btca: { type: "stdio", command: "btca" },
+      grok_search: { type: "stdio", command: "node", args: ["grok.js"] },
+    } }))
+
+    // 1. Aborting lane A while readGithubToken is in flight must not abort lane B.
+    let resolveToken!: (value: string) => void
+    let tokenReads = 0
+    const { worker, spawned } = harness([
+      versionOk,
+      (p, call) => {
+        // Research working turn: GH_TOKEN present, MCP header secret stripped from child env,
+        // expanded literal present only in private settings.json.
+        assert.equal(call.env!.GH_TOKEN, "gho_decoupled")
+        assert.equal(call.env!.OMEGACODE_TEST_MCP_SECRET, undefined)
+        const written = JSON.parse(readFileSync(join(call.env!.XDG_CONFIG_HOME!, "muse", "settings.json"), "utf8"))
+        assert.equal(written.mcpServers.executor_research.headers.Authorization, "Bearer mcp-secret-token")
+        p.pushLine(terminal("not json"))
+        p.end(0)
+      },
+      (p, call) => {
+        // Schema-extraction turn: no GH_TOKEN, no MCP servers in its settings.json.
+        assert.equal(call.env!.GH_TOKEN, undefined)
+        assert.equal(call.env!.GITHUB_TOKEN, undefined)
+        const written = JSON.parse(readFileSync(join(call.env!.XDG_CONFIG_HOME!, "muse", "settings.json"), "utf8"))
+        assert.equal(written.mcpServers, undefined)
+        p.pushLine(terminal(JSON.stringify({ ok: true })))
+        p.end(0)
+      },
+    ], {
+      readGithubToken: async (signal) => {
+        tokenReads++
+        return await new Promise<string>((resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new AgentInterrupted()), { once: true })
+          resolveToken = resolve
+        })
+      },
+    })
+    const acA = new AbortController()
+    const acB = new AbortController()
+    const schema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } as const
+    const laneA = worker.runAgent(spec({ museExecutionProfile: "workflow-research-v1", schema }), ctx(acA.signal))
+    const laneB = worker.runAgent(spec({ museExecutionProfile: "workflow-research-v1", schema }), ctx(acB.signal))
+    await new Promise((r) => setTimeout(r, 10))
+    acA.abort()
+    await assert.rejects(laneA, AgentInterrupted)
+    resolveToken("gho_decoupled")
+    const resB = await laneB
+    assert.deepEqual(resB.structured, { ok: true })
+    assert.equal(tokenReads, 1)
+    assert.equal(spawned.length, 3)
+
+    // 2. Non-profile read-only Muse run drops ambient GH_TOKEN.
+    process.env.GH_TOKEN = "gho_ambient"
+    const plain = harness([versionOk, (p, call) => {
+      assert.equal(call.env!.GH_TOKEN, undefined)
+      p.pushLine(terminal())
+      p.end(0)
+    }])
+    await plain.worker.runAgent(spec({ sandbox: "read-only" }), ctx())
+  } finally {
+    if (previous === undefined) delete process.env.XDG_CONFIG_HOME
+    else process.env.XDG_CONFIG_HOME = previous
+    if (previousSecret === undefined) delete process.env.OMEGACODE_TEST_MCP_SECRET
+    else process.env.OMEGACODE_TEST_MCP_SECRET = previousSecret
+    if (previousGh === undefined) delete process.env.GH_TOKEN
+    else process.env.GH_TOKEN = previousGh
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 // Regression: malformed source settings fail as the worker's own error, before any executable is invoked.
 test("Muse malformed source settings is invalid_config", async () => {
   const root = mkdtempSync(join(tmpdir(), "muse-bad-config-"))

@@ -166,7 +166,7 @@ Provider-native options stay deliberately provider-specific:
 ```
 omegacode run <file.workflow.js | name>   # run a workflow (auto-starts the live viewer)
 omegacode serve                           # read-only dashboard over all runs
-omegacode run <name> --resume <runId>     # resume — only the changed suffix re-runs
+omegacode run <name> --resume <runId>     # resume — replays completed agents (same file & args), re-runs unfinished
 omegacode run <name> --detach --json      # launch in background and print run metadata immediately
 omegacode status <runId> --json           # read native status from events.jsonl + heartbeat
 omegacode wait <runId> --json             # wait for terminal native JSON

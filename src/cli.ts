@@ -1192,7 +1192,7 @@ Usage:
       --instabox-project <id>              BB project for those VMs (default: \`bb status\` project)
                                            size per VM: meta.instaboxSizes, e.g. { "instabox-2": "large" }
                                            (small|default|large|xlarge; none = project default; xlarge Team-only)
-      --resume <runId>                     replay unchanged prefix, re-run the rest
+      --resume <runId>                     replay completed agents (same file & args), re-run unfinished
       --fake                               run with a fake worker (no real agents)
       --json                               print {runId,status,agents,url,result,error} as JSON (viewer still starts)
       --detach                             launch in the background; with --json print immediate launch JSON

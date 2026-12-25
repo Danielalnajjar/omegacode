@@ -49,8 +49,10 @@ interface.
   Agent SDK `outputFormat: json_schema`) — re-validated client-side.
 - Good live observability — a phase/agent progress tree in the terminal **and** an optional read-only
   **web viewer** that streams every run's tree to a browser (§10), reading on-disk run state.
-- **Resumable by default:** every run is journaled; re-running replays completed agents and only
-  re-executes the new/edited/unfinished suffix (crash-, Ctrl-C-, and *edit*-resume).
+- **Resumable by default:** every run is journaled; re-running with `--resume <runId>` replays completed
+  agents for the same workflow file and args and re-executes unfinished or failed agents (crash- and
+  Ctrl-C-resume; edit-resume is **not shipped** — `checkResumePreconditions` refuses resume when the
+  workflow file hash or args change).
 
 **Non-goals (v1):**
 - No MCP server surface, no bb integration. Two first-class providers (Codex + Claude Code); no others
@@ -540,9 +542,15 @@ clean-vs-dirty/preserve-on-changes semantics are identical.)
 
 ## 9. Resume (first-class)
 
-Every run is journaled, so any run can be resumed — after a crash, a Ctrl-C, or (most usefully) an
-**edit**. This is the headline iteration feature: change a late stage of an expensive workflow, re-run,
-and only the changed suffix actually calls Codex.
+> **Shipped behavior:** `checkResumePreconditions` (`src/runtime/journal.ts`) enforces run-wide
+> invariants before replaying: `--resume <runId>` refuses to run if the workflow `fileHash`, `args`,
+> or `keyVersion` differs from the journaled run. Resume replays completed agents for the same
+> workflow file and args and re-runs unfinished or failed agents; edit-resume (modifying the workflow
+> file between runs) is **not shipped**.
+
+Every run is journaled, so any run can be resumed — after a crash, a Ctrl-C, or an agent failure.
+*(The original design also aimed for edit-resume; the shipped runtime requires the same workflow file
+and args.)*
 
 **Journal.** Each `agent()` result is appended to `~/.omegacode/runs/<runId>/journal.jsonl` as one
 JSON line carrying its resume key, status, return value, usage, provider, worktree ref, and timing,
@@ -585,11 +593,10 @@ orphaned provider session (Codex thread or Claude `query()`) is abandoned, not r
 matching Claude Code's started-hit-respawn rule. The resume itself is refused while
 the run's earlier process still beats its heartbeat, so no agent runs twice at once.
 
-**CLI:** `--resume <runId>` resumes a specific run; `run` prints the `runId` + the exact resume command
-on completion/failure (as Claude Code does). Resuming a run whose file was edited is the intended path —
-the chained-key prefix replay is what makes "edit + re-run" cheap. *(`--resume-last` — resume the most
-recent run of the same file — was in an earlier draft but is **not shipped**; pass the explicit `runId`
-printed at the end of the prior run.)*
+**CLI:** `--resume <runId>` resumes a specific run (with the same workflow file and args); `run`
+prints the `runId` + the exact resume command on completion/failure (as Claude Code does).
+*(`--resume-last` — resume the most recent run of the same file — was in an earlier draft but is
+**not shipped**; pass the explicit `runId` printed at the end of the prior run.)*
 
 ---
 

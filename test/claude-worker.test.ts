@@ -510,23 +510,48 @@ test("an agent that names no profile runs on the picked profile unless it inheri
   t.after(() => rmSync(loggedIn, { recursive: true, force: true }))
   writeFileSync(join(loggedIn, ".credentials.json"), "{}")
   const calls: QueryCall[] = []
-  let picks = 0
+  const turns: number[] = []
+  let released = 0
+  const pick = (profileId: string) => ({ profileId, release: async () => { released += 1 } })
   const picked = new ClaudeWorker({
     queryFn: scripted([resultMsg(), resultMsg()], calls),
-    // A thread VM's Claude thread names a config folder that holds no credential.
-    baseEnv: { ORDINARY: "kept", ...(process.platform === "linux" ? { CLAUDE_CONFIG_DIR: "/no-credential" } : {}) },
+    // A BB Claude thread names the folder of its own account, which its agents must not all share.
+    baseEnv: { ORDINARY: "kept", BB_THREAD_ID: "thr_x", CLAUDE_CONFIG_DIR: loggedIn },
     profileResolver: resolver,
-    profilePicker: async () => { picks += 1; return "p" },
+    profilePicker: async (_signal, turn) => { turns.push(turn); return pick(["p", "q"][turn]!) },
   })
   const context = ctx()
   await picked.runAgent(spec({ prompt: "one" }), context)
-  await picked.runAgent(spec({ prompt: "two" }), context)
-  assert.equal(picks, 1)
+  await picked.runAgent(spec({ prompt: "two" }), { ...context, accountTurn: 1 })
+  assert.deepEqual(turns, [0, 1])
   assert.equal(calls[0]!.options.env?.CLAUDE_CONFIG_DIR, "/profiles/p")
-  assert.equal(calls[1]!.options.env?.CLAUDE_CONFIG_DIR, "/profiles/p")
+  assert.equal(calls[1]!.options.env?.CLAUDE_CONFIG_DIR, "/profiles/q")
+  assert.equal(released, 0)
   assert.deepEqual(context.events.filter((event) => event.kind === "claude-profile"), [
-    { kind: "claude-profile", label: "P" }, { kind: "claude-profile", label: "P" },
+    { kind: "claude-profile", label: "P" }, { kind: "claude-profile", label: "Q" },
   ])
+
+  const tried: number[] = []
+  const signedOut = new ClaudeWorker({
+    queryFn: scripted([resultMsg(), resultMsg()], calls),
+    baseEnv: {},
+    profileResolver: async (id, signal) => {
+      if (id === "q") throw new AgentError({ provider: "claude-code", code: "claude_profile_unavailable", message: "signed out" })
+      return resolver(id, signal)
+    },
+    profilePicker: async (_signal, turn) => { tried.push(turn); return { profileId: ["p", "q"][turn]!, release: async () => {} } },
+  })
+  for (let i = 0; i < 2; i++) await signedOut.runAgent(spec(), { ...ctx(), accountTurn: 1 })
+  assert.deepEqual(tried, [1, 0, 1, 0])
+  assert.equal(calls.at(-1)!.options.env?.CLAUDE_CONFIG_DIR, "/profiles/p", "a call leaves an account that is signed out")
+
+  const unstarted = new ClaudeWorker({
+    baseEnv: {},
+    profileResolver: async () => { throw new AgentError({ provider: "claude-code", code: "claude_profile_unavailable", message: "gone" }) },
+    profilePicker: async () => pick("p"),
+  })
+  await assert.rejects(unstarted.runAgent(spec(), ctx()), /gone/)
+  assert.equal(released, 1, "a pick whose work never started gives its reservation back")
 
   for (const baseEnv of [{ CLAUDE_CONFIG_DIR: loggedIn }, { CLAUDE_CODE_OAUTH_TOKEN: "set" }]) {
     const inheritedCalls: QueryCall[] = []

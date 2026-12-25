@@ -301,6 +301,8 @@ describe("CLI end-to-end (--fake)", () => {
     assert.equal(outcome.status, "completed")
     assert.equal(outcome.result[1], null)
     assert.deepEqual(outcome.agentCounts, { done: 1, failed: 1, unfinished: 0, skipped: 0 })
+    assert.deepEqual(outcome.agents.map((a: { label: string; state: string }) => [a.label, a.state]), [["good", "done"], ["bad", "failed"]])
+    assert.match(outcome.agents[1].error, /could not synthesize/)
     const rerun = `warning: 1 agent(s) failed; unless the workflow handled the failure, their results are null. Rerun only them: repeat the original omegacode run command, including its --args or --args-file and provider flags, with --resume ${outcome.runId}\n`
     assert.ok(run.stderr.includes(rerun), run.stderr)
 

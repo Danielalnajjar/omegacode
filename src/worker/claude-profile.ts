@@ -35,14 +35,14 @@ export function claudeAuthOverride(env: NodeJS.ProcessEnv): string | undefined {
 }
 
 /**
- * Whether env brings a Claude login of its own. On a thread VM, a BB Claude thread's CLAUDE_CONFIG_DIR
- * holds no credential, so there the folder is no login and Subscription Picker chooses the profile.
- * Only Linux keeps the credential in the folder; elsewhere the folder's name selects a Keychain item.
+ * Whether env brings a Claude login chosen for this run. Inside a BB thread, CLAUDE_CONFIG_DIR names the
+ * account BB gave the thread itself, which its agents must not all share, so Subscription Picker chooses.
+ * Elsewhere, only Linux keeps the credential in the folder; on a Mac the folder's name selects a Keychain item.
  */
 export function inheritsClaudeLogin(env: NodeJS.ProcessEnv): boolean {
   if (claudeAuthOverride(env)) return true
   const dir = env.CLAUDE_CONFIG_DIR?.trim()
-  return Boolean(dir) && (process.platform !== "linux" || existsSync(join(dir!, ".credentials.json")))
+  return Boolean(dir) && !env.BB_THREAD_ID && (process.platform !== "linux" || existsSync(join(dir!, ".credentials.json")))
 }
 
 export function assertNoClaudeProfileAuthConflict(env: NodeJS.ProcessEnv): void {
@@ -73,7 +73,7 @@ const RESOLVER_RETRY_DELAYS_MS = [1_000, 2_000]
 // machine off for a while, so only those two are retried; every other failure is terminal. A retry
 // asks for the same profile, never another one.
 export function resolveClaudeProfile(profileId: string, signal: AbortSignal, runExecFile: typeof execFile = execFile, outageWaitMs = BB_OUTAGE_WAIT_MS): Promise<OmegaProfile> {
-  return throughBbOutage(() => resolveClaudeProfileThroughTimeouts(profileId, signal, runExecFile), signal, outageWaitMs).catch(rethrowOutage)
+  return throughBbOutage(() => throughTimeouts(() => resolveClaudeProfileOnce(profileId, signal, runExecFile), signal, "resolver command timed out"), signal, outageWaitMs).catch(rethrowOutage)
 }
 
 /** An outage is no verdict on the account, so its code is not one the sign-in check stops a run for. */
@@ -81,19 +81,19 @@ function rethrowOutage(error: unknown): never {
   throw error instanceof BbOutage ? new AgentError({ provider: "claude-code", code: "bb_disconnected", message: `Cannot look up the Claude profile: ${error.message}` }) : error
 }
 
-async function resolveClaudeProfileThroughTimeouts(profileId: string, signal: AbortSignal, runExecFile: typeof execFile): Promise<OmegaProfile> {
+async function throughTimeouts<T>(once: () => Promise<T>, signal: AbortSignal, exhausted: string): Promise<T> {
   for (const delayMs of RESOLVER_RETRY_DELAYS_MS) {
     try {
-      return await resolveClaudeProfileOnce(profileId, signal, runExecFile)
+      return await once()
     } catch (error) {
       if (!(error instanceof ResolverTimeout)) throw error
     }
     await abortableDelay(delayMs, signal)
   }
   try {
-    return await resolveClaudeProfileOnce(profileId, signal, runExecFile)
+    return await once()
   } catch (error) {
-    throw error instanceof ResolverTimeout ? unavailable("resolver command timed out") : error
+    throw error instanceof ResolverTimeout ? unavailable(exhausted) : error
   }
 }
 
@@ -154,36 +154,80 @@ function resolveClaudeProfileOnce(profileId: string, signal: AbortSignal, runExe
   })
 }
 
-export type ClaudeProfilePicker = (signal: AbortSignal) => Promise<string | null>
+export interface PickedClaudeProfile {
+  profileId: string
+  /** Give the account's reserved room back, for a pick whose work never started. */
+  release(): Promise<void>
+}
+/** `turn`: how many of the run's calls were given an account before this one. */
+export type ClaudeProfilePicker = (signal: AbortSignal, turn: number) => Promise<PickedClaudeProfile | null>
+
+interface Pick {
+  profileId: string
+  pickId?: string
+  /** Every account with room, the picked one first. */
+  withRoom: string[]
+}
 
 /**
  * Subscription Picker's choice of a Claude profile for an agent that names none, or null on a host without `bb`,
- * where the agent keeps the host's own Claude login.
+ * where the agent keeps the host's own Claude login. The picker always names the same best account until that one
+ * is full, so a run's calls take turns over all the accounts it reports room on.
  */
-export function pickClaudeProfile(signal: AbortSignal, runExecFile: typeof execFile = execFile, outageWaitMs = BB_OUTAGE_WAIT_MS): Promise<string | null> {
-  return throughBbOutage(() => pickClaudeProfileOnce(signal, runExecFile), signal, outageWaitMs).catch(rethrowOutage)
+export async function pickClaudeProfile(signal: AbortSignal, turn: number, runExecFile: typeof execFile = execFile, outageWaitMs = BB_OUTAGE_WAIT_MS): Promise<PickedClaudeProfile | null> {
+  const pick = (exclude: string[]) => throughBbOutage(() => throughTimeouts(() => pickOnce(exclude, signal, runExecFile), signal, "the picker timed out"), signal, outageWaitMs).catch(rethrowOutage)
+  const best = await pick([])
+  if (!best) return null
+  const skipped = best.withRoom.slice(0, turn % best.withRoom.length)
+  let chosen = best
+  if (skipped.length > 0) {
+    try {
+      // The others may have filled up meanwhile; the best one is still reserved then.
+      chosen = await pick(skipped).catch((error: unknown) => {
+        if (signal.aborted) throw error
+        return best
+      }) ?? best
+    } finally {
+      if (chosen !== best || signal.aborted) await releasePick(best.pickId, runExecFile)
+    }
+  }
+  return { profileId: chosen.profileId, release: () => releasePick(chosen.pickId, runExecFile) }
 }
 
-function pickClaudeProfileOnce(signal: AbortSignal, runExecFile: typeof execFile): Promise<string | null> {
+function pickOnce(exclude: string[], signal: AbortSignal, runExecFile: typeof execFile): Promise<Pick | null> {
   return new Promise((resolve, reject) => {
     try {
-      runExecFile("bb", ["subscription", "resolve-omega", "--auto", "--job", "opus", "--json"], {
+      runExecFile("bb", ["subscription", "resolve-omega", "--auto", "--job", "opus", ...exclude.flatMap((id) => ["--exclude-profile-id", id]), "--json"], {
         shell: false, signal, killSignal: "SIGKILL", maxBuffer: 64 * 1024, timeout: RESOLVER_TIMEOUT_MS, encoding: "utf8",
       }, (error, stdout, stderr) => {
         if (signal.aborted || error?.code === "ABORT_ERR") return reject(new AgentInterrupted())
         if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return resolve(null)
-        if (error && !error.killed && isBbOutage(stdout, stderr)) return reject(new BbOutage(bbFailure(error, stderr)))
-        if (error) return reject(unavailable(error.killed ? "the picker timed out" : `the picker failed: ${bbFailure(error, stderr)}`))
+        if (error?.killed) return reject(new ResolverTimeout())
+        if (error && isBbOutage(stdout, stderr)) return reject(new BbOutage(bbFailure(error, stderr)))
+        if (error) return reject(unavailable(`the picker failed: ${bbFailure(error, stderr)}`))
         try {
-          const profileId: unknown = (JSON.parse(stdout) as Record<string, unknown>).profileId
+          const { profileId, ranked, reservation } = JSON.parse(stdout) as { profileId: unknown; ranked?: Array<{ profileId: string; verdict: string }>; reservation?: { pickId?: string } }
           if (typeof profileId !== "string" || !profileId.trim() || profileId.trim() !== profileId) throw new Error()
-          resolve(profileId)
+          const others = (ranked ?? []).filter((row) => row.verdict === "eligible" && row.profileId !== profileId).map((row) => row.profileId)
+          resolve({ profileId, pickId: reservation?.pickId, withRoom: [profileId, ...others] })
         } catch {
           reject(unavailable("the picker returned an invalid response"))
         }
       })
     } catch {
       reject(unavailable("the picker failed"))
+    }
+  })
+}
+
+/** Best effort, also after an abort: the picker drops a reservation whose work never appears after 15 minutes. */
+function releasePick(pickId: string | undefined, runExecFile: typeof execFile): Promise<void> {
+  if (!pickId) return Promise.resolve()
+  return new Promise((resolve) => {
+    try {
+      runExecFile("bb", ["subscription", "release", "--pick-id", pickId], { shell: false, timeout: RESOLVER_TIMEOUT_MS, killSignal: "SIGKILL" }, () => resolve())
+    } catch {
+      resolve()
     }
   })
 }

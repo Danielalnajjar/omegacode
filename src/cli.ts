@@ -6,11 +6,11 @@ import { get as httpGet } from "node:http"
 import { homedir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import { newRunId, runWorkflow, type RunOutcome, type RunOverrides } from "./runtime/run.js"
+import { localAgentLimit, newRunId, runWorkflow, type RunOutcome, type RunOverrides } from "./runtime/run.js"
 import { compileWorkflowBody, parseWorkflow, WorkflowSyntaxError } from "./runtime/sandbox.js"
 import { listWorkflows, resolveWorkflowName, WorkflowNotFoundError } from "./runtime/registry.js"
 import { dataRoot, Journal, JournalNotFoundError, listRunIds, ResumePreconditionError, runDir } from "./runtime/journal.js"
-import { describeRefusals, expectedLogPath, isValidRunId, listRuns, loadRunStatus, parseEvents, type AgentCounts, type AgentSnapshot, type RunStatusSnapshot } from "./runtime/run-store.js"
+import { agentOutcomes, describeRefusals, expectedLogPath, isValidRunId, listRuns, loadRunStatus, parseEvents, type AgentCounts, type AgentSnapshot, type RunStatusSnapshot } from "./runtime/run-store.js"
 import { requestSkip, requestStop } from "./runtime/skip.js"
 import { WorkflowError } from "./runtime/primitives.js"
 import { keptCli } from "./remote/build.js"
@@ -569,7 +569,8 @@ async function cmdRun(flags: Flags): Promise<void> {
   if (flags.json === true) {
     const url = base ? `${base}#/run/${outcome.runId}` : undefined
     process.stdout.write(JSON.stringify({
-      runId: outcome.runId, status: outcome.status, agentCounts: outcome.agentCounts, refused: outcome.refused, url,
+      runId: outcome.runId, status: outcome.status, agentCounts: outcome.agentCounts, refused: outcome.refused,
+      agents: await agentOutcomes(outcome.runId), url,
       result: outcome.result, error: outcome.error, errorCode: outcome.errorCode,
     }, null, 2) + "\n")
     warnFailedAgents(outcome)
@@ -1179,7 +1180,8 @@ Usage:
       --provider ${PROVIDER_IDS.join("|")}   default provider (per-agent opts override)
       --model <m>                          default model (id or models.<family>) — set together with --provider (both or neither)
       --effort <e>  --sandbox read-only|workspace-write|danger-full-access
-      --cwd <dir>  --concurrency <N>       working dir; max concurrent agents (default ${DEFAULTS.concurrency})
+      --cwd <dir>  --concurrency <N>       working dir; max concurrent agents (default ${DEFAULTS.concurrency}), of which
+                                           at most ${localAgentLimit()} on this machine, by its memory
       --agent-timeout-ms <N>               per-agent wall-clock limit (default ${DEFAULTS.agentTimeoutMs}; 0 disables)
       --budget <N>                         output-token ceiling (enables budget.*)
       Codex workers start with MCP servers and plugins disabled. Enable per agent with
@@ -1192,7 +1194,7 @@ Usage:
                                            (small|default|large|xlarge; none = project default; xlarge Team-only)
       --resume <runId>                     replay unchanged prefix, re-run the rest
       --fake                               run with a fake worker (no real agents)
-      --json                               print {runId,status,url,result,error} as JSON (viewer still starts)
+      --json                               print {runId,status,agents,url,result,error} as JSON (viewer still starts)
       --detach                             launch in the background; with --json print immediate launch JSON
       --start-json                         print {"type":"run.started",runId,runDir,url} on stderr at launch
       --open                               also open the browser to this run

@@ -563,6 +563,7 @@ async function runTurn(req: RunRequest, abort: AbortController, send: (line: Rep
     const ctx = {
       gate,
       signal: abort.signal,
+      accountTurn: req.accountTurn,
       onProgress: (e: WorkerProgress) => send({ t: "progress", e }),
     }
     let call = (s: typeof spec, c: typeof ctx) => worker.runAgent(s, c)

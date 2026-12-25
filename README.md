@@ -106,6 +106,9 @@ Provider-native options stay deliberately provider-specific:
   `~/.local/libexec/claude-with-executor-mcp` when that launcher is installed. It is the launcher
   BB's Claude routes run and a profile's launcher chains to, so Claude workers reach Executor
   unless the run sets an explicit executable. Isolated calls keep the SDK default and no MCP servers.
+- Claude Code: a call without `claudeProfile` gets an account from Subscription Picker, and a run's calls
+  take turns over the accounts with room. A login in the environment (outside a BB thread, also
+  `CLAUDE_CONFIG_DIR`) is used instead.
 - Claude Code: `claudeProfile` selects a stable Subscription Picker profile ID for a new direct
   Agent SDK call. Resolve names with `bb subscription resolve-omega --reference ... --json`, persist
   only `profileId`, and never use an `acp-sub-*` route. At runtime the strict resolver also returns

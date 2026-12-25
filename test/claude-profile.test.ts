@@ -154,7 +154,7 @@ test("resolver invokes the exact public bb command and accepts only the strict m
   )
 })
 
-test("picker asks Subscription Picker for an opus profile, reads only its id, and yields to a host without bb", async () => {
+test("picks take turns over the accounts with room, give back the reservation they do not use, and yield to a host without bb", async () => {
   const root = mkdtempSync(join(tmpdir(), "omega-profile-picker-"))
   try {
     const fixture = (body: string) => {
@@ -167,16 +167,28 @@ test("picker asks Subscription Picker for an opus profile, reads only its id, an
     }
     const receipt = join(root, "argv.json")
     process.env.ARGV_RECEIPT = receipt
-    const picked = fixture(`require("node:fs").writeFileSync(process.env.ARGV_RECEIPT, JSON.stringify(process.argv.slice(2))); process.stdout.write(JSON.stringify({ profileId: "fastmail", label: "Fastmail", reason: "room" }));`)
-    assert.equal(await pickClaudeProfile(new AbortController().signal, picked), "fastmail")
-    assert.deepEqual(JSON.parse(readFileSync(receipt, "utf8")), ["subscription", "resolve-omega", "--auto", "--job", "opus", "--json"])
-    await assert.rejects(pickClaudeProfile(new AbortController().signal, fixture(`process.stdout.write("{}")`)), (error: unknown) =>
+    // As the real picker: the best account that is not excluded, with room on a and b only.
+    const picker = fixture(`const argv = process.argv.slice(2); require("node:fs").appendFileSync(process.env.ARGV_RECEIPT, JSON.stringify(argv) + "\\n");
+      if (argv[1] === "release") process.exit(0);
+      const excluded = (id) => argv.includes(id), best = ["a", "b"].find((id) => !excluded(id));
+      const verdict = (id) => id === "full" ? "no-room" : excluded(id) ? "excluded" : id === best ? "pick" : "eligible";
+      process.stdout.write(JSON.stringify({ profileId: best, ranked: ["a", "b", "full"].map((profileId) => ({ profileId, verdict: verdict(profileId) })), reservation: { pickId: "pick-" + best } }));`)
+    const pick = ["subscription", "resolve-omega", "--auto", "--job", "opus"]
+    const calls = () => readFileSync(receipt, "utf8").trim().split("\n").map((line) => JSON.parse(line))
+    for (const [turn, profileId] of [[0, "a"], [1, "b"], [2, "a"]] as const) {
+      assert.equal((await pickClaudeProfile(new AbortController().signal, turn, picker))!.profileId, profileId)
+    }
+    const release = ["subscription", "release", "--pick-id"]
+    assert.deepEqual(calls(), [[...pick, "--json"], [...pick, "--json"], [...pick, "--exclude-profile-id", "a", "--json"], [...release, "pick-a"], [...pick, "--json"]])
+    await (await pickClaudeProfile(new AbortController().signal, 0, picker))!.release()
+    assert.deepEqual(calls().at(-1), [...release, "pick-a"])
+    await assert.rejects(pickClaudeProfile(new AbortController().signal, 0, fixture(`process.stdout.write("{}")`)), (error: unknown) =>
       error instanceof AgentError && error.code === "claude_profile_unavailable")
-    await assert.rejects(pickClaudeProfile(new AbortController().signal, fixture(`process.exit(3)`)), (error: unknown) =>
+    await assert.rejects(pickClaudeProfile(new AbortController().signal, 0, fixture(`process.exit(3)`)), (error: unknown) =>
       error instanceof AgentError && error.code === "claude_profile_unavailable")
     const missing = ((_name: string, _args: string[], options: unknown, callback: unknown) =>
       execFile(join(root, "no-such-bb"), [], options as never, callback as never)) as typeof execFile
-    assert.equal(await pickClaudeProfile(new AbortController().signal, missing), null)
+    assert.equal(await pickClaudeProfile(new AbortController().signal, 0, missing), null)
   } finally {
     delete process.env.ARGV_RECEIPT
     rmSync(root, { recursive: true, force: true })
@@ -285,7 +297,7 @@ process.stdout.write(JSON.stringify({ profileId: "hub", label: "Hub", configDir:
     rmSync(asked)
     process.env.OUTAGE_TEXT = "error: unknown command 'subscription'"
     process.env.OUTAGE_JSON = JSON.stringify({ ok: false, error: { code: "unknown_command", message: "unknown command 'subscription'" } })
-    assert.equal(await pickClaudeProfile(signal, exec), "hub")
+    assert.equal((await pickClaudeProfile(signal, 0, exec))!.profileId, "hub")
   } finally {
     delete process.env.OUTAGE_TEXT
     delete process.env.OUTAGE_JSON

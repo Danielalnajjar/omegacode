@@ -1,11 +1,12 @@
 import { test, beforeEach, afterEach } from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync, readFileSync, existsSync, mkdirSync } from "node:fs"
+import { mkdtempSync, rmSync, readFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { FileEventSink, NullEventSink } from "../src/runtime/event-sink.ts"
 import { JsonlWriter } from "../src/runtime/jsonl-writer.ts"
 import { runDir } from "../src/runtime/journal.ts"
+import { agentOutcomes } from "../src/runtime/run-store.ts"
 import type { WorkflowEvent } from "../src/runtime/events.ts"
 
 let home: string
@@ -192,4 +193,22 @@ test("L16: a throwing onError handler does not re-escalate", async () => {
     process.removeListener("uncaughtException", onUncaught)
   }
   assert.equal(crashed, false)
+})
+
+test("agentOutcomes lists the last attempt's agents, without what an earlier attempt left of one that ran again", async () => {
+  const agent = (index: number, state: string, more = {}) => ({ type: "agent", index, label: `a${index}`, state, ...more })
+  const events = [
+    { type: "run", status: "started" },
+    ...[1, 2, 3].map((index) => agent(index, "failed", { error: "old", machine: "m", worktreeBranch: `old-${index}`, worktreePath: "/old" })),
+    { type: "run", status: "started" },
+    agent(1, "done", { cached: true }),
+    agent(2, "queued"),
+    agent(2, "failed", { error: "new", worktreePath: "/new" }),
+  ]
+  mkdirSync(runDir("wf_x"), { recursive: true })
+  writeFileSync(join(runDir("wf_x"), "events.jsonl"), events.map((event) => JSON.stringify(event)).join("\n"))
+  assert.deepEqual(JSON.parse(JSON.stringify(await agentOutcomes("wf_x"))), [
+    { index: 1, label: "a1", state: "done", machine: "m", branch: "old-1", worktree: "/old" },
+    { index: 2, label: "a2", state: "failed", worktree: "/new", error: "new" },
+  ])
 })

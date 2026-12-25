@@ -64,6 +64,7 @@ function defaults(over: Partial<RunDefaults> = {}): RunDefaults {
     approval: "never",
     cwd: process.cwd(),
     concurrency: DEFAULTS.concurrency,
+    localConcurrency: DEFAULTS.concurrency,
     maxAgents: DEFAULTS.maxAgents,
     maxFanout: DEFAULTS.maxFanout,
     budget: null,

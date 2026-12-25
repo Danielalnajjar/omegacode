@@ -16,6 +16,8 @@ export type WorkerProgress =
 export interface WorkerContext {
   gate?: ProviderGate
   signal: AbortSignal
+  /** Position of this call among the run's Claude calls that name no account; they take turns over the accounts with room. */
+  accountTurn?: number
   onProgress: (e: WorkerProgress) => void
 }
 

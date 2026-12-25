@@ -246,6 +246,7 @@ export async function runInSandbox(opts: RunInSandboxOptions): Promise<unknown> 
     reviewCompleted: opts.globals.reviewCompleted ?? (() => false),
     providerHold: opts.globals.providerHold ?? (async () => null),
     parallel: opts.globals.parallel,
+    parallelSettled: opts.globals.parallelSettled,
     pipeline: opts.globals.pipeline,
     phase: opts.globals.phase,
     log: opts.globals.log,

@@ -447,6 +447,7 @@ export class RemoteWorker implements Worker {
           name: this.o.name,
           fake: this.o.fake,
           ...(this.o.claudeModel ? { claudeModel: this.o.claudeModel } : {}),
+          ...(ctx.accountTurn === undefined ? {} : { accountTurn: ctx.accountTurn }),
           ...(timeoutMs === undefined ? {} : { timeoutMs }),
         },
         signal: ctx.signal,

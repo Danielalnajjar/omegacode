@@ -56,6 +56,7 @@ export interface KeyedFields {
   provider: string | null
   model: string | null
   effort: string | null
+  serviceTier?: string
   sandbox: string | null
   approval: string | null
   cwd: string | null
@@ -78,10 +79,12 @@ export interface KeyedFields {
 }
 
 export function keyedSpec(spec: KeyedSpecInput, worktree: unknown): KeyedFields {
+  const serviceTier = spec.serviceTier?.trim()
   return {
     provider: spec.provider ?? null,
     model: spec.model ?? null,
     effort: spec.effort ?? null,
+    ...(serviceTier ? { serviceTier } : {}),
     sandbox: spec.sandbox ?? null,
     approval: spec.approval ?? null,
     cwd: spec.cwd ?? null,
@@ -108,6 +111,7 @@ export interface KeyedSpecInput {
   provider?: string
   model?: string
   effort?: string
+  serviceTier?: string
   sandbox?: string
   approval?: string
   cwd?: string

@@ -82,6 +82,18 @@ test("provider-native options each invalidate the cache key", () => {
   }
 })
 
+test("Codex resume keys distinguish fast, default and omitted service tiers", () => {
+  const base = { provider: "codex", model: "codex-model-1", effort: "high" } as const
+  const key = (serviceTier?: string) =>
+    chainKey(ROOT_KEY, 0, "p", keyedSpec({ ...base, serviceTier }, undefined))
+
+  assert.notEqual(key("fast"), key("default"))
+  assert.notEqual(key("default"), key())
+  assert.notEqual(key("fast"), key())
+  assert.equal(key(" fast "), key("fast"))
+  assert.equal(key(" "), chainKey(ROOT_KEY, 0, "p", keyedOpts(base)))
+})
+
 test("Codex tool selections join resume identity through keyedSpec", () => {
   const b = branchKey(ROOT_KEY, "root", 0)
   const key = (over: Record<string, readonly string[]> = {}) =>

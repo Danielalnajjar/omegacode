@@ -400,20 +400,24 @@ test("a VM stays awake only while its run renews it, through the salvage grace a
   // The guest's own side: a line renews the wait, without one it ends, and the TTL and its grace bound it.
   const [, seconds] = /^timeout --foreground (\d+) /.exec(command)!
   assert.ok(Number(seconds) > 20 && Number(seconds) <= 320, command)
-  const guest = spawn("sh", ["-c", command.replace(/-rt \d+/, "-rt 1")], { stdio: ["pipe", "ignore", "ignore"] })
-  t.after(() => guest.kill())
-  const held = now()
-  setTimeout(() => guest.stdin.write("renew\n"), 700)
-  await once(guest, "exit", { signal: AbortSignal.timeout(10_000) })
-  assert.ok(now() - held >= 1_600, "a renewal starts the wait again")
+  // The guest is Linux; macOS has no `timeout`.
+  if (process.platform === "linux") {
+    const guest = spawn("sh", ["-c", command.replace(/-rt \d+/, "-rt 1")], { stdio: ["pipe", "ignore", "ignore"] })
+    t.after(() => guest.kill())
+    const held = now()
+    setTimeout(() => guest.stdin.write("renew\n"), 700)
+    await once(guest, "exit", { signal: AbortSignal.timeout(10_000) })
+    assert.ok(now() - held >= 1_600, "a renewal starts the wait again")
+  }
   const sends = () => bbCalls(f).filter((c) => c[0] === "terminal" && c[1] === "send").length
   const at = t.mock.method(Date, "now", () => started + 20_000 + 4 * 60_000)
   renew()
   for (let i = 0; i < 100 && sends() < 1; i++) await new Promise((r) => setTimeout(r, 50))
   assert.equal(sends(), 1, "renewed within the grace after the TTL")
   // The hold ended while the run's machine slept for longer than it waits: the next renewal opens another.
-  const [recordFile] = fs.globSync(join(process.env.OMEGACODE_HOME!, "runs/*/instabox-*.json"))
-  const recorded = () => (JSON.parse(readFileSync(recordFile!, "utf8")) as { terminals: Record<string, string> }).terminals["instabox-1"]!
+  const runs = join(process.env.OMEGACODE_HOME!, "runs")
+  const recordFile = join(runs, readdirSync(runs, { recursive: true, encoding: "utf8" }).find((n) => /instabox-[0-9a-f]+\.json$/.test(n))!)
+  const recorded = () => (JSON.parse(readFileSync(recordFile, "utf8")) as { terminals: Record<string, string> }).terminals["instabox-1"]!
   const ended = recorded()
   execFileSync(process.env.BB_CLI!, ["terminal", "close", ended])
   renew()

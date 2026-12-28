@@ -34,7 +34,7 @@ if (process.env.FAKE_BB_MOVED_TO && process.env.BB_SERVER_URL !== process.env.FA
 
 // Relay terminal input and output are files, so a long wait holds no state lock.
 const terminalFile = (id, ext) => join(dir, "terminals", id + ext)
-if (args[0] === "terminal" && args[1] === "send") {
+if (args[0] === "terminal" && args[1] === "send" && flag("--text") === undefined) {
   appendFileSync(terminalFile(args[2], ".in"), readFileSync(0))
   out({ ok: true })
   process.exit(0)
@@ -154,6 +154,9 @@ if (noun === "status") {
     save()
     out({ terminalId, hostId: vm.hostId, status: "running" })
   }
+} else if (noun === "terminal" && verb === "send") {
+  if (state.terminals.find((t) => t.terminalId === args[2])?.open) out({ ok: true })
+  else failure = "HTTP 409: Terminal session is not running"
 } else if (noun === "terminal" && verb === "close") {
   const terminal = state.terminals.find((t) => t.terminalId === args[2])
   if (!terminal) failure = `terminal ${args[2]} not found`

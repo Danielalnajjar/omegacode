@@ -13,7 +13,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { runWorkflow } from "../src/runtime/run.ts"
-import { instaboxNames, instaboxSizes, parseTtl, reaperMain } from "../src/remote/instabox.ts"
+import { instaboxNames, instaboxSizes, parseTtl, reaperMain, RENEW_EVERY_MS } from "../src/remote/instabox.ts"
 import { setTestEnv } from "./test-env.ts"
 import { signinFailure } from "../src/runtime/preflight.ts"
 import { AgentError } from "../src/worker/index.ts"
@@ -139,8 +139,6 @@ test("each declared instabox gets one holder VM, agents' commits come back, and 
   assert.ok(held.every((h) => h.archivedAt !== null), "every holder thread is archived")
   const keepAwake = bbCalls(f).filter((c) => c[0] === "terminal" && c[1] === "create")
   assert.equal(keepAwake.length, 2)
-  // Awake past the TTL (600 s) for the reaper's grace, so salvage after a TTL stop is not suspended.
-  assert.ok(keepAwake.every((c) => Number(/^sleep (\d+)$/.exec(c[c.indexOf("--command") + 1]!)?.[1]) > 600))
   assert.equal(bbCalls(f).filter((c) => c[0] === "terminal" && c[1] === "close").length, 2)
   // Three agents, three branches, each with its own commit; the agents ran on the VMs.
   const branches = git(f.repo, ["for-each-ref", "--format=%(refname:short)", "refs/heads/aw/"]).split("\n")
@@ -381,6 +379,55 @@ test("the TTL stops the run and releases its VMs", async (t) => {
   assert.equal(outcome.status, "interrupted")
   assert.match(outcome.error!, /instabox TTL/)
   assert.ok(threads(f).every((h) => h.archivedAt !== null))
+})
+
+test("a VM stays awake only while its run renews it, through the salvage grace after the TTL", async (t) => {
+  const f = setup(t)
+  const file = workflow(f, `return await agent("hang", { machine: "instabox-1" })`, `["instabox-1"]`)
+  let renew: (() => void) | undefined
+  const every = globalThis.setInterval
+  t.mock.method(globalThis, "setInterval", ((run: () => void, ms: number) => {
+    if (ms === RENEW_EVERY_MS) renew = run
+    return every(run, ms)
+  }) as typeof setInterval)
+  const now = Date.now.bind(Date)
+  const started = now()
+  const running = runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: { max: 1, ttlMs: 20_000 } })
+  for (let i = 0; i < 300 && !renew; i++) await new Promise((r) => setTimeout(r, 50))
+  assert.ok(renew, "the run renews the hold")
+  const holds = () => bbCalls(f).filter((c) => c[0] === "terminal" && c[1] === "create").map((c) => c[c.indexOf("--command") + 1]!)
+  const command = holds()[0]!
+  // The guest's own side: a line renews the wait, without one it ends, and the TTL and its grace bound it.
+  const [, seconds] = /^timeout --foreground (\d+) /.exec(command)!
+  assert.ok(Number(seconds) > 20 && Number(seconds) <= 320, command)
+  const guest = spawn("sh", ["-c", command.replace(/-rt \d+/, "-rt 1")], { stdio: ["pipe", "ignore", "ignore"] })
+  t.after(() => guest.kill())
+  const held = now()
+  setTimeout(() => guest.stdin.write("renew\n"), 700)
+  await once(guest, "exit", { signal: AbortSignal.timeout(10_000) })
+  assert.ok(now() - held >= 1_600, "a renewal starts the wait again")
+  const sends = () => bbCalls(f).filter((c) => c[0] === "terminal" && c[1] === "send").length
+  const at = t.mock.method(Date, "now", () => started + 20_000 + 4 * 60_000)
+  renew()
+  for (let i = 0; i < 100 && sends() < 1; i++) await new Promise((r) => setTimeout(r, 50))
+  assert.equal(sends(), 1, "renewed within the grace after the TTL")
+  // The hold ended while the run's machine slept for longer than it waits: the next renewal opens another.
+  const [recordFile] = fs.globSync(join(process.env.OMEGACODE_HOME!, "runs/*/instabox-*.json"))
+  const recorded = () => (JSON.parse(readFileSync(recordFile!, "utf8")) as { terminals: Record<string, string> }).terminals["instabox-1"]!
+  const ended = recorded()
+  execFileSync(process.env.BB_CLI!, ["terminal", "close", ended])
+  renew()
+  for (let i = 0; i < 100 && recorded() === ended; i++) await new Promise((r) => setTimeout(r, 50))
+  assert.notEqual(recorded(), ended, "an ended hold is opened again")
+  renew()
+  for (let i = 0; i < 100 && sends() < 3; i++) await new Promise((r) => setTimeout(r, 50))
+  assert.deepEqual([bbCalls(f).at(-1)![2], holds().length], [recorded(), 2], "the new hold is renewed")
+  at.mock.mockImplementation(() => started + 20_000 + 6 * 60_000)
+  renew()
+  await new Promise((r) => setTimeout(r, 500))
+  assert.equal(sends(), 3, "not renewed after the grace")
+  at.mock.restore()
+  await running
 })
 
 test("the TTL runs from the start of provisioning", async (t) => {

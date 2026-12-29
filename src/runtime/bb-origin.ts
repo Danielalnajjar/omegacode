@@ -1,7 +1,6 @@
 import fs, { readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { isDeepStrictEqual } from "node:util"
-import { runDir, type Journal, type LoadedJournal } from "./journal.js"
+import { runDir, type LoadedJournal } from "./journal.js"
 import { parseOrigin, ProviderGate, type DispatchOrigin } from "./provider-gate.js"
 
 export function isThreadVm(): boolean {
@@ -22,7 +21,6 @@ function combine(a: DispatchOrigin, b: DispatchOrigin): DispatchOrigin {
   if (!a || !b) return a ?? b
   return {
     threadIds: [...new Set([...a.threadIds, ...b.threadIds])],
-    crewIds: [...new Set([...a.crewIds, ...b.crewIds])],
   }
 }
 
@@ -33,21 +31,21 @@ function inheritedOrigin(): DispatchOrigin {
     try {
       nested = parseOrigin(JSON.parse(OMEGACODE_BB_ORIGIN))
     } catch {
-      return { threadIds: [], crewIds: [] }
+      return { threadIds: [] }
     }
-    if (!nested || !nested.threadIds.length) return nested ?? { threadIds: [], crewIds: [] }
+    if (!nested || !nested.threadIds.length) return nested ?? { threadIds: [] }
   }
   if (BB_THREAD_ID !== undefined) {
-    return combine(nested, parseOrigin({ threadIds: [BB_THREAD_ID.trim()], crewIds: [] }))
+    return combine(nested, parseOrigin({ threadIds: [BB_THREAD_ID.trim()] }))
   }
   if (nested) return nested
-  return BB_PROJECT_ID || BB_ENVIRONMENT_ID || BB_THREAD_STORAGE ? { threadIds: [], crewIds: [] } : null
+  return BB_PROJECT_ID || BB_ENVIRONMENT_ID || BB_THREAD_STORAGE ? { threadIds: [] } : null
 }
 
 function recordedOrigin(file: string): DispatchOrigin {
   try {
     const bb = JSON.parse(readFileSync(file, "utf8"))
-    return parseOrigin({ threadIds: [bb.schemaVersion === 1 && bb.threadId], crewIds: [] })
+    return parseOrigin({ threadIds: [bb.schemaVersion === 1 && bb.threadId] })
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null
     return parseOrigin(undefined)
@@ -56,14 +54,11 @@ function recordedOrigin(file: string): DispatchOrigin {
 
 // A resume can add an originating thread, never replace the original. The
 // create-only BB file is also the attribution source for pre-gate journals.
-export function runGate(runId: string, capturedAt: number, journal: Journal, loaded: LoadedJournal): ProviderGate {
+export function runGate(runId: string, capturedAt: number, loaded: LoadedJournal): ProviderGate {
   const file = join(runDir(runId), BB_ORIGIN_FILENAME)
   const prior = loaded.origin ? parseOrigin(loaded.origin) : recordedOrigin(file)
-  // A thread VM without attribution is not a standalone shell. A trusted
-  // resume can supply a missing thread; it cannot remove any known scope.
-  const origin = combine(prior, inheritedOrigin()) ?? (isThreadVm() ? { threadIds: [], crewIds: [] } : null)
-  const persist = () => journal.append({ type: "origin", origin })
-  if (loaded.meta && origin && !isDeepStrictEqual(origin, loaded.origin)) persist()
+  // A thread VM without attribution is not a standalone shell.
+  const origin = combine(prior, inheritedOrigin()) ?? (isThreadVm() ? { threadIds: [] } : null)
   const threadId = origin?.threadIds[0]
   if (threadId) {
     const bb: BbRunOrigin = {
@@ -78,5 +73,5 @@ export function runGate(runId: string, capturedAt: number, journal: Journal, loa
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") process.stderr.write(`warning: could not write ${BB_ORIGIN_FILENAME} for ${runId}\n`)
     }
   }
-  return new ProviderGate(origin, persist)
+  return new ProviderGate(origin)
 }

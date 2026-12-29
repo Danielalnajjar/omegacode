@@ -176,7 +176,6 @@ export class CursorAcpWorker implements Worker {
       if (isolateHome) await prepareNativeLogin(env, hostHome, launchHome)
       if (ctx.signal.aborted) throw new AgentInterrupted()
       ctx.signal.addEventListener("abort", cancel, { once: true })
-      await ctx.gate?.check(spec, ctx.signal)
       Object.assign(env, ctx.gate?.environment())
       client.start()
       const init = asRecord(await client.request("initialize", {
@@ -210,7 +209,6 @@ export class CursorAcpWorker implements Worker {
         throw failure("invalid_config", "Cursor did not retain the requested Ask mode and model")
       }
 
-      await ctx.gate?.check(spec, ctx.signal)
       prompting = true
       const result = asRecord(await client.request("session/prompt", {
         sessionId,

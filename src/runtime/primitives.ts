@@ -315,16 +315,6 @@ export class Runtime {
     return {
       agent: this.agent.bind(this) as WorkflowGlobals["agent"],
       reviewCompleted: key => this.o.loaded.results.get(explicitKey(key))?.status === "completed",
-      providerHold: async (provider, model) => {
-        try {
-          await this.o.gate?.check({ provider, model }, this.o.signal)
-          return null
-        } catch (err) {
-          if (!providerHeld(err)) throw err
-          this.log(err.message)
-          return err
-        }
-      },
       parallel: this.parallel.bind(this),
       parallelSettled: this.parallelSettled.bind(this),
       pipeline: this.pipeline.bind(this),
@@ -950,7 +940,7 @@ export class Runtime {
           // Set when a provider error ends an attempt that may have changed files, so the next one is told.
           let cutOff = false
           const runAttempt = async (attemptSpec: AgentSpec) => {
-            if (gate?.origin) await gate.check(attemptSpec, own.signal, true)
+            if (gate?.origin) await gate.check(attemptSpec, own.signal)
             const turnSpec = cutOff ? withNote(attemptSpec, "An earlier session of this task was cut off by a provider error. You cannot see that session. Any file changes it made are still in place, so check them before repeating work.") : attemptSpec
             try {
               return await (prepared ? prepared(turnSpec, workerCtx) : worker.runAgent(turnSpec, workerCtx))
@@ -1405,7 +1395,7 @@ export class Runtime {
           ? (signal) => remoteSignin({ machine, transport: remote.transport, route, gate: this.o.gate, fake: remote.fake, claudeModel: remote.claudeModel, signal })
           : (signal) => signinCall(this.o.factory, route, signal, this.o.gate),
         route, machine?.label ?? "this machine", this.o.signal,
-        this.o.gate?.origin ? () => this.o.gate!.check(spec, this.o.signal, true) : undefined,
+        this.o.gate?.origin ? () => this.o.gate!.check(spec, this.o.signal) : undefined,
       ))
       check.catch((err) => {
         if (err instanceof SigninError) this.o.onSigninFailure?.(err.message)

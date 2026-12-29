@@ -20,7 +20,6 @@ import { buildId, hashCode, installBuildLine, packBuild, remoteBuildLine } from 
 import type { AgentSpec } from "../src/dsl/types.ts"
 import { AgentError } from "../src/worker/index.ts"
 import { parseWorkflow, WorkflowSyntaxError } from "../src/runtime/sandbox.ts"
-import { crewFixture } from "./crew-fixture.ts"
 import { setTestEnv } from "./test-env.ts"
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -801,25 +800,6 @@ test("resume re-runs a remote agent whose connection was lost", async () => {
     // The first attempt's commit had reached this repository before the connection was lost, so the second is on top of it.
     assert.equal(git(f.repo, ["log", "--format=%s", "HEAD..feat/again"]), "add again.txt\nadd again.txt")
     assert.equal([...Journal.load(first.runId).results.values()].at(-1)?.status, "completed")
-  })
-})
-
-test("remote runner rechecks carried scope after transfer and returns new crew IDs on hold", async t => {
-  await withFixture(async f => {
-    const crew = crewFixture(f.root)
-    crew.set("far")
-    setTestEnv(t, { PATH: process.env.PATH, HOME: f.root, OMEGACODE_HOME: process.env.OMEGACODE_HOME, ...crew.env })
-    const file = workflow(f, 'return await agent("remote", { machine:"Far", provider:"codex", model:"gemini-4-carbon" })')
-    const run = (resumeRunId?: string) => runWorkflow({ file, quiet: true, resumeRunId, overrides: { cwd: f.repo }, remoteTransport: f.transport, machineSources: f.sources })
-    const held = await run()
-    assert.equal(held.errorCode, "provider_held", held.error)
-    assert.deepEqual(calls(f), [])
-    assert.ok(!existsSync(join(f.farHome, "signin.log")), "a held provider gets no sign-in call on the machine")
-    assert.ok(crew.calls().some(c => c.remote && c.threadId === "thr_original" && c.originCrewIds.includes("w-1001")))
-    crew.set("open", [])
-    assert.equal((await run(held.runId)).status, "completed")
-    assert.ok(crew.calls().some(c => !c.remote && c.originCrewIds?.includes("remote")))
-    assert.deepEqual(calls(f), ["remote"])
   })
 })
 

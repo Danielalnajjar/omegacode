@@ -73,6 +73,7 @@ const searches = await parallel(
         `found via search — never construct or guess a URL.`,
       {
         label: `search ${i + 1}: ${directive.slice(0, 40)}`,
+        antigravityAllow: ["web"],
         schema: {
           type: "object",
           required: ["sources"],
@@ -132,6 +133,7 @@ const fetched = await parallel(
         `page is unreachable or irrelevant, return an empty list.`,
       {
         label: `fetch: ${src.title.slice(0, 40)}`,
+        antigravityAllow: ["web"],
         schema: {
           type: "object",
           required: ["claims"],
@@ -190,6 +192,7 @@ const verified = await pipeline(claims, (claim) =>
           `genuinely uncertain, default to refuted=true.`,
         {
           label: `verify ${v + 1}/${VOTES_PER_CLAIM}: ${claim.claim.slice(0, 32)}`,
+          antigravityAllow: ["web"],
           schema: {
             type: "object",
             required: ["refuted", "reason"],

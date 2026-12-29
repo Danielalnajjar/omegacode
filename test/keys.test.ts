@@ -77,6 +77,7 @@ test("provider-native options each invalidate the cache key", () => {
     { codexMcpServers: ["btca"] },
     { claudeMcpTools: ["mcp__btca__ask"] },
     { antigravityReadRoots: ["/a"] },
+    { antigravityAllow: ["git"] },
     { codexPlugins: ["computer-use@openai-bundled"] },
   ]) {
     assert.notEqual(chainKey(b, 0, "p", fields(opts)), baseline)

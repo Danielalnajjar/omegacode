@@ -233,24 +233,52 @@ const SCOPED_READERS: Record<string, RegExp | undefined> = {
   fd: /^(?:-[^-]*[LC]|--fo|--ba)/, // -C changes the folder its other paths start from
 }
 
+const SCOPED_GIT_GLOBAL_FLAGS = /^(?:--(?:no-pager|no-optional-locks|literal-pathspecs|version)|-P)$/
+
+function wordPaths(text: string): string[] {
+  const paths = [text]
+  // A path can be joined to its option: --file=PATH, -fPATH or -nfPATH.
+  if (text.startsWith("-")) {
+    if (text.includes("=")) paths.push(text.slice(text.indexOf("=") + 1))
+    if (!text.startsWith("--")) for (let i = 2; i < text.length; i++) paths.push(text.slice(i))
+  }
+  return paths
+}
+
+function scopedGitAllowed(args: Word[], inside: (path: string) => boolean): boolean {
+  let i = 0
+  for (; i < args.length && args[i]!.text.startsWith("-"); i++) {
+    if (args[i]!.glob || !SCOPED_GIT_GLOBAL_FLAGS.test(args[i]!.text)) return false
+  }
+  const sub = args[i]
+  if (sub === undefined) return true
+  if (sub.glob) return false
+  for (const { text, glob } of args.slice(i + 1)) {
+    if (glob) return false
+    if (text.startsWith("-") && (/^--no-in/.test(text) || (sub.text === "grep" && /^--untr/.test(text)))) return false
+    if (!wordPaths(text).every((path) => path === "" || inside(path))) return false
+  }
+  return true
+}
+
 /**
  * Whether a command reads nothing but paths `inside` accepts. Every word that could name a file counts as
- * one, so a search pattern that looks like an outside path is refused too.
+ * one, so a search pattern that looks like an outside path is refused too. When `allowGit` is set, read-only
+ * git commands in the current repository are also allowed, still refusing repo redirects and outside paths.
  */
-export function readsOnlyInside(command: string, inside: (path: string) => boolean): boolean {
+export function readsOnlyInside(
+  command: string,
+  inside: (path: string) => boolean,
+  opts: { allowGit?: boolean } = {},
+): boolean {
   const parsed = readOnlyCommand(command)
   return parsed !== undefined && parsed.programs.every(([program, ...args]) => {
     const name = program!.text
+    if (name === "git") return opts.allowGit === true && scopedGitAllowed(args, inside)
     if (!Object.hasOwn(SCOPED_READERS, name)) return false
     return args.every(({ text, glob }) => {
       if (glob || (text.startsWith("-") && SCOPED_READERS[name]?.test(text))) return false
-      const paths = [text]
-      // A path can be joined to its option: --file=PATH, -fPATH or -nfPATH.
-      if (text.startsWith("-")) {
-        if (text.includes("=")) paths.push(text.slice(text.indexOf("=") + 1))
-        if (!text.startsWith("--")) for (let i = 2; i < text.length; i++) paths.push(text.slice(i))
-      }
-      return paths.every((path) => path === "" || inside(path))
+      return wordPaths(text).every((path) => path === "" || inside(path))
     })
   })
 }

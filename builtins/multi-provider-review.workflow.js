@@ -162,7 +162,7 @@ const synthesis = await agent(
     `assessment(s), then note where the reviewers agreed and disagreed (and any missing reviewer), ` +
     `then walk the merged findings in ranked order (severity, foundBy, file:line, what is wrong, fix direction in a sentence).\n\n` +
     `Reviews (JSON):\n${JSON.stringify(reviews, null, 2)}`,
-  { label: "synthesize", phase: "Synthesize", schema: SYNTHESIS_SCHEMA },
+  { label: "synthesize", phase: "Synthesize", schema: SYNTHESIS_SCHEMA, antigravityAllow: ["git"] },
 )
 
 const SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3 }

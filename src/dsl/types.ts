@@ -19,6 +19,9 @@ export type Approval = "never" | "on-request"
 
 export type CodexWebSearch = "disabled" | "cached" | "live"
 
+export const ANTIGRAVITY_ALLOW = ["git", "web"] as const
+export type AntigravityAllow = (typeof ANTIGRAVITY_ALLOW)[number]
+
 /** A plain JSON Schema object (draft-07-ish). We do not constrain it further at the type level. */
 export type JSONSchema = Record<string, unknown>
 
@@ -79,8 +82,10 @@ interface AgentOptsBase {
   claudeFallback?: string | string[]
   /** Claude-only, for read-only agents: the exact MCP tool names (`mcp__<server>__<tool>`) they may call; without it, none. */
   claudeMcpTools?: string[]
-  /** The only folders or files (absolute paths), besides cwd, a read-only acp-antigravity agent may read. */
+  /** Extra folders or files (absolute paths), besides cwd, a read-only acp-antigravity agent may read. */
   antigravityReadRoots?: string[]
+  /** Explicit openings for a read-only acp-antigravity agent: "git" (read-only git in cwd) and "web" (web search and HTTP(S) fetch). */
+  antigravityAllow?: AntigravityAllow[]
   /** Codex child role that the root turn must prove it spawned successfully. */
   codexChildRole?: string
   /** Codex web-search mode sent through thread/start config. */
@@ -116,8 +121,10 @@ export interface AgentSpec {
   grokAgent?: string
   claudeProfile?: string
   claudeMcpTools?: string[]
-  /** The only folders or files (absolute paths), besides cwd, a read-only acp-antigravity agent may read. */
+  /** Extra folders or files (absolute paths), besides cwd, a read-only acp-antigravity agent may read. */
   antigravityReadRoots?: string[]
+  /** Explicit openings for a read-only acp-antigravity agent: "git" (read-only git in cwd) and "web" (web search and HTTP(S) fetch). */
+  antigravityAllow?: AntigravityAllow[]
   codexChildRole?: string
   codexWebSearch?: CodexWebSearch
   codexNetworkAccess?: boolean

@@ -392,6 +392,12 @@ while (reviews.length < targetCount) {
         effort: r.effort,
         sandbox: "read-only",
         ...(r.claudeProfile ? { claudeProfile: r.claudeProfile } : {}),
+        ...(r.provider === "acp-antigravity"
+          ? {
+              ...(change.kind === "diff" ? { antigravityAllow: ["git"] } : {}),
+              ...(change.diffFile ? { antigravityReadRoots: [change.diffFile] } : {}),
+            }
+          : {}),
         key: reviewKey(r),
         label: `review: ${r.name}`,
         phase: "Review",
@@ -528,6 +534,12 @@ const synthesize = (synthSource) => agent(
     effort: synthSource.effort,
     sandbox: "read-only",
     ...(synthSource.claudeProfile ? { claudeProfile: synthSource.claudeProfile } : {}),
+    ...(synthSource.provider === "acp-antigravity"
+      ? {
+          ...(change.kind === "diff" ? { antigravityAllow: ["git"] } : {}),
+          ...(change.diffFile ? { antigravityReadRoots: [change.diffFile] } : {}),
+        }
+      : {}),
     label: "synthesize",
     phase: "Synthesize",
     schema: SYNTHESIS_SCHEMA,

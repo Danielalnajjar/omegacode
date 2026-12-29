@@ -793,7 +793,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       assert.equal(done.status, "completed")
       assert.deepEqual(done.agentCounts, { done: 1, failed: 3, unfinished: 0, skipped: 0 })
       assert.match(readFileSync(log, "utf8"), /"optionId":"do-not-run"/)
-      assert.match(done.agents[0].error, /without assistant text/)
+      assert.match(done.agents[0].error, /read-only mode refuses/)
       assert.match(done.agents[1].error, /private-inference/)
       assert.equal(existsSync(cursorLaunched), false)
       assert.ok(done.agents[2].error.includes("unknown model id " + MODELS.grok))
@@ -1084,6 +1084,15 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
     )
     assert.equal(res.calls.length, 1)
     assert.ok(res.calls[0]!.prompt.includes("400 files"))
+
+    const agyRes = await runBuiltinStubbed(
+      "cross-family-review",
+      { count: 1, reviewers: [{ provider: "acp-antigravity" }] },
+      () => ({ verdict: "approve", assessment: "ok", findings: [], diffRead: "read", filesRead: files.map(f => f.path) }),
+      async () => ({ ...STUB_CHANGE, files, fileCount: files.length, diff: null, diffFile: "/repo/.git/omegacode-review/review-abc.diff" }),
+    )
+    assert.deepEqual([...(agyRes.calls[0]!.opts?.antigravityAllow ?? [])], ["git"])
+    assert.deepEqual([...(agyRes.calls[0]!.opts?.antigravityReadRoots ?? [])], ["/repo/.git/omegacode-review/review-abc.diff"])
   })
 
   test("cross-family-review fails the run when any reviewer could not read the change, and never reads as clean", async () => {

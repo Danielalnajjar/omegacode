@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs"
 import { realpath } from "node:fs/promises"
 import { homedir } from "node:os"
 import { isAbsolute, join, parse, resolve } from "node:path"
-import { emptyUsage, type AgentResult, type AgentSpec, type Effort, type Sandbox } from "../dsl/types.js"
+import { ANTIGRAVITY_ALLOW, emptyUsage, type AgentResult, type AgentSpec, type AntigravityAllow, type Effort, type Sandbox } from "../dsl/types.js"
 import {
   antigravityProfileEnv,
   AntigravityUsageCache,
@@ -17,7 +17,7 @@ import {
   type AntigravityUsageResult,
 } from "./antigravity-profiles.js"
 import { bashWriteOutsideCwd, withinCwd } from "./claude.js"
-import { readOnlyCommand, readsOnlyInside } from "./plain-command.js"
+import { readsOnlyInside } from "./plain-command.js"
 import { encodeNotification, encodeResult, type JsonRpcId } from "./codex-protocol.js"
 import { AgentError, AgentInterrupted, type Worker, type WorkerContext } from "./index.js"
 import { JsonRpcResponseError, JsonRpcStdioClient, StdioTransportError } from "./jsonrpc-stdio.js"
@@ -122,6 +122,7 @@ interface ResolvedSelection {
 
 interface ToolCallState {
   toolCallId: string
+  name?: string
   kind?: string
   title?: string
   status?: string
@@ -174,22 +175,34 @@ export class AntigravityAcpWorker implements Worker {
       }
     }
 
+    if (spec.antigravityReadRoots !== undefined && spec.sandbox !== "read-only") {
+      throw failure("unsupported_option", 'antigravityReadRoots requires sandbox: "read-only"')
+    }
+    if (spec.antigravityAllow !== undefined) {
+      if (spec.sandbox !== "read-only") {
+        throw failure("unsupported_option", 'antigravityAllow requires sandbox: "read-only"')
+      }
+      const badAllow = spec.antigravityAllow.find((value) => !(ANTIGRAVITY_ALLOW as readonly string[]).includes(value))
+      if (badAllow !== undefined) {
+        throw failure("unsupported_option", `antigravityAllow accepts ${ANTIGRAVITY_ALLOW.join(", ")}; got ${JSON.stringify(badAllow)}`)
+      }
+    }
     const cwd = await realpath(spec.cwd).catch(() => {
       throw failure("invalid_config", "Antigravity ACP could not resolve the working directory")
     })
-    const readRoots = spec.antigravityReadRoots && await Promise.all([spec.cwd, ...spec.antigravityReadRoots].map((root) =>
-      realpath(root).catch(() => {
-        throw failure("invalid_config", `Antigravity ACP could not resolve the read root ${root}`)
-      })))
-    if (readRoots && spec.sandbox !== "read-only") {
-      throw failure("unsupported_option", 'antigravityReadRoots requires sandbox: "read-only"')
-    }
+    const readRoots = spec.sandbox === "read-only"
+      ? await Promise.all([spec.cwd, ...(spec.antigravityReadRoots ?? [])].map((root) =>
+        realpath(root).catch(() => {
+          throw failure("invalid_config", `Antigravity ACP could not resolve the read root ${root}`)
+        })))
+      : undefined
+    const allow = new Set<AntigravityAllow>(spec.sandbox === "read-only" ? (spec.antigravityAllow ?? []) : [])
     if (ctx.signal.aborted) throw new AgentInterrupted()
 
     const controller = new AbortController()
     const abort = () => controller.abort()
     ctx.signal.addEventListener("abort", abort, { once: true })
-    const attempt = this.runWithProfiles(spec, requestedModel, cwd, readRoots, { ...ctx, signal: controller.signal })
+    const attempt = this.runWithProfiles(spec, requestedModel, cwd, readRoots, allow, { ...ctx, signal: controller.signal })
     this.active.set(controller, attempt)
     try {
       return await attempt
@@ -235,6 +248,7 @@ export class AntigravityAcpWorker implements Worker {
     requestedModel: string,
     cwd: string,
     readRoots: string[] | undefined,
+    allow: ReadonlySet<AntigravityAllow>,
     ctx: WorkerContext,
   ): Promise<AgentResult> {
     const bin = this.executable()
@@ -267,7 +281,7 @@ export class AntigravityAcpWorker implements Worker {
       }
 
       try {
-        return await this.runAttempt(spec, requestedModel, cwd, readRoots, home, bin, profile, geminiDir, ctx)
+        return await this.runAttempt(spec, requestedModel, cwd, readRoots, allow, home, bin, profile, geminiDir, ctx)
       } catch (err) {
         if (err instanceof NonFallbackError) {
           // The runtime must not replay the entire prompt either.
@@ -344,6 +358,7 @@ export class AntigravityAcpWorker implements Worker {
     requestedModel: string,
     cwd: string,
     readRoots: string[] | undefined,
+    allow: ReadonlySet<AntigravityAllow>,
     home: string,
     bin: string,
     profile: AgyProfile,
@@ -428,7 +443,7 @@ export class AntigravityAcpWorker implements Worker {
     // The hook that makes agy ask fails open, so a call that ran without asking ends the run.
     const checkApproved = (call: ToolCallState) => {
       if (readRoots && call.status === "completed" && !approvedCalls.has(call.toolCallId)) {
-        tripViolation(`Antigravity ran ${JSON.stringify(callName(call))} without asking, so antigravityReadRoots could not be enforced`)
+        tripViolation(`Antigravity ran ${JSON.stringify(callName(call))} without asking, so read-only path confinement could not be enforced`)
       }
     }
 
@@ -449,6 +464,7 @@ export class AntigravityAcpWorker implements Worker {
           spec.sandbox,
           cwd,
           readRoots,
+          allow,
           activeSession,
           openToolCalls,
           backgroundToolCalls,
@@ -497,6 +513,7 @@ export class AntigravityAcpWorker implements Worker {
             if (!callId || completedToolCalls.has(callId)) return
             const state: ToolCallState = {
               toolCallId: callId,
+              name: readString(update.name),
               kind: readString(update.kind),
               title: readString(update.title),
               status: readString(update.status),
@@ -665,7 +682,7 @@ export class AntigravityAcpWorker implements Worker {
         && asRecord(asRecord(asRecord(asRecord(init.agentCapabilities)?._meta)?.antigravity)?.systemPrompt)?.append === true
 
       const sessionParams: Record<string, unknown> = { cwd, mcpServers: [] }
-      const instructions = [spec.instructions, readRoots && readRootsRule(readRoots)].filter(Boolean).join("\n\n")
+      const instructions = [spec.instructions, readRoots && readRootsRule(readRoots, allow)].filter(Boolean).join("\n\n")
       if (supportsSystemPromptAppend && instructions) {
         sessionParams._meta = { antigravity: { systemPrompt: { append: instructions } } }
       }
@@ -713,12 +730,12 @@ export class AntigravityAcpWorker implements Worker {
           if (!readRoots || !refusedLast) break
           refusals += 1
           if (refusals > MAX_REFUSAL_CONTINUATIONS) {
-            throw failure("turn_incomplete", "Antigravity kept asking for calls that antigravityReadRoots refuses")
+            throw failure("turn_incomplete", "Antigravity kept asking for calls that read-only mode refuses")
           }
           refusedLast = false
           if (text.trim()) priorText = text
           text = ""
-          nextPrompt = `A call was refused. ${readRootsRule(readRoots)}\nContinue without the refused call and provide your complete final answer. If you could not read something the task needs, say so in the answer.`
+          nextPrompt = `A call was refused. ${readRootsRule(readRoots, allow)}\nContinue without the refused call and provide your complete final answer. If you could not read something the task needs, say so in the answer.`
           continue
         }
 
@@ -987,6 +1004,7 @@ export function evaluatePermissionDecision(
   toolCall: Record<string, unknown> | undefined,
   priorToolCall?: Record<string, unknown>,
   readRoots?: readonly string[],
+  allow?: ReadonlySet<AntigravityAllow>,
 ): "allow_once" | "reject_once" {
   if (sandbox === "danger-full-access") return "allow_once"
 
@@ -1002,15 +1020,23 @@ export function evaluatePermissionDecision(
   const locations = calls.flatMap((c) => (Array.isArray(c.locations) ? c.locations : []))
   const rawInputs = calls.map((c) => asRecord(c.rawInput)).filter((r): r is Record<string, unknown> => r !== undefined)
 
-  if (readRoots) {
+  if (sandbox === "read-only") {
+    const roots = readRoots ?? [cwd]
+    const allowGit = allow?.has("git") ?? false
+    const allowWeb = allow?.has("web") ?? false
     // A tool may drop "link/.." from a path before it opens it or let the system follow the link first: both must be inside.
     const insideFrom = (base: string) => (path: string) =>
       !/^[a-z][a-z0-9+.-]*:\/\//i.test(path)
-      && [resolve(base, path), followPath(base, path)].every((target) => readRoots.some((root) => withinCwd(root, target)))
+      && [resolve(base, path), followPath(base, path)].every((target) => roots.some((root) => withinCwd(root, target)))
     if (kind === "other") return calls.every((c) => c.title === "Run update_steps") ? "allow_once" : "reject_once"
     if (kind === "read" || kind === "search") {
       const paths = extractPaths(locations, rawInputs, READ_PATH_KEYS)
-      return paths !== null && paths.length > 0 && paths.every(insideFrom(cwd)) ? "allow_once" : "reject_once"
+      if (paths === null) return "reject_once"
+      if (paths.length > 0) return paths.every(insideFrom(cwd)) ? "allow_once" : "reject_once"
+      return kind === "search" && allowWeb && isWebSearchCall(calls, rawInputs) ? "allow_once" : "reject_once"
+    }
+    if (kind === "fetch") {
+      return allowWeb && isWebFetchCall(locations, rawInputs) ? "allow_once" : "reject_once"
     }
     if (kind === "execute") {
       const allowed = rawInputs.length > 0 && rawInputs.every((input) => {
@@ -1019,24 +1045,9 @@ export function evaluatePermissionDecision(
         const cmds = readCommands([input])
         return cmds !== undefined && (bases.length > 0 ? bases : [cwd]).every((base) =>
           base !== null && insideFrom(cwd)(base)
-          && cmds.every((cmd) => readsOnlyInside(cmd, insideFrom(followPath(cwd, base)))))
+          && cmds.every((cmd) => readsOnlyInside(cmd, insideFrom(followPath(cwd, base)), { allowGit })))
       })
       return allowed ? "allow_once" : "reject_once"
-    }
-    return "reject_once"
-  }
-
-  if (sandbox === "read-only") {
-    if (kind === "read" || kind === "search") {
-      const paths = extractPaths(locations, rawInputs, READ_PATH_KEYS)
-      return paths !== null && paths.length > 0 && paths.every((p) => withinCwd(cwd, p)) && rawInputsCwdAllowed(cwd, rawInputs)
-        ? "allow_once"
-        : "reject_once"
-    }
-    if (kind === "execute") {
-      const cmds = readCommands(rawInputs)
-      if (!cmds || !cmds.every((cmd) => readOnlyCommand(cmd)?.programs.every(([program]) => program!.text !== "cd"))) return "reject_once"
-      return rawInputsCwdAllowed(cwd, rawInputs) ? "allow_once" : "reject_once"
     }
     return "reject_once"
   }
@@ -1069,6 +1080,7 @@ function serverReply(
   sandbox: Sandbox,
   cwd: string,
   readRoots: readonly string[] | undefined,
+  allow: ReadonlySet<AntigravityAllow>,
   activeSession?: string,
   openToolCalls?: ReadonlyMap<string, ToolCallState>,
   backgroundToolCalls?: ReadonlyMap<string, ToolCallState>,
@@ -1079,13 +1091,13 @@ function serverReply(
     const callId = readString(rawCall?.toolCallId)
     const prior = callId ? (openToolCalls?.get(callId) ?? backgroundToolCalls?.get(callId)) : undefined
     const priorCall: Record<string, unknown> | undefined = prior
-      ? { kind: prior.kind, title: prior.title, rawInput: prior.rawInput, locations: prior.locations }
+      ? { name: prior.name, kind: prior.kind, title: prior.title, rawInput: prior.rawInput, locations: prior.locations }
       : undefined
     const primaryCall = rawCall ?? priorCall
     const secondaryCall = rawCall ? priorCall : undefined
     const options: unknown[] = Array.isArray(request?.options) ? request.options : []
     const active = activeSession !== undefined && request?.sessionId === activeSession
-    const wanted = active ? evaluatePermissionDecision(sandbox, cwd, primaryCall, secondaryCall, readRoots) : "reject_once"
+    const wanted = active ? evaluatePermissionDecision(sandbox, cwd, primaryCall, secondaryCall, readRoots, allow) : "reject_once"
     const option = options.map(asRecord).find((candidate) =>
       candidate?.kind === wanted && typeof candidate.optionId === "string",
     )
@@ -1301,11 +1313,44 @@ async function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Prom
   })
 }
 
-function readRootsRule(readRoots: string[]): string {
+function isWebSearchCall(calls: Record<string, unknown>[], rawInputs: Record<string, unknown>[]): boolean {
+  return rawInputs.length > 0
+    && rawInputs.every((input) => readString(input.query) !== undefined)
+    && calls.some((c) => c.name === "search_web" || (typeof c.title === "string" && c.title.endsWith(" on Web")))
+    && calls.every((c) => c.name === undefined || c.name === "search_web")
+}
+
+function isWebFetchCall(locations: unknown[], rawInputs: Record<string, unknown>[]): boolean {
+  const paths = extractPaths(locations, rawInputs, READ_PATH_KEYS)
+  if (paths === null || paths.length > 0) return false
+  const urls: string[] = []
+  for (const input of rawInputs) {
+    for (const key of ["Url", "url", "Uri", "uri"]) {
+      const value = input[key]
+      if (value === undefined) continue
+      if (typeof value !== "string" || !value.trim()) return false
+      urls.push(value.trim())
+    }
+  }
+  return urls.length > 0 && urls.every((url) => /^https?:\/\//i.test(url))
+}
+
+function readRootsRule(readRoots: string[], allow: ReadonlySet<AntigravityAllow>): string {
+  const git = allow.has("git")
+  const web = allow.has("web")
+  const shellAllowed = git
+    ? "ls, find, fd, rg, grep, cat, head, tail, wc, sort, uniq, cut, tr, or read-only git (without -C, --git-dir, --work-tree, --no-index or outside paths)"
+    : "ls, find, fd, rg, grep, cat, head, tail, wc, sort, uniq, cut or tr"
+  const shellBlocked = git
+    ? "redirection to files, unquoted wildcards, cd and following links do not"
+    : "redirection to files, unquoted wildcards, cd, git and following links do not"
+  const other = web
+    ? "Web search and HTTP(S) fetch are allowed; every other tool is refused, subagents included."
+    : "Every other tool is refused, web search and subagents included."
   return [
     "This run can read only these paths and what is below them:",
     ...new Set(readRoots.map((root) => `- ${root}`)),
-    "Read files with read_file. To list or search, run one of ls, find, fd, rg, grep, cat, head, tail, wc, sort, uniq, cut or tr with absolute paths, quoting every pattern. Pipes between them work; redirection to files, unquoted wildcards, cd, git and following links do not. Every other tool is refused, web search and subagents included.",
+    `Read files with read_file. To list or search, run one of ${shellAllowed} with paths inside those roots, quoting every pattern. Pipes between them work; ${shellBlocked}. ${other}`,
   ].join("\n")
 }
 
@@ -1367,6 +1412,7 @@ function offers(option: ConfigOption, value: string): boolean {
 function mergeToolCall(prev: ToolCallState, update: Record<string, unknown>): ToolCallState {
   return {
     toolCallId: prev.toolCallId,
+    name: readString(update.name) ?? prev.name,
     kind: readString(update.kind) ?? prev.kind,
     title: readString(update.title) ?? prev.title,
     status: readString(update.status) ?? prev.status,

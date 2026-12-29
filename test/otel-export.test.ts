@@ -115,6 +115,22 @@ test("projection derives identical trace and span ids across repeated exports", 
   assert.deepEqual(first.map(ids), second.map(ids))
 })
 
+test("root span is an error when an agent's latest result failed or was interrupted, not when it was skipped or later completed", () => {
+  const rootStatus = (runId: string, ...statuses: string[]) => {
+    const run = join(home, "runs", runId)
+    mkdirSync(run, { recursive: true })
+    const usage = { inputTokens: 0, outputTokens: 0, costUsd: 0 }
+    const entries = statuses.map((status) => ({ type: "result", key: "k1", index: 1, status, result: null, provider: "codex", durationMs: 1, usage }))
+    writeFileSync(join(run, "journal.jsonl"), entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n")
+    return projectRunToOtlp(runId).resourceSpans[0]!.scopeSpans[0]!.spans[0]!.status.code
+  }
+  assert.equal(rootStatus("wf_failed", "failed"), 2)
+  assert.equal(rootStatus("wf_interrupted", "interrupted"), 2)
+  assert.equal(rootStatus("wf_completed", "completed"), 0)
+  assert.equal(rootStatus("wf_skipped", "skipped"), 0)
+  assert.equal(rootStatus("wf_resumed", "failed", "completed"), 0)
+})
+
 test("otel-export command writes the OTLP JSON projection to stdout with --endpoint -", () => {
   const stdout = execFileSync(process.execPath, ["--import", "tsx", CLI_ENTRY, "otel-export", RUN_ID, "--endpoint", "-"], {
     env: { ...process.env, OMEGACODE_HOME: home },

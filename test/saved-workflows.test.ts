@@ -1466,3 +1466,235 @@ test("Crew lift before synthesis keeps a filled panel from an explicit fallback 
   assert.equal(resumed.status, "completed", resumed.error)
   assert.deepEqual(fresh, ["review: Codex", "review: Muse", "synthesize"])
 })
+
+describe("saved builtins disclose failed agents and capped results", () => {
+  type Handler = Parameters<typeof runBuiltinStubbed>[2]
+  const run = async (name: string, args: unknown, handler: Handler) => {
+    const { result, calls, logs } = await runBuiltinStubbed(name, args, handler)
+    return { result: result as any, calls, logs }
+  }
+  const crash = (): never => {
+    throw new Error("agent crash")
+  }
+  const bugs = (n: number, title = "bug") =>
+    Array.from({ length: n }, (_, i) => ({ file: "a.ts", title: `${title} ${i}`, why: "w", severity: "high" }))
+
+  test("code-review separates refuted, unverified and capped candidates from failed angles", async () => {
+    const review = (level: string, find: Handler) =>
+      run("code-review", { target: "HEAD", level }, (prompt, opts, i) => {
+        if (opts?.phase === "Review" || opts?.phase === "Sweep") return find(prompt, opts, i)
+        if (opts?.phase === "Verify") {
+          if (prompt.includes("crash")) crash()
+          return { verdict: prompt.includes("refute 0") ? "REFUTED" : "CONFIRMED", reason: "r" }
+        }
+        return "written report"
+      })
+
+    const partial = await review("high", (_prompt, opts) => {
+      if (opts?.label === "find: security") crash()
+      if (opts?.label !== "find: correctness") return { findings: [] }
+      return { findings: [...bugs(1, "refute"), ...bugs(1, "crash"), ...bugs(8)] }
+    })
+    assert.deepEqual(partial.result.failedAngles, ["security"])
+    const { anglesCompleted, anglesTotal, totalCandidates, droppedCandidates, refutedCount, unverifiedCount } = partial.result
+    assert.deepEqual(
+      { anglesCompleted, anglesTotal, totalCandidates, droppedCandidates, refutedCount, unverifiedCount },
+      { anglesCompleted: 3, anglesTotal: 4, totalCandidates: 8, droppedCandidates: 2, refutedCount: 1, unverifiedCount: 1 },
+    )
+    assert.equal(partial.result.findings.length, 6)
+    assert.match(
+      partial.result.report,
+      /^Coverage caveats: failed angles \(1\/4\): security; 1 candidate\(s\) unverified .*; 2 candidate\(s\) dropped .*\n\nwritten report$/,
+    )
+
+    const unverified = await review("high", (_prompt, opts) => ({ findings: opts?.label === "find: correctness" ? bugs(1, "crash") : [] }))
+    assert.deepEqual(unverified.result.findings, [])
+    assert.match(unverified.result.report, /^Coverage caveats: 1 candidate\(s\) unverified/)
+
+    const sweep = await review("xhigh", (_prompt, opts) => ({
+      findings: opts?.phase === "Sweep" ? [...bugs(1, "crash"), ...bugs(1, "refute"), ...bugs(10)] : [],
+    }))
+    assert.equal(sweep.result.totalCandidates, 10)
+    assert.equal(sweep.result.droppedCandidates, 2)
+    assert.equal(sweep.result.refutedCount, 1)
+    assert.equal(sweep.result.unverifiedCount, 1)
+    assert.equal(sweep.result.findings.length, 8)
+
+    const capped = await review("high", () => ({ findings: bugs(3) }))
+    assert.equal(capped.result.truncatedFindings, 2)
+    assert.match(capped.result.report, /2 surviving finding\(s\) omitted by report cap \(10\)/)
+
+    const clean = await review("high", () => ({ findings: bugs(1) }))
+    assert.equal(clean.result.report, "written report")
+    await assert.rejects(review("high", crash), /all 4 finder angle\(s\) failed/)
+  })
+
+  test("deep-research reports failed searches, fetches, votes and caps, and fails when a whole stage fails", async () => {
+    type Fail = { search?: (label: string) => boolean; fetch?: (prompt: string) => boolean; vote?: (label: string, i: number) => boolean }
+    const research = (fail: Fail, refuted = false, perSearch = 1, claimsPerSource = 1) => {
+      let votes = 0
+      return run("deep-research", "q", (prompt, opts) => {
+        const label = opts?.label ?? ""
+        const props = Object.keys((opts?.schema as any)?.properties ?? {})
+        if (props.includes("directives")) return { directives: ["d1", "d2", "d3", "d4", "d5"] }
+        if (props.includes("sources")) {
+          if (fail.search?.(label)) crash()
+          const n = label.match(/search (\d)/)![1]
+          return { sources: Array.from({ length: perSearch }, (_, i) => ({ url: `https://s${n}.test/${i}`, title: "t", relevance: 3 })) }
+        }
+        if (props.includes("claims")) {
+          if (fail.fetch?.(prompt)) crash()
+          return { claims: Array.from({ length: claimsPerSource }, (_, i) => ({ claim: `c${i}`, quote: "quote", evidence: "e" })) }
+        }
+        if (props.includes("refuted")) {
+          if (fail.vote?.(label, votes++)) crash()
+          return { refuted, reason: "r" }
+        }
+        return "written report"
+      })
+    }
+
+    const clean = await research({})
+    assert.equal(clean.result, "written report")
+
+    const partial = await research({ search: (l) => l.startsWith("search 1"), fetch: (p) => p.includes("s2.test"), vote: (_l, i) => i === 0 })
+    assert.equal(
+      partial.result,
+      "written report\n\nCoverage caveats:\n- 1/5 search directive(s) failed\n- 1/4 source fetch(es) failed\n" +
+        "- 1 verification vote(s) errored and counted as refutes",
+    )
+
+    const capped = await research({}, false, 4, 2)
+    assert.match(capped.result, /- 5 lower-relevance source\(s\) dropped by MAX_FETCH \(15\)\n- 5 extracted claim\(s\) not verified/)
+
+    const refutedAll = await research({ search: (l) => l.startsWith("search 1") }, true)
+    assert.match(refutedAll.result, /do not treat this as a clean negative result/)
+    assert.match((await research({}, true)).result, /available sourcing was too weak/)
+
+    await assert.rejects(research({ search: () => true }), /all 5 search agent\(s\) failed/)
+    await assert.rejects(research({ fetch: () => true }), /all 5 source fetch agent\(s\) failed/)
+    await assert.rejects(research({ vote: () => true }), /all verification agents failed/)
+  })
+
+  test("bake-off never treats one judge as unanimous or a missing contender as judged", async () => {
+    const bake = (failing: string[], winners: Record<string, string> = {}) =>
+      run("bake-off", "task", (_prompt, opts) => {
+        const label = opts?.label ?? ""
+        if (failing.includes(label)) crash()
+        if (opts?.phase === "Implement") return { approach: "a", tested: "t" }
+        if (opts?.phase === "Judge") return { winner: winners[label] ?? "A", scoreA: 9, scoreB: 5, reasoning: "r" }
+        return "written report"
+      })
+    const labels = (await bake([])).calls.map((c) => c.opts!.label!)
+    const [firstImpl] = labels.filter((l) => l.startsWith("implement: "))
+    const judges = labels.filter((l) => l.startsWith("judge: "))
+    assert.equal(judges.length, 2)
+    const name = (label: string) => label.split(": ")[1]!
+
+    const full = await bake([])
+    assert.equal(full.result.report, "written report")
+    assert.equal(full.result.defaultWin, false)
+    assert.equal(full.calls.length, 5)
+
+    const oneJudge = await bake([judges[0]!])
+    assert.equal(oneJudge.calls.length, 6, "a tie-break ran")
+    assert.deepEqual(oneJudge.result.failedJudges, [name(judges[0]!)])
+    assert.equal(oneJudge.result.report, `Failed judge(s): ${name(judges[0]!)}.\n\nwritten report`)
+
+    const byDefault = await bake([firstImpl!])
+    assert.equal(byDefault.result.defaultWin, true)
+    assert.deepEqual(byDefault.result.failedContenders, [name(firstImpl!)])
+    assert.match(byDefault.result.report, /^Failed contender\(s\): .*no competing branch was produced/)
+    assert.doesNotMatch(byDefault.calls.at(-1)!.prompt, /grafting/)
+
+    await assert.rejects(bake(judges), /all judges failed .* preserved on bake-off\/\S+-a and bake-off\/\S+-b/)
+  })
+
+  test("second-opinion keeps a failed side's initial answer and names it", async () => {
+    const ask = (failing: (label: string) => boolean) =>
+      run("second-opinion", "q", (_prompt, opts) => {
+        const label = opts?.label ?? ""
+        if (failing(label)) crash()
+        if (opts?.phase === "Ask") return { answer: `initial ${label}`, keyPoints: ["k"] }
+        if (opts?.phase === "Compare") return { agree: false, disagreements: ["d"] }
+        if (opts?.phase === "Escalate") return { answer: "reconsidered", changed: false }
+        return { answer: "final", resolution: "adjudicated", unresolved: ["open point"] }
+      })
+
+    const single = await ask((l) => l === "ask: Codex")
+    assert.deepEqual(single.result.failedProviders, ["Codex"])
+
+    const partial = await ask((l) => l === "reconsider: Codex")
+    assert.deepEqual(partial.result.failedEscalations, ["Codex"])
+    assert.deepEqual(partial.result.unresolved, ["Codex failed to reconsider; only its initial answer was weighed", "open point"])
+    assert.match(partial.calls.at(-1)!.prompt, /Codex \(escalation failed — initial answer only\):\ninitial ask: Codex/)
+
+    assert.deepEqual((await ask(() => false)).result.unresolved, ["open point"])
+    await assert.rejects(ask((l) => l.startsWith("reconsider: ")), /all providers failed during escalation/)
+  })
+
+  test("multi-provider-review names a failed reviewer and counts capped findings", async () => {
+    const review = (failing: string | null, count: number) =>
+      run("multi-provider-review", { target: "HEAD" }, (_prompt, opts) => {
+        if (opts?.label === failing) crash()
+        if (opts?.phase === "Review") return { assessment: "ok", findings: bugs(count) }
+        return { report: "written report", findings: [] }
+      })
+    const partial = await review("review: Codex", 17)
+    assert.deepEqual(partial.result.failedReviewers, ["Codex"])
+    assert.equal(partial.result.droppedFindings, 2)
+    assert.match(
+      partial.result.report,
+      /^Coverage caveats: Reviewer\(s\) failed: Codex — only 1\/2 .* 2 finding\(s\) were omitted .*\n\nwritten report$/,
+    )
+    assert.equal((await review(null, 15)).result.report, "written report")
+  })
+
+  test("premise-check reports an incomplete explicit or default panel", async () => {
+    const check = (args: object, failing: string[]) =>
+      run("premise-check", { plan: "p", ...args }, (_prompt, opts) => {
+        const empty = { challengedPremises: [], missingConstraints: [], alternatives: [] }
+        if (opts?.phase !== "Challenge") return { verdict: "sound", report: "written report", ...empty }
+        if (failing.includes(opts.provider!)) crash()
+        return { verdict: "sound", summary: "s", ...empty }
+      })
+    const challengers = [{ provider: "codex", name: "One" }, { provider: "claude-code", name: "Two" }, { provider: "acp-antigravity", name: "Three" }]
+
+    const explicit = await check({ challengers }, ["codex"])
+    assert.equal(explicit.result.requestedCount, 3)
+    assert.deepEqual(explicit.result.failedChallengers, ["One"])
+    assert.equal(
+      explicit.result.report,
+      "Challenger(s) failed: One. Incomplete panel: 2 of 3 requested challenger(s) completed.\n\nwritten report",
+    )
+
+    const short = await check({ count: 2 }, ["codex", "claude-code"])
+    assert.equal(short.result.requestedCount, 2)
+    assert.match(short.result.report, /Incomplete panel: 1 of 2 requested challenger\(s\) completed\./)
+
+    assert.equal((await check({ challengers }, [])).result.report, "written report")
+  })
+
+  test("cross-family-review counts capped findings and never lets the cap hide a blocking one", async () => {
+    const finding = (title: string, severity: string, origin: string) => ({ file: "a.ts", title, why: "w", severity, origin, baseEvidence: "b" })
+    const found = [finding("old", "critical", "pre-existing"), finding("nit", "low", "introduced"), finding("blocker", "high", "introduced")]
+    const review = (count: number, maxFindings: number) =>
+      run("cross-family-review", { target: "HEAD~1..HEAD", count, maxFindings }, (_prompt, opts) =>
+        opts?.phase === "Review"
+          ? { ...READ, verdict: "comment", assessment: "a", findings: found }
+          : { verdict: "comment", report: "written report", findings: [] },
+      )
+    const single = await review(1, 1)
+    assert.equal(single.result.verdict, "needs-changes")
+    assert.deepEqual(single.result.findings.map((f: { title: string }) => f.title), ["blocker"])
+    assert.equal(single.result.droppedFindings, 2)
+    assert.match(single.result.report, /2 additional finding\(s\) were omitted by the per-reviewer cap \(1\)\.$/)
+
+    const panel = await review(2, 2)
+    assert.equal(panel.result.droppedFindings, 2)
+    assert.deepEqual(panel.result.reviewers.map((r: { droppedFindings: number }) => r.droppedFindings), [1, 1])
+    assert.match(panel.result.report, /^written report\n\nNote: 2 additional finding/)
+
+    assert.equal("droppedFindings" in (await review(1, 3)).result, false)
+  })
+})

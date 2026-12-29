@@ -111,6 +111,9 @@ export function projectRunToOtlp(runId: string): OtlpTraces {
     runStartMs,
     ...childSpans.map((span) => Number(BigInt(span.endTimeUnixNano) / 1_000_000n)),
   )
+  const hasFailedAgent = [...results.values()].some(
+    (result) => result.status === "failed" || result.status === "interrupted",
+  )
   const rootSpan: OtlpSpan = {
     traceId,
     spanId: rootSpanId,
@@ -119,7 +122,7 @@ export function projectRunToOtlp(runId: string): OtlpTraces {
     startTimeUnixNano: unixNanos(runStartMs),
     endTimeUnixNano: unixNanos(runEndMs),
     attributes: [],
-    status: { code: STATUS_UNSET },
+    status: { code: hasFailedAgent ? STATUS_ERROR : STATUS_UNSET },
   }
 
   return {

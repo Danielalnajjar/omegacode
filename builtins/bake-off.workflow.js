@@ -65,34 +65,36 @@ const JUDGE_SCHEMA = {
 phase("Implement")
 log(`bake-off: ${task}`)
 
-const built = (
-  await parallel(
-    slots.map((s) => () =>
-      agent(
-        `Implement the following task in this repository, completely:\n\n${task}\n\n` +
-          `Match the existing code style and conventions. Run the project's relevant tests or build ` +
-          `if available and make them pass. COMMIT all of your work to the current branch with clear ` +
-          `messages — uncommitted changes will not be judged. Do not push.\n\n` +
-          `When done, summarize your approach and exactly what you verified (tests run, manual checks).`,
-        { provider: s.provider, model: s.model, label: `implement: ${s.name}`, phase: "Implement", worktree: s.branch, schema: IMPL_SCHEMA },
-      ).then((r) => ({ ...s, approach: r.approach, tested: r.tested })),
-    ),
-  )
-).filter(Boolean)
+const rawBuilt = await parallel(
+  slots.map((s) => () =>
+    agent(
+      `Implement the following task in this repository, completely:\n\n${task}\n\n` +
+        `Match the existing code style and conventions. Run the project's relevant tests or build ` +
+        `if available and make them pass. COMMIT all of your work to the current branch with clear ` +
+        `messages — uncommitted changes will not be judged. Do not push.\n\n` +
+        `When done, summarize your approach and exactly what you verified (tests run, manual checks).`,
+      { provider: s.provider, model: s.model, label: `implement: ${s.name}`, phase: "Implement", worktree: s.branch, schema: IMPL_SCHEMA },
+    ).then((r) => ({ ...s, approach: r.approach, tested: r.tested })),
+  ),
+)
+
+const failedContenders = slots.filter((_, i) => !rawBuilt[i]).map((s) => s.name)
+const built = rawBuilt.filter(Boolean)
 
 if (built.length === 0) throw new Error("both implementations failed — nothing to judge")
 
 // ---------------------------------------------------------------------------
 // Judge — one judge per provider scores both diffs blind. Agreement on a
-// non-tie winner decides it; a split or all-tie goes to a tie-break judge
-// who also sees the first judges' reasoning.
+// non-tie winner decides it; a split, all-tie, or partial judge failure goes
+// to a tie-break judge who also sees the completed judge(s)' reasoning.
 // ---------------------------------------------------------------------------
 let verdicts = []
+let failedJudges = []
 let winnerSlot = null
 
 if (built.length === 1) {
   winnerSlot = built[0].slot
-  log(`only ${built[0].name} finished — wins by default`)
+  log(`only ${built[0].name} finished (${failedContenders.join(", ")} failed) — wins by default`)
 } else {
   phase("Judge")
   const [a, b] = built[0].slot === "A" ? built : [built[1], built[0]]
@@ -106,25 +108,36 @@ if (built.length === 1) {
     `completeness against the task, code quality, and test coverage, then pick a winner — "tie" ` +
     `only when they are genuinely inseparable. Be specific about what decided it.`
 
-  verdicts = (
-    await parallel(
-      CONTENDERS.map((j) => () =>
-        agent(judgePrompt, { provider: j.provider, model: j.model, label: `judge: ${j.name}`, phase: "Judge", schema: JUDGE_SCHEMA }).then(
-          (v) => ({ judge: j.name, ...v }),
-        ),
+  const rawVerdicts = await parallel(
+    CONTENDERS.map((j) => () =>
+      agent(judgePrompt, { provider: j.provider, model: j.model, label: `judge: ${j.name}`, phase: "Judge", schema: JUDGE_SCHEMA }).then(
+        (v) => ({ judge: j.name, ...v }),
       ),
-    )
-  ).filter(Boolean)
+    ),
+  )
+
+  failedJudges = CONTENDERS.filter((_, i) => !rawVerdicts[i]).map((j) => j.name)
+  verdicts = rawVerdicts.filter(Boolean)
+  if (failedJudges.length > 0) {
+    log(`warning: judge(s) failed: ${failedJudges.join(", ")}`)
+  }
 
   const calls = verdicts.map((v) => v.winner).filter((w) => w !== "tie")
-  if (verdicts.length > 0 && calls.length > 0 && new Set(calls).size === 1) {
+  if (verdicts.length === 0) {
+    throw new Error(`bake-off: all judges failed (${failedJudges.join(", ")}) — cannot determine a verdict; both implementations are preserved on ${built.map((c) => c.branch).join(" and ")}`)
+  } else if (verdicts.length === CONTENDERS.length && calls.length === CONTENDERS.length && new Set(calls).size === 1) {
     winnerSlot = calls[0]
-  } else if (verdicts.length === 0) {
-    log("both judges failed — reporting without a verdict")
   } else {
-    log(`judges split (${verdicts.map((v) => `${v.judge}: ${v.winner}`).join(", ")}) — tie-break`)
+    const reason =
+      failedJudges.length > 0
+        ? `only ${verdicts.map((v) => `${v.judge}: ${v.winner}`).join(", ")} completed (${failedJudges.join(", ")} failed)`
+        : `judges split (${verdicts.map((v) => `${v.judge}: ${v.winner}`).join(", ")})`
+    log(`${reason} — tie-break`)
     const tiebreak = await agent(
-      `${judgePrompt}\n\nTwo judges already scored these and could not agree:\n` +
+      `${judgePrompt}\n\n` +
+        (failedJudges.length > 0
+          ? `One judge (${failedJudges.join(", ")}) failed; only the following judge score was recorded:\n`
+          : `Two judges already scored these and could not agree:\n`) +
         `${JSON.stringify(verdicts.map((v) => ({ winner: v.winner, scoreA: v.scoreA, scoreB: v.scoreB, reasoning: v.reasoning })), null, 2)}\n\n` +
         `You are the tie-break. Weigh their reasoning against the actual diffs and make the final ` +
         `call — "tie" only as a last resort.`,
@@ -141,25 +154,40 @@ if (built.length === 1) {
 phase("Report")
 
 const winner = winnerSlot ? built.find((c) => c.slot === winnerSlot) : null
-log(winner ? `winner: ${winner.name} (${winner.branch})` : "verdict: tie")
+const defaultWin = failedContenders.length > 0
+log(winner ? `winner: ${winner.name} (${winner.branch})${defaultWin ? " [default win]" : ""}` : "verdict: tie")
+
+const failureNote = [
+  failedContenders.length > 0 ? `Failed contender(s): ${failedContenders.join(", ")} (no competing branch was produced).` : "",
+  failedJudges.length > 0 ? `Failed judge(s): ${failedJudges.join(", ")}.` : "",
+]
+  .filter(Boolean)
+  .join(" ")
 
 const report = await agent(
   `Write the closing report for an implementation bake-off.\n\n` +
     `Task:\n${task}\n\n` +
-    `Contenders (the judges saw only the A/B labels):\n` +
+    `Completed contenders (the judges saw only the A/B labels):\n` +
     `${JSON.stringify(built.map((c) => ({ slot: c.slot, provider: c.name, branch: c.branch, approach: c.approach, tested: c.tested })), null, 2)}\n\n` +
+    `${failureNote ? `This notice is placed above your report; do not repeat it: ${failureNote}\n\n` : ""}` +
     `Judge verdicts:\n${JSON.stringify(verdicts, null, 2)}\n\n` +
-    `Verdict: ${winner ? `${winner.name} (slot ${winner.slot}) won` : "tie / no verdict"}.\n\n` +
-    `Cover: the verdict and the decisive reasons; concrete strengths of the winner; anything in the ` +
-    `other implementation worth grafting — read its diff (git diff HEAD...<branch>) and name ` +
-    `specific files or ideas; and exact next steps (git commands to inspect each branch, merge the ` +
-    `winner, cherry-pick grafts). Both worktree branches are preserved.`,
+    `Verdict: ${winner ? `${winner.name} (slot ${winner.slot}) won${defaultWin ? " by default" : ""}` : "tie"}.\n\n` +
+    (defaultWin
+      ? `Cover: clearly state that ${failedContenders.join(", ")} failed so ${winner.name} won by default without head-to-head judging; summarize ${winner.name}'s implementation and verification; and give exact git commands to inspect and merge its preserved branch.`
+      : `Cover: the verdict and the decisive reasons (noting any judge failures if applicable); concrete strengths of the winner; anything in the ` +
+        `other implementation worth grafting — read its diff (git diff HEAD...<branch>) and name ` +
+        `specific files or ideas; and exact next steps (git commands to inspect each branch, merge the ` +
+        `winner, cherry-pick grafts). Both worktree branches are preserved.`),
   { label: "report", phase: "Report" },
 )
 
 return {
   winner: winner ? winner.name : "tie",
+  defaultWin,
   branches: Object.fromEntries(built.map((c) => [c.name, c.branch])),
+  failedContenders,
+  failedJudges,
   judges: verdicts,
-  report,
+  // Prepended in code: disclosure must not depend on the report writer.
+  report: failureNote ? `${failureNote}\n\n${report}` : report,
 }

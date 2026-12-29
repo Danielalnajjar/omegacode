@@ -1508,13 +1508,14 @@ export class CodexWorker implements Worker {
         // all live turns if no threadId is carried). (H2)
         const message = readErrorNotificationMessage(params)
         const notificationCode = readErrorNotificationCode(params)
-        const usageLimitExceeded = notificationCode === "usageLimitExceeded"
+        // A usage limit or a cyber-policy block refuses the same prompt again, so a retry only repeats it.
+        const terminal = notificationCode === "usageLimitExceeded" || notificationCode === "cyberPolicy"
         const transportError = notificationCode === "httpConnectionFailed" || isCodexStreamConnectionError(notificationCode)
         const err = new AgentError({
           provider: PROVIDER,
-          code: usageLimitExceeded || transportError ? notificationCode : "codex_error",
+          code: terminal || transportError ? notificationCode : "codex_error",
           message,
-          retryable: !usageLimitExceeded,
+          retryable: !terminal,
         })
         if (threadId !== undefined) {
           this.settleReject(threadId, err)

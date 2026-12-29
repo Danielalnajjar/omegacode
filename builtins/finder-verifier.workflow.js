@@ -247,9 +247,18 @@ const angleResults = await pipeline(
 const completedAngles = angleResults.filter(Boolean)
 if (completedAngles.length === 0) throw new Error("all finder agents failed — nothing to verify or report")
 
-if (completedAngles.length < angles.length) {
-  log(`warning: ${angles.length - completedAngles.length} angle(s) failed during Find/Verify`)
+const failedAngles = angles.filter((_, idx) => !angleResults[idx])
+if (failedAngles.length > 0) {
+  log(`warning: ${failedAngles.length} angle(s) failed during Find/Verify: ${failedAngles.join("; ")}`)
 }
+const partialFields = failedAngles.length > 0 ? { completedAngles: completedAngles.length, failedAngles } : {}
+// Prepended in code: whether a reader sees missing coverage must not depend on the report writer.
+const coverageNotice =
+  failedAngles.length > 0
+    ? `Incomplete coverage: ${completedAngles.length}/${angles.length} review angles completed. These angles did not ` +
+      `finish, so nothing was checked or ruled out for them (separate from unverified candidates, whose verifier failed):\n` +
+      `${failedAngles.map((angle) => `- ${angle}`).join("\n")}\n\n`
+    : ""
 
 phase("Verify")
 const totalCandidates = completedAngles.reduce((sum, a) => sum + a.candidateCount, 0)
@@ -276,11 +285,12 @@ if (findings.length === 0) {
   return {
     target,
     angles: angles.length,
+    ...partialFields,
     totalCandidates,
     refutedCount,
     unverifiedCount,
     findings: [],
-    report: `Checked ${target} across ${completedAngles.length}/${angles.length} angles: ${totalCandidates} candidate(s), ${refutedCount} refuted, ${unverifiedCount} unverified, 0 surviving findings.`,
+    report: `${coverageNotice}Checked ${target} across ${completedAngles.length}/${angles.length} angles: ${totalCandidates} candidate(s), ${refutedCount} refuted, ${unverifiedCount} unverified, 0 surviving findings.`,
   }
 }
 
@@ -290,6 +300,9 @@ const report = await agent(
     `and ${findings.length} survived (${ranked.length} total before the ${maxReport} cap).\n` +
     `Open with a 2-3 sentence assessment, then list deduplicated findings preserving CONFIRMED before ` +
     `PLAUSIBLE and severity order (severity, verdict, file:line, issue, fix direction in one sentence).\n\n` +
+    (coverageNotice
+      ? `This notice is placed above your report; do not repeat it, and do not imply those angles were covered:\n${coverageNotice}`
+      : "") +
     `Surviving findings (JSON):\n${JSON.stringify(findings, null, 2)}`,
   {
     ...synthSpec,
@@ -302,9 +315,10 @@ const report = await agent(
 return {
   target,
   angles: angles.length,
+  ...partialFields,
   totalCandidates,
   refutedCount,
   unverifiedCount,
   findings,
-  report,
+  report: `${coverageNotice}${report}`,
 }

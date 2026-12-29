@@ -1204,6 +1204,69 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
     )
   })
 
+  test("finder-verifier names every unfinished angle in partial runs, with or without findings, and leaves full runs unchanged", async () => {
+    const run = (failing: string[], findings: unknown[]) =>
+      runBuiltinStubbed(
+        "finder-verifier",
+        { target: "HEAD~1..HEAD", angles: ["correctness — logic", "security — injection", "tests — coverage"] },
+        (prompt, opts) => {
+          if (opts?.phase === "Find") {
+            if (failing.some((angle) => prompt.includes(angle))) throw new Error("finder crash")
+            return { findings: prompt.includes("correctness — logic") ? findings : [] }
+          }
+          if (opts?.phase === "Verify") {
+            if (prompt.includes("unchecked")) throw new Error("verifier timeout")
+            return { verdict: "CONFIRMED", reason: "verified" }
+          }
+          return "final report"
+        },
+      )
+    const bug = { file: "a.ts", title: "f1", why: "w1", severity: "high" }
+    const unchecked = { file: "b.ts", title: "unchecked", why: "w2", severity: "low" }
+    const failed = ["security — injection", "tests — coverage"]
+    const notice =
+      "Incomplete coverage: 1/3 review angles completed. These angles did not finish, so nothing was checked " +
+      "or ruled out for them (separate from unverified candidates, whose verifier failed):\n" +
+      "- security — injection\n- tests — coverage"
+    const confirmed = { ...bug, angle: "correctness", verdict: "CONFIRMED", verdictReason: "verified" }
+    const base = { target: "HEAD~1..HEAD", angles: 3, refutedCount: 0 }
+
+    const withFindings = await run(failed, [bug, unchecked])
+    assert.deepEqual(withFindings.result, {
+      ...base,
+      completedAngles: 1,
+      failedAngles: failed,
+      totalCandidates: 2,
+      unverifiedCount: 1,
+      findings: [confirmed],
+      report: `${notice}\n\nfinal report`,
+    })
+    assert.ok(withFindings.calls.at(-1)!.prompt.includes(notice))
+
+    const noFindings = await run(failed, [])
+    assert.deepEqual(noFindings.result, {
+      ...base,
+      completedAngles: 1,
+      failedAngles: failed,
+      totalCandidates: 0,
+      unverifiedCount: 0,
+      findings: [],
+      report: `${notice}\n\nChecked HEAD~1..HEAD across 1/3 angles: 0 candidate(s), 0 refuted, 0 unverified, 0 surviving findings.`,
+    })
+
+    const full = await run([], [bug])
+    assert.deepEqual(full.result, { ...base, totalCandidates: 1, unverifiedCount: 0, findings: [confirmed], report: "final report" })
+    assert.ok(!full.calls.at(-1)!.prompt.includes("Incomplete coverage"))
+    const fullEmpty = await run([], [])
+    assert.deepEqual(fullEmpty.result, {
+      ...base,
+      totalCandidates: 0,
+      unverifiedCount: 0,
+      findings: [],
+      report: "Checked HEAD~1..HEAD across 3/3 angles: 0 candidate(s), 0 refuted, 0 unverified, 0 surviving findings.",
+    })
+  })
+
   test("fanout-audit surfaces partial failures in failedItems, warns on ignored claudeProfile, and throws when all workers fail", async () => {
     const partial = await runBuiltinStubbed(
       "fanout-audit",

@@ -96,6 +96,14 @@ const searches = await parallel(
   ),
 )
 
+const failedSearches = scope.directives.filter((_, i) => !searches[i])
+if (failedSearches.length === scope.directives.length) {
+  throw new Error(`deep-research: all ${scope.directives.length} search agent(s) failed — cannot produce research report`)
+}
+if (failedSearches.length > 0) {
+  log(`warning: ${failedSearches.length}/${scope.directives.length} search agent(s) failed`)
+}
+
 // Dedup by URL (highest relevance wins), rank, keep the top MAX_FETCH.
 const byUrl = new Map()
 for (const s of searches.filter(Boolean).flatMap((r) => r.sources || [])) {
@@ -105,7 +113,8 @@ for (const s of searches.filter(Boolean).flatMap((r) => r.sources || [])) {
 }
 const ranked = [...byUrl.values()].sort((a, b) => b.relevance - a.relevance)
 const sources = ranked.slice(0, MAX_FETCH)
-if (ranked.length > sources.length) log(`dropping ${ranked.length - sources.length} lower-relevance sources (cap ${MAX_FETCH})`)
+const droppedSources = ranked.length - sources.length
+if (droppedSources > 0) log(`dropping ${droppedSources} lower-relevance sources (cap ${MAX_FETCH})`)
 log(`${sources.length} unique sources to read`)
 
 // ---------------------------------------------------------------------------
@@ -142,9 +151,18 @@ const fetched = await parallel(
   ),
 )
 
+const failedFetches = sources.filter((_, i) => !fetched[i]).map((s) => s.url)
+if (sources.length > 0 && failedFetches.length === sources.length) {
+  throw new Error(`deep-research: all ${sources.length} source fetch agent(s) failed — cannot extract claims`)
+}
+if (failedFetches.length > 0) {
+  log(`warning: ${failedFetches.length}/${sources.length} source fetch agent(s) failed`)
+}
+
 const allClaims = fetched.filter(Boolean).flat()
 const claims = allClaims.slice(0, MAX_VERIFY_CLAIMS)
-if (allClaims.length > claims.length) log(`verifying first ${MAX_VERIFY_CLAIMS} of ${allClaims.length} claims (cap)`)
+const droppedClaims = allClaims.length - claims.length
+if (droppedClaims > 0) log(`verifying first ${MAX_VERIFY_CLAIMS} of ${allClaims.length} claims (${droppedClaims} dropped by cap)`)
 log(`${claims.length} claims to verify`)
 
 // ---------------------------------------------------------------------------
@@ -183,14 +201,51 @@ const verified = await pipeline(claims, (claim) =>
   ).then((votes) => {
     const cast = votes.filter(Boolean)
     const refutes = cast.filter((v) => v.refuted).length
+    const voteErrors = VOTES_PER_CLAIM - cast.length
     // A skipped/errored vote counts as a refute: a claim must EARN its place in the report.
-    const killed = refutes + (VOTES_PER_CLAIM - cast.length) >= REFUTATIONS_REQUIRED
-    return killed ? null : { ...claim, refutes, votes: VOTES_PER_CLAIM }
+    const killed = refutes + voteErrors >= REFUTATIONS_REQUIRED
+    return {
+      survived: !killed,
+      castVotes: cast.length,
+      voteErrors,
+      entry: killed ? null : { ...claim, refutes, votes: VOTES_PER_CLAIM },
+    }
   }),
 )
 
-const survivors = verified.filter(Boolean)
+const completedVerifications = verified.filter(Boolean)
+const totalCastVotes = completedVerifications.reduce((sum, r) => sum + r.castVotes, 0)
+const totalVoteErrors =
+  completedVerifications.reduce((sum, r) => sum + r.voteErrors, 0) +
+  (claims.length - completedVerifications.length) * VOTES_PER_CLAIM
+if (claims.length > 0 && totalCastVotes === 0) {
+  throw new Error(`deep-research: all verification agents failed across ${claims.length} claim(s) — cannot verify claims`)
+}
+if (totalVoteErrors > 0) {
+  log(`warning: ${totalVoteErrors} verification vote(s) failed (counted as refutes by policy)`)
+}
+
+const survivors = completedVerifications.filter((r) => r.survived).map((r) => r.entry)
 log(`${survivors.length} of ${claims.length} claims survived the panel`)
+
+const coverageCaveats = []
+if (failedSearches.length > 0) {
+  coverageCaveats.push(`${failedSearches.length}/${scope.directives.length} search directive(s) failed`)
+}
+if (droppedSources > 0) {
+  coverageCaveats.push(`${droppedSources} lower-relevance source(s) dropped by MAX_FETCH (${MAX_FETCH})`)
+}
+if (failedFetches.length > 0) {
+  coverageCaveats.push(`${failedFetches.length}/${sources.length} source fetch(es) failed`)
+}
+if (droppedClaims > 0) {
+  coverageCaveats.push(`${droppedClaims} extracted claim(s) not verified due to MAX_VERIFY_CLAIMS (${MAX_VERIFY_CLAIMS})`)
+}
+if (totalVoteErrors > 0) {
+  coverageCaveats.push(`${totalVoteErrors} verification vote(s) errored and counted as refutes`)
+}
+const coverageSection =
+  coverageCaveats.length > 0 ? `\n\nCoverage caveats:\n${coverageCaveats.map((c) => `- ${c}`).join("\n")}` : ""
 
 // ---------------------------------------------------------------------------
 // Synthesize — a cited report from the surviving claims only.
@@ -201,16 +256,22 @@ if (survivors.length === 0) {
   return (
     `# Research report: ${question}\n\n` +
     `No claims survived adversarial verification (${claims.length} candidates, ${VOTES_PER_CLAIM}-vote panel, ` +
-    `${REFUTATIONS_REQUIRED} refutes to kill). The available sourcing was too weak to answer confidently.`
+    `${REFUTATIONS_REQUIRED} refutes to kill).` +
+    (coverageCaveats.length > 0
+      ? ` Coverage was incomplete — do not treat this as a clean negative result.${coverageSection}`
+      : ` The available sourcing was too weak to answer confidently.`)
   )
 }
 
-return await agent(
+const report = await agent(
   `Write a well-structured research report answering:\n\n${question}\n\n` +
     `Use ONLY the verified claims below — every factual statement must trace to one of them, cited ` +
     `inline as a markdown link to its source URL. Group related claims into sections, lead with a ` +
-    `direct answer, and close with what remains uncertain (claims that were killed or angles that ` +
-    `found nothing). Do not introduce facts that are not in the claims.\n\n` +
+    `direct answer, and close with what remains uncertain (claims that were killed, angles that ` +
+    `found nothing). Do not introduce facts that are not in the claims.` +
+    `${coverageSection ? `\n\nThis section is appended to your report; do not repeat it, and do not imply full coverage:${coverageSection}` : ""}\n\n` +
     `Verified claims (JSON):\n${JSON.stringify(survivors, null, 2)}`,
   { label: "synthesize report" },
 )
+// Appended in code: disclosure must not depend on the report writer.
+return `${report}${coverageSection}`

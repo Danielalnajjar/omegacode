@@ -302,6 +302,7 @@ if (cfg.challengers != null) {
 }
 if (completed.length === 0) throw new Error("all challengers failed — premise check produced no output")
 
+const requestedCount = cfg.challengers != null ? selected.length : count
 const failed = attempted.filter((s) => !completed.some((c) => c.challenger === s.name)).map((s) => s.name)
 if (failed.length > 0) log(`warning: challenger(s) failed: ${failed.join(", ")}`)
 for (const c of completed) log(`${c.challenger}: ${c.verdict} (${c.challengedPremises.length} premise(s) challenged)`)
@@ -311,7 +312,13 @@ const ran = (name) => completed.some((c) => c.challenger === name)
 const routed = cfg.challengers != null ? [] : DEFAULT_CHALLENGERS.filter((c) => !isExcluded(c)).map((c) => c.name)
 const tried = completed.length < count ? routed.length : routed.findLastIndex(ran)
 const fellBackFrom = routed.filter((name, i) => i < tried && !ran(name))
-const fallbackNote = fellBackFrom.length > 0 ? `Fell back: no result from ${fellBackFrom.join(", ")}.\n\n` : ""
+const coverageParts = []
+if (fellBackFrom.length > 0) coverageParts.push(`Fell back: no result from ${fellBackFrom.join(", ")}.`)
+else if (failed.length > 0) coverageParts.push(`Challenger(s) failed: ${failed.join(", ")}.`)
+if (completed.length < requestedCount) {
+  coverageParts.push(`Incomplete panel: ${completed.length} of ${requestedCount} requested challenger(s) completed.`)
+}
+const fallbackNote = coverageParts.length > 0 ? `${coverageParts.join(" ")}\n\n` : ""
 
 const dedupeStrings = (arr) => [...new Set(arr.map((s) => s.trim()).filter(Boolean))]
 
@@ -332,6 +339,7 @@ if (completed.length === 1) {
     `${only.summary}\n\n${premiseLines}`
   return {
     verdict: only.verdict,
+    requestedCount,
     challengers: [
       {
         challenger: only.challenger,
@@ -341,6 +349,7 @@ if (completed.length === 1) {
         summary: only.summary,
       },
     ],
+    failedChallengers: failed,
     challengedPremises,
     missingConstraints: dedupeStrings(only.missingConstraints),
     alternatives: dedupeStrings(only.alternatives),
@@ -370,7 +379,8 @@ const SYNTH_SCHEMA = {
 }
 
 const synthesis = await agent(
-  `Consolidate ${completed.length} independent premise checks of the plan below.\n` +
+  `Consolidate ${completed.length} of ${requestedCount} independent premise checks of the plan below.\n` +
+    `${coverageParts.length > 0 ? `Coverage caveats: ${coverageParts.join(" ")}\n` : ""}` +
     `Merge duplicate premise challenges, keep distinct risks anchored in real code evidence, deduplicate ` +
     `missingConstraints and alternatives, and pick the strictest warranted verdict ("flawed", ` +
     `"needs-revision", or "sound"). Surface where challengers disagreed.\n\n` +
@@ -400,6 +410,7 @@ const synthesis = await agent(
 
 return {
   verdict: synthesis.verdict,
+  requestedCount,
   challengers: completed.map((c) => ({
     challenger: c.challenger,
     provider: c.provider,
@@ -407,6 +418,7 @@ return {
     verdict: c.verdict,
     summary: c.summary,
   })),
+  failedChallengers: failed,
   challengedPremises: (synthesis.challengedPremises || [])
     .slice()
     .sort((a, b) => (SEVERITY_RANK[a.severity] ?? 99) - (SEVERITY_RANK[b.severity] ?? 99)),

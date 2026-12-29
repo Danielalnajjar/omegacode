@@ -403,19 +403,34 @@ while (reviews.length < targetCount) {
         label: `review: ${r.name}`,
         phase: "Review",
         schema: REVIEW_SCHEMA,
-      }).then((res) => ({
-        reviewer: r.name,
-        family: r.family,
-        provider: r.provider,
-        model: r.model,
-        // Antigravity model variants can pin the effort. Reuse the known-working pair.
-        effort: r.provider === "acp-antigravity" ? r.effort : "medium",
-        claudeProfile: r.claudeProfile,
-        verdict: res.verdict,
-        assessment: res.assessment,
-        unreadable: unreadableReason(res),
-        findings: (res.findings || []).slice(0, maxFindings).map(normalizeFinding),
-      })),
+      }).then((res) => {
+        const rawFindings = res.findings || []
+        const ranked = rawFindings.map(normalizeFinding)
+        // The verdict only sees kept findings, so the cap must never drop a blocking one first.
+        if (ranked.length > maxFindings) {
+          const rank = (f) => (f.origin === "introduced" ? 0 : 10) + (SEVERITY_RANK[f.severity] ?? 9)
+          ranked.sort((a, b) => rank(a) - rank(b))
+        }
+        const findings = ranked.slice(0, maxFindings)
+        const droppedFindings = rawFindings.length - findings.length
+        if (droppedFindings > 0) {
+          log(`warning: ${r.name} returned ${rawFindings.length} findings; capped to ${maxFindings} (${droppedFindings} dropped)`)
+        }
+        return {
+          reviewer: r.name,
+          family: r.family,
+          provider: r.provider,
+          model: r.model,
+          // Antigravity model variants can pin the effort. Reuse the known-working pair.
+          effort: r.provider === "acp-antigravity" ? r.effort : "medium",
+          claudeProfile: r.claudeProfile,
+          verdict: res.verdict,
+          assessment: res.assessment,
+          unreadable: unreadableReason(res),
+          findings,
+          droppedFindings,
+        }
+      }),
     ),
   )
   const unread = wave.filter((r) => r && r.unreadable)
@@ -438,7 +453,9 @@ if (reviews.length < targetCount) {
   throw new Error(`cross-family-review: ${reason}; failed: ${[...failed].join(", ")}`)
 }
 if (failed.size) log(`warning: reviewer(s) failed: ${[...failed].join(", ")}`)
-for (const r of reviews) log(`${r.reviewer}: ${r.verdict}, ${r.findings.length} finding(s)`)
+for (const r of reviews) log(`${r.reviewer}: ${r.verdict}, ${r.findings.length} finding(s)${r.droppedFindings > 0 ? ` (${r.droppedFindings} dropped by cap)` : ""}`)
+const totalDropped = reviews.reduce((sum, r) => sum + r.droppedFindings, 0)
+const capNote = totalDropped > 0 ? `\n\nNote: ${totalDropped} additional finding(s) were omitted by the per-reviewer cap (${maxFindings}).` : ""
 
 if (reviews.length === 1) {
   const only = reviews[0]
@@ -453,7 +470,7 @@ if (reviews.length === 1) {
           .join("\n")
   const report =
     `Single-family review by ${only.reviewer} (${only.provider}/${only.model}) — verdict: ${only.verdict}.\n\n` +
-    `${only.assessment}\n\n${findingsLines}`
+    `${only.assessment}\n\n${findingsLines}${capNote}`
   return {
     target,
     reviewers: reviews.map((r) => ({
@@ -463,8 +480,10 @@ if (reviews.length === 1) {
       assessment: r.assessment,
       verdict: r.verdict,
       findingCount: r.findings.length,
+      ...(r.droppedFindings > 0 ? { droppedFindings: r.droppedFindings } : {}),
     })),
     findings,
+    ...(totalDropped > 0 ? { droppedFindings: totalDropped } : {}),
     change: changeSummary,
     verdict: only.verdict,
     report,
@@ -567,9 +586,11 @@ return {
     assessment: r.assessment,
     verdict: r.verdict,
     findingCount: r.findings.length,
+    ...(r.droppedFindings > 0 ? { droppedFindings: r.droppedFindings } : {}),
   })),
   findings,
+  ...(totalDropped > 0 ? { droppedFindings: totalDropped } : {}),
   change: changeSummary,
   verdict: reviewVerdict(findings, synthesis.verdict),
-  report: [synthesis.report, ...notes].join("\n\n"),
+  report: [synthesis.report + capNote, ...notes].join("\n\n"),
 }

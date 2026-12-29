@@ -75,7 +75,8 @@ const VERDICT_SCHEMA = {
   },
 }
 
-// Each candidate gets an independent verifier; CONFIRMED/PLAUSIBLE survive, REFUTED dies.
+// Each candidate gets an independent verifier; CONFIRMED/PLAUSIBLE survive, REFUTED is tracked
+// explicitly so a verifier failure (null from parallel) is never conflated with REFUTED.
 const verify = (finding) =>
   agent(
     `You are a skeptical senior reviewer double-checking one flagged issue in ${target}. ` +
@@ -86,7 +87,11 @@ const verify = (finding) =>
       `Default toward REFUTED when the finding is vague or you cannot locate the code it describes.\n\n` +
       `Finding (JSON):\n${JSON.stringify(finding, null, 2)}`,
     { label: `verify: ${finding.title.slice(0, 40)}`, phase: "Verify", schema: VERDICT_SCHEMA },
-  ).then((v) => (v.verdict === "REFUTED" ? null : { ...finding, verdict: v.verdict, verdictReason: v.reason }))
+  ).then((v) =>
+    v.verdict === "REFUTED"
+      ? { refuted: true }
+      : { refuted: false, finding: { ...finding, verdict: v.verdict, verdictReason: v.reason } },
+  )
 
 // ---------------------------------------------------------------------------
 // Review + Verify — pipeline: each angle's findings go to verification as soon
@@ -94,6 +99,8 @@ const verify = (finding) =>
 // ---------------------------------------------------------------------------
 phase("Review")
 log(`reviewing ${target} at level ${level}: ${angles.length} angles`)
+
+const angleName = (angle) => angle.split(" — ")[0]
 
 const verifiedByAngle = await pipeline(
   angles,
@@ -105,18 +112,51 @@ const verifiedByAngle = await pipeline(
         `pinpoint it, a short title, why it is a real problem through this lens, and a severity ` +
         `(critical|high|medium|low). Only report issues you can point to in the code — no ` +
         `speculation, no style nits.`,
-      { label: `find: ${angle.split(" — ")[0]}`, phase: "Review", schema: FINDING_SCHEMA },
+      { label: `find: ${angleName(angle)}`, phase: "Review", schema: FINDING_SCHEMA },
     ),
-  (review, angle) =>
-    parallel(
-      (review.findings || [])
-        .slice(0, params.maxPerAngle)
-        .map((f) => () => verify({ ...f, angle: angle.split(" — ")[0] })),
-    ),
+  (review, angle) => {
+    const name = angleName(angle)
+    const rawFindings = Array.isArray(review?.findings) ? review.findings : []
+    const candidates = rawFindings.slice(0, params.maxPerAngle)
+    const droppedCandidates = rawFindings.length - candidates.length
+    if (droppedCandidates > 0) {
+      log(`warning: angle "${name}" returned ${rawFindings.length} candidates; capped to ${params.maxPerAngle} (${droppedCandidates} dropped)`)
+    }
+    if (candidates.length === 0) {
+      return { angle: name, candidateCount: 0, droppedCandidates, refutedCount: 0, unverifiedCount: 0, surviving: [] }
+    }
+    return parallel(candidates.map((f) => () => verify({ ...f, angle: name }))).then((checks) => {
+      let refutedCount = 0
+      let unverifiedCount = 0
+      const surviving = []
+      for (const item of checks) {
+        if (!item) unverifiedCount += 1
+        else if (item.refuted) refutedCount += 1
+        else surviving.push(item.finding)
+      }
+      return { angle: name, candidateCount: candidates.length, droppedCandidates, refutedCount, unverifiedCount, surviving }
+    })
+  },
 )
 
-let confirmed = verifiedByAngle.filter(Boolean).flat().filter(Boolean)
-log(`${confirmed.length} findings survived verification`)
+const failedAngles = angles.filter((_, i) => !verifiedByAngle[i]).map(angleName)
+const completedAngles = verifiedByAngle.filter(Boolean)
+if (completedAngles.length === 0) {
+  throw new Error(`code-review: all ${angles.length} finder angle(s) failed — nothing to verify or report`)
+}
+if (failedAngles.length > 0) {
+  log(`warning: ${failedAngles.length}/${angles.length} review angle(s) failed: ${failedAngles.join(", ")}`)
+}
+
+let totalCandidates = completedAngles.reduce((sum, a) => sum + a.candidateCount, 0)
+let droppedCandidates = completedAngles.reduce((sum, a) => sum + a.droppedCandidates, 0)
+let refutedCount = completedAngles.reduce((sum, a) => sum + a.refutedCount, 0)
+let unverifiedCount = completedAngles.reduce((sum, a) => sum + a.unverifiedCount, 0)
+let confirmed = completedAngles.flatMap((a) => a.surviving)
+if (unverifiedCount > 0) {
+  log(`warning: ${unverifiedCount} candidate(s) could not be verified due to verifier failures`)
+}
+log(`${confirmed.length} findings survived verification (${totalCandidates} checked, ${refutedCount} refuted, ${unverifiedCount} unverified)`)
 
 // ---------------------------------------------------------------------------
 // Sweep (xhigh/max) — one agent hunts for what the per-angle reviewers missed;
@@ -126,17 +166,34 @@ if (params.gapSweep) {
   phase("Sweep")
   const sweep = await agent(
     `You are the final gap-sweep on a multi-agent review of ${target}. The angles already ` +
-      `covered: ${angles.map((a) => a.split(" — ")[0]).join(", ")}. Findings already confirmed ` +
+      `covered: ${completedAngles.map((a) => a.angle).join(", ")}${failedAngles.length > 0 ? ` (failed angles: ${failedAngles.join(", ")})` : ""}. Findings already confirmed ` +
       `(do NOT re-report these):\n${JSON.stringify(confirmed.map((f) => ({ file: f.file, title: f.title })), null, 2)}\n\n` +
       `Look for what they missed: cross-cutting issues, interactions between changes, anything in ` +
       `the changed code that no single angle would catch. Up to ${params.maxPerAngle} findings, ` +
       `same bar: concrete, code-anchored, no nits.`,
     { label: "gap-sweep", phase: "Sweep", schema: FINDING_SCHEMA },
   )
-  const sweepVerified = await parallel(
-    (sweep.findings || []).slice(0, params.maxPerAngle).map((f) => () => verify({ ...f, angle: "gap-sweep" })),
+  const rawSweep = Array.isArray(sweep?.findings) ? sweep.findings : []
+  const sweepCandidates = rawSweep.slice(0, params.maxPerAngle)
+  const sweepDropped = rawSweep.length - sweepCandidates.length
+  if (sweepDropped > 0) {
+    log(`warning: gap-sweep returned ${rawSweep.length} candidates; capped to ${params.maxPerAngle} (${sweepDropped} dropped)`)
+  }
+  const sweepChecks = await parallel(
+    sweepCandidates.map((f) => () => verify({ ...f, angle: "gap-sweep" })),
   )
-  confirmed = confirmed.concat(sweepVerified.filter(Boolean))
+  let sweepUnverified = 0
+  for (const item of sweepChecks) {
+    if (!item) sweepUnverified += 1
+    else if (item.refuted) refutedCount += 1
+    else confirmed.push(item.finding)
+  }
+  totalCandidates += sweepCandidates.length
+  droppedCandidates += sweepDropped
+  unverifiedCount += sweepUnverified
+  if (sweepUnverified > 0) {
+    log(`warning: ${sweepUnverified} gap-sweep candidate(s) could not be verified due to verifier failures`)
+  }
   log(`${confirmed.length} findings after gap-sweep`)
 }
 
@@ -155,19 +212,53 @@ const ranked = confirmed
       a.file.localeCompare(b.file),
   )
 const findings = ranked.slice(0, params.maxReport)
-if (ranked.length > findings.length) log(`reporting top ${params.maxReport} of ${ranked.length} findings (cap)`)
+const truncatedFindings = ranked.length - findings.length
+if (truncatedFindings > 0) log(`reporting top ${params.maxReport} of ${ranked.length} findings (${truncatedFindings} truncated by cap)`)
+
+const coverageCaveats = []
+if (failedAngles.length > 0) coverageCaveats.push(`failed angles (${failedAngles.length}/${angles.length}): ${failedAngles.join(", ")}`)
+if (unverifiedCount > 0) coverageCaveats.push(`${unverifiedCount} candidate(s) unverified due to verifier failures`)
+if (droppedCandidates > 0) coverageCaveats.push(`${droppedCandidates} candidate(s) dropped by per-angle cap (${params.maxPerAngle})`)
+if (truncatedFindings > 0) coverageCaveats.push(`${truncatedFindings} surviving finding(s) omitted by report cap (${params.maxReport})`)
+// Prepended in code: whether a reader sees missing coverage must not depend on the report writer.
+const coverageNotice = coverageCaveats.length > 0 ? `Coverage caveats: ${coverageCaveats.join("; ")}.\n\n` : ""
 
 if (findings.length === 0) {
-  return { findings: [], report: `Reviewed ${target} across ${angles.length} angles at level ${level}: no findings survived independent verification.` }
+  return {
+    anglesCompleted: completedAngles.length,
+    anglesTotal: angles.length,
+    failedAngles,
+    totalCandidates,
+    droppedCandidates,
+    refutedCount,
+    unverifiedCount,
+    truncatedFindings: 0,
+    findings: [],
+    report: `${coverageNotice}Reviewed ${target} across ${completedAngles.length}/${angles.length} angles at level ${level}: ${totalCandidates} candidate(s), ${refutedCount} refuted, ${unverifiedCount} unverified, 0 surviving findings.`,
+  }
 }
 
 const report = await agent(
-  `Write a concise code-review report for ${target}. The findings below are already independently ` +
-    `verified and ranked — keep that order. For each: severity, verdict (CONFIRMED/PLAUSIBLE), ` +
-    `file:line, what is wrong, and a suggested fix direction in a sentence. Open with a 2-3 ` +
-    `sentence summary of the overall state of the change.\n\n` +
+  `Write a concise code-review report for ${target}. Reviewed ${completedAngles.length}/${angles.length} angles ` +
+    `(${totalCandidates} candidate(s), ${refutedCount} refuted, ${unverifiedCount} unverified, ${findings.length} reported` +
+    `${truncatedFindings > 0 ? `, ${truncatedFindings} omitted by report cap` : ""}).` +
+    `${coverageNotice ? `\nThis notice is placed above your report; do not repeat it, and do not imply full coverage: ${coverageNotice}` : "\n"}` +
+    `The findings below are already independently verified and ranked — keep that order. For each: ` +
+    `severity, verdict (CONFIRMED/PLAUSIBLE), file:line, what is wrong, and a suggested fix direction ` +
+    `in a sentence. Open with a 2-3 sentence summary of the overall state of the change.\n\n` +
     `Findings (JSON):\n${JSON.stringify(findings, null, 2)}`,
   { label: "write report", phase: "Report" },
 )
 
-return { findings, report }
+return {
+  anglesCompleted: completedAngles.length,
+  anglesTotal: angles.length,
+  failedAngles,
+  totalCandidates,
+  droppedCandidates,
+  refutedCount,
+  unverifiedCount,
+  truncatedFindings,
+  findings,
+  report: `${coverageNotice}${report}`,
+}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test, type TestContext } from "node:test"
@@ -57,6 +57,9 @@ if (process.argv.includes("mcp") && process.argv.includes("list")) {
           notify("item/agentMessage/delta", { delta: "actual model work before failure" });
         }
         notify("error", { error: { message: "provider rejected startup", codexErrorInfo: "usageLimitExceeded" } });
+      } else if (mode === "cyber-policy" && prompt === "fresh") {
+        fs.appendFileSync(${JSON.stringify(join(home, "blocked-turns"))}, "turn\\n");
+        notify("error", { error: { message: "flagged for possible cybersecurity risk", codexErrorInfo: "cyberPolicy" } });
       } else if (mode === "late-success") {
         if (prompt === "fresh") {
           notify("error", { error: { message: "provider rejected startup", codexErrorInfo: "usageLimitExceeded" } });
@@ -368,6 +371,28 @@ else setInterval(() => {}, 1000);
   })
   assert.equal(outcome.status, "interrupted", `${outcome.error}; Muse: ${museFailure}`)
   assert.equal(outcome.errorCode, undefined)
+})
+
+test("a Codex cyberPolicy block ends its lane after one attempt", { skip: process.platform === "win32", timeout: 10_000 }, async (t) => {
+  const { file, home, mode } = setup(t)
+  mode("cyber-policy")
+  writeFileSync(file, `
+    export const meta = { name: "policy-block", description: "test" }
+    return await parallel([() => agent("cached"), () => agent("fresh", { label: "audit lane" })])
+  `)
+  const retries: string[] = []
+  const outcome = await runWorkflow({
+    file, quiet: true,
+    onEvent(event) {
+      if (event.type === "log" && event.message.includes("retrying after")) retries.push(event.message)
+    },
+  })
+  assert.equal(outcome.status, "completed", outcome.error)
+  assert.deepEqual(retries, [])
+  assert.equal(readFileSync(join(home, "blocked-turns"), "utf8"), "turn\n")
+  const lost = [{ label: "audit lane", error: "flagged for possible cybersecurity risk" }]
+  assert.deepEqual(outcome.lost, lost)
+  assert.deepEqual((await loadRunStatus(outcome.runId))?.lost, lost)
 })
 
 for (const [modeName, attempts] of [

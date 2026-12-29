@@ -10,7 +10,7 @@ import { localAgentLimit, newRunId, runWorkflow, type RunOutcome, type RunOverri
 import { compileWorkflowBody, parseWorkflow, WorkflowSyntaxError } from "./runtime/sandbox.js"
 import { listWorkflows, resolveWorkflowName, WorkflowNotFoundError } from "./runtime/registry.js"
 import { dataRoot, Journal, JournalNotFoundError, listRunIds, ResumePreconditionError, runDir } from "./runtime/journal.js"
-import { agentOutcomes, describeRefusals, expectedLogPath, isValidRunId, listRuns, loadRunStatus, parseEvents, type AgentCounts, type AgentSnapshot, type RunStatusSnapshot } from "./runtime/run-store.js"
+import { agentOutcomes, describeLost, describeRefusals, expectedLogPath, isValidRunId, listRuns, loadRunStatus, parseEvents, type AgentCounts, type AgentSnapshot, type RunStatusSnapshot } from "./runtime/run-store.js"
 import { requestSkip, requestStop } from "./runtime/skip.js"
 import { WorkflowError } from "./runtime/primitives.js"
 import { keptCli } from "./remote/build.js"
@@ -569,7 +569,7 @@ async function cmdRun(flags: Flags): Promise<void> {
   if (flags.json === true) {
     const url = base ? `${base}#/run/${outcome.runId}` : undefined
     process.stdout.write(JSON.stringify({
-      runId: outcome.runId, status: outcome.status, agentCounts: outcome.agentCounts, refused: outcome.refused,
+      runId: outcome.runId, status: outcome.status, agentCounts: outcome.agentCounts, refused: outcome.refused, lost: outcome.lost,
       agents: await agentOutcomes(outcome.runId), url,
       result: outcome.result, error: outcome.error, errorCode: outcome.errorCode,
     }, null, 2) + "\n")
@@ -581,11 +581,11 @@ async function cmdRun(flags: Flags): Promise<void> {
     process.stdout.write((typeof r === "string" ? r : JSON.stringify(r, null, 2)) + "\n")
     process.stderr.write(`agents: ${outcome.agentCounts.done} done, ${failedCount(outcome)}, ${outcome.agentCounts.unfinished} unfinished\n`)
     process.stderr.write(`\nrunId: ${outcome.runId} — resume with: omegacode run ${file} --resume ${outcome.runId}\n`)
-    warnRefusedAgents(outcome)
+    warnFailedAgents(outcome)
     failWhenNoAgentSucceeded(outcome.agentCounts)
   } else {
     process.stderr.write(`\n${outcome.status}: ${outcome.error ?? ""}\nresume with: omegacode run ${file} --resume ${outcome.runId}\n`)
-    warnRefusedAgents(outcome)
+    warnFailedAgents(outcome)
     process.exitCode = 1
   }
 }
@@ -837,14 +837,15 @@ function isTerminalStatus(status: RunStatusSnapshot["status"]): boolean {
   return status === "completed" || status === "failed" || status === "interrupted" || status === "stale"
 }
 
-type RunFailures = Pick<RunOutcome, "runId" | "agentCounts" | "refused" | "error"> & { status: RunStatusSnapshot["status"] }
+type RunFailures = Pick<RunOutcome, "runId" | "agentCounts" | "refused" | "lost" | "error"> & { status: RunStatusSnapshot["status"] }
 
-/** A run completes past agents that failed inside parallel or pipeline, so its status alone hides them. */
+/** Names the agents that failed. A run completes past those inside parallel or pipeline, so its status alone hides them. */
 function warnFailedAgents(run: RunFailures): void {
   warnRefusedAgents(run)
-  const failed = run.agentCounts.failed - run.refused.length
-  if (run.status !== "completed" || failed === 0) return
-  process.stderr.write(`warning: ${failed} agent(s) failed; unless the workflow handled the failure, their results are null. Rerun only them: repeat the original omegacode run command, including its --args or --args-file and provider flags, with --resume ${run.runId}\n`)
+  if (run.lost.length === 0) return
+  process.stderr.write(`warning: ${describeLost(run.lost)}\n`)
+  if (run.status !== "completed") return
+  process.stderr.write(`Unless the workflow handled the failure, their results are null. Rerun only them: repeat the original omegacode run command, including its --args or --args-file and provider flags, with --resume ${run.runId}\n`)
 }
 
 /** Calls that never started. A resume refuses them again until what the reason names is fixed. */

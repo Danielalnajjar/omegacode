@@ -31,7 +31,7 @@ import { checkProviderModelPair, checkSpecEnum, Runtime, type StartCriticalAgent
 import { compileWorkflowBody, parseWorkflow } from "./sandbox.js"
 import { TerminalRenderer } from "./progress.js"
 import { runInSandbox } from "./sandbox.js"
-import { countAgentStates, describeRefusals, isValidRunId, STALE_MS, type AgentCounts, type Refusal } from "./run-store.js"
+import { countAgentStates, describeRefusals, isValidRunId, STALE_MS, type AgentCounts, type LostAgent, type Refusal } from "./run-store.js"
 import { resolveRunModes } from "./run-modes.js"
 import { answersHello, ANSWER_WAIT_MS, planMachines } from "../remote/agent.js"
 import { buildArchive } from "../remote/build.js"
@@ -106,6 +106,8 @@ export interface RunOutcome {
   agentCounts: AgentCounts
   /** The agent() calls turned down before any worker started; `agentCounts.failed` includes them. */
   refused: Refusal[]
+  /** The agents that started and failed; `agentCounts.failed` counts these and the refused ones. */
+  lost: LostAgent[]
   error?: string
   errorCode?: RunErrorCode
 }
@@ -316,6 +318,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   const renderer = new TerminalRenderer({ enabled: !opts.quiet })
   const agentStates = new Map<number, AgentState>()
   const refused = new Map<number, Refusal>()
+  const lost = new Map<number, LostAgent>()
   const providerStartups = new Map<number, { deadline: number; expire: () => void }>()
   const startCriticalAgents = new Set<StartCriticalAgent>()
   const ac = new AbortController()
@@ -338,6 +341,8 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     if (event.type !== "agent") return
     agentStates.set(event.index, event.state)
     if (event.refused) refused.set(event.index, { label: event.label, error: event.error ?? "" })
+    // A trailing event with the kept worktree restates the failure without its error.
+    else if (event.state === "failed" && event.error !== undefined) lost.set(event.index, { label: event.label, error: event.error })
     if (event.state !== "running") providerStartups.delete(event.index)
     if (!event.cached && (event.state === "done"
       || (event.inputTokens ?? 0) > 0 || (event.outputTokens ?? 0) > 0)) {
@@ -655,7 +660,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     finishedCleanly = true
   }
 
-  return { runId, result, status, agentCounts: countAgentStates(agentStates.values()), refused: [...refused.values()], error, errorCode }
+  return { runId, result, status, agentCounts: countAgentStates(agentStates.values()), refused: [...refused.values()], lost: [...lost.entries()].sort(([a], [b]) => a - b).map(([, agent]) => agent), error, errorCode }
   } finally {
     if (!finishedCleanly) {
       if (heartbeat) clearInterval(heartbeat)

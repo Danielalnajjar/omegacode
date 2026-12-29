@@ -72,12 +72,28 @@ export interface Refusal {
   error: string
 }
 
-/** How many calls were refused and why, each reason once with the calls it stopped. */
-export function describeRefusals(refused: Refusal[]): string {
+/** An agent that started and failed, so its work is missing from the run. Refused calls are listed apart. */
+export interface LostAgent {
+  label: string
+  error: string
+}
+
+/** Each reason once, with the calls it stopped. */
+function reasonsWithLabels(calls: Array<{ label: string; error: string }>): string[] {
   const byReason = new Map<string, string[]>()
-  for (const { label, error } of refused) byReason.set(error, [...(byReason.get(error) ?? []), label])
-  const reasons = [...byReason].map(([error, labels]) => `${error} (${labels.slice(0, 3).join(", ")}${labels.length > 3 ? `, +${labels.length - 3} more` : ""})`)
-  return `${refused.length} agent(s) refused before starting: ${reasons.join("; ")}`
+  for (const { label, error } of calls) byReason.set(error, [...(byReason.get(error) ?? []), label])
+  return [...byReason].map(([error, labels]) => `${error} (${labels.slice(0, 3).join(", ")}${labels.length > 3 ? `, +${labels.length - 3} more` : ""})`)
+}
+
+/** How many calls were refused and why. */
+export function describeRefusals(refused: Refusal[]): string {
+  return `${refused.length} agent(s) refused before starting: ${reasonsWithLabels(refused).join("; ")}`
+}
+
+/** How many agents failed and why, on one line: the first line of each error, and at most 3 different ones. */
+export function describeLost(lost: LostAgent[]): string {
+  const reasons = reasonsWithLabels(lost.map(({ label, error }) => ({ label, error: error.trim().split("\n", 1)[0]! })))
+  return `${lost.length} agent(s) failed: ${reasons.slice(0, 3).join("; ")}${reasons.length > 3 ? `; +${reasons.length - 3} more error(s)` : ""}`
 }
 
 export interface PhaseSnapshot {
@@ -93,6 +109,7 @@ export interface RunSnapshot {
   status: RunStatus
   agentCounts: AgentCounts
   refused: Refusal[]
+  lost: LostAgent[]
   name?: string
   workflowFile?: string
   error?: string
@@ -271,8 +288,9 @@ export function foldSnapshot(runId: string, events: WorkflowEvent[], lastBeat?: 
   }
 
   const name = workflowName ?? (workflowFile ? basename(workflowFile).replace(/\.workflow\.[cm]?[jt]s$/i, "").replace(/\.[cm]?[jt]s$/i, "") : undefined)
+  const lost = agents.filter((a) => currentAttemptStates.get(a.index) === "failed" && !refused.has(a.index)).map(({ label, error }) => ({ label, error: error ?? "" }))
   const finalStatus = raw ? status : applyDeadman(status, startedAt, lastBeat)
-  return { runId, status: finalStatus, agentCounts: countAgentStates(currentAttemptStates.values()), refused: [...refused.values()], name, workflowFile, error, errorCode, startedAt, endedAt, phases, agents, logs }
+  return { runId, status: finalStatus, agentCounts: countAgentStates(currentAttemptStates.values()), refused: [...refused.values()], lost, name, workflowFile, error, errorCode, startedAt, endedAt, phases, agents, logs }
 }
 
 export function applyDeadman(status: RunStatus, startedAt: number | undefined, lastBeat: number | undefined): RunStatus {

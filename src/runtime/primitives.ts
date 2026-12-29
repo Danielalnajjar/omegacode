@@ -22,7 +22,7 @@ import type {
   Settled,
   WorkflowGlobals,
 } from "../dsl/types.js"
-import { addUsage, emptyUsage, PROVIDER_IDS } from "../dsl/types.js"
+import { addUsage, ANTIGRAVITY_ALLOW, emptyUsage, PROVIDER_IDS } from "../dsl/types.js"
 import { MODELS } from "../dsl/models.js"
 import type { WorkerFactory, WorkerProgress } from "../worker/index.js"
 import { AgentError, AgentInterrupted } from "../worker/index.js"
@@ -416,6 +416,7 @@ export class Runtime {
       codexPlugins: Array.isArray(opts?.codexPlugins) ? [...opts.codexPlugins] : opts?.codexPlugins,
       claudeMcpTools: Array.isArray(opts?.claudeMcpTools) ? [...opts.claudeMcpTools] : opts?.claudeMcpTools,
       antigravityReadRoots: Array.isArray(opts?.antigravityReadRoots) ? [...opts.antigravityReadRoots] : opts?.antigravityReadRoots,
+      antigravityAllow: Array.isArray(opts?.antigravityAllow) ? [...opts.antigravityAllow] : opts?.antigravityAllow,
       codexPermissions: opts?.codexPermissions,
     }
     if (spec.codexPermissions !== undefined) {
@@ -438,7 +439,7 @@ export class Runtime {
     checkSpecEnum("codexExecutionProfile", spec.codexExecutionProfile)
     checkSpecEnum("museExecutionProfile", spec.museExecutionProfile)
     checkSpecEnum("codexWebSearch", spec.codexWebSearch)
-    for (const [field, values] of [["codexMcpServers", spec.codexMcpServers], ["codexPlugins", spec.codexPlugins], ["claudeMcpTools", spec.claudeMcpTools], ["antigravityReadRoots", spec.antigravityReadRoots]] as const) {
+    for (const [field, values] of [["codexMcpServers", spec.codexMcpServers], ["codexPlugins", spec.codexPlugins], ["claudeMcpTools", spec.claudeMcpTools], ["antigravityReadRoots", spec.antigravityReadRoots], ["antigravityAllow", spec.antigravityAllow]] as const) {
       if (values !== undefined && (!Array.isArray(values) || values.some((value) => typeof value !== "string" || value.length === 0))) {
         throw new AgentError({ provider: spec.provider, code: "unsupported_option", message: `${field} must be an array of non-empty names` })
       }
@@ -504,6 +505,25 @@ export class Runtime {
       const relativeRoot = spec.antigravityReadRoots.find((root) => !isAbsolute(root))
       if (relativeRoot !== undefined) {
         throw new AgentError({ provider: spec.provider, code: "unsupported_option", message: `antigravityReadRoots takes absolute paths, not "${relativeRoot}"` })
+      }
+    }
+    if (spec.antigravityAllow !== undefined) {
+      const unknown = spec.antigravityAllow.find((value) => !(ANTIGRAVITY_ALLOW as readonly string[]).includes(value))
+      if (unknown !== undefined) {
+        throw new AgentError({ provider: spec.provider, code: "unsupported_option", message: `antigravityAllow accepts ${ANTIGRAVITY_ALLOW.join(", ")}; got "${unknown}"` })
+      }
+      if (
+        (opts?.provider !== undefined && opts.provider !== "acp-antigravity")
+        || (opts?.sandbox !== undefined && opts.sandbox !== "read-only")
+        || opts?.worktree
+      ) {
+        throw new AgentError({ provider: spec.provider, code: "unsupported_option", message: "antigravityAllow applies to read-only acp-antigravity agents without `worktree`" })
+      }
+      if (spec.provider === "acp-antigravity" && spec.sandbox === "read-only") {
+        spec.antigravityAllow = [...new Set(spec.antigravityAllow)]
+      } else {
+        // Provider-agnostic workflows may declare Antigravity openings while inheriting another provider or sandbox.
+        spec.antigravityAllow = undefined
       }
     }
     if (

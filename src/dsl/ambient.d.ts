@@ -17,6 +17,8 @@ declare global {
 
   type OmegacodeCodexWebSearch = "disabled" | "cached" | "live"
 
+  type OmegacodeAntigravityAllow = "git" | "web"
+
   type OmegacodeCodexExecutionProfile = "workflow-bulk-v1" | "workflow-plan-v1" | "workflow-research-v1"
 
   type OmegacodeMuseExecutionProfile = "workflow-research-v1"
@@ -60,8 +62,10 @@ declare global {
     claudeFallback?: string | string[]
     /** Exact MCP tool names (`mcp__<server>__<tool>`) a read-only Claude agent may call; without it, none. */
     claudeMcpTools?: string[]
-    /** The only folders or files (absolute paths), besides `cwd`, a read-only acp-antigravity agent may read. */
+    /** Extra folders or files (absolute paths), besides `cwd`, a read-only acp-antigravity agent may read. */
     antigravityReadRoots?: string[]
+    /** Explicit openings for a read-only acp-antigravity agent: "git" (read-only git in cwd) and "web" (web search and HTTP(S) fetch). */
+    antigravityAllow?: OmegacodeAntigravityAllow[]
     /** Codex child role that the root turn must prove it spawned successfully. */
     codexChildRole?: string
     /** Codex web-search mode sent through thread/start config. */

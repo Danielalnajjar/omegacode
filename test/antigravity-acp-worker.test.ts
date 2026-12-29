@@ -276,7 +276,9 @@ test("strict sandbox & mode mapping: read-only fails closed, auto allowed only u
     { id: "move", toolCall: { kind: "move", rawInput: { TargetFile: inside } } },
     { id: "fetch", toolCall: { kind: "fetch", rawInput: { Url: "https://example.com" } } },
     { id: "unknown", toolCall: { kind: "other", rawInput: {} } },
-    { id: "exec-ro", toolCall: { kind: "execute", rawInput: { CommandLine: "git status && ls -la" } } },
+    { id: "exec-ro", toolCall: { kind: "execute", rawInput: { CommandLine: "ls -la" } } },
+    { id: "exec-git-default", toolCall: { kind: "execute", rawInput: { CommandLine: "git status" } } },
+    { id: "exec-cat-out", toolCall: { kind: "execute", rawInput: { CommandLine: `cat ${outside}` } } },
     { id: "exec-cd-out", toolCall: { kind: "execute", rawInput: { CommandLine: `cd ${dir} && ls` } } },
     { id: "exec-mut", toolCall: { kind: "execute", rawInput: { CommandLine: "touch evil.txt" } } },
     { id: "exec-cwd-out", toolCall: { kind: "execute", rawInput: { CommandLine: "ls", Cwd: dir } } },
@@ -305,6 +307,8 @@ test("strict sandbox & mode mapping: read-only fails closed, auto allowed only u
     fetch: "do-not-run",
     unknown: "do-not-run",
     "exec-ro": "allow-once",
+    "exec-git-default": "do-not-run",
+    "exec-cat-out": "do-not-run",
     "exec-cd-out": "do-not-run",
     "exec-mut": "do-not-run",
     "exec-cwd-out": "do-not-run",
@@ -440,9 +444,16 @@ test("antigravityReadRoots: the named folders are readable and nothing else is",
   const brief = join(dir, "brief.md")
   writeFileSync(brief, "brief")
   const roots = [workspace, a, b, brief]
-  const decide = (toolCall: Record<string, unknown>) => evaluatePermissionDecision("read-only", workspace, toolCall, undefined, roots)
+  const decide = (toolCall: Record<string, unknown>, allow?: ReadonlySet<"git" | "web">) =>
+    evaluatePermissionDecision("read-only", workspace, toolCall, undefined, roots, allow)
   const read = (Path: string) => decide({ kind: "read", rawInput: { Path } })
-  const run = (CommandLine: string, Cwd?: string) => decide({ kind: "execute", rawInput: { CommandLine, ...(Cwd ? { Cwd } : {}) } })
+  const run = (CommandLine: string, Cwd?: string, allow?: ReadonlySet<"git" | "web">) =>
+    decide({ kind: "execute", rawInput: { CommandLine, ...(Cwd ? { Cwd } : {}) } }, allow)
+
+  // Default read-only (no readRoots passed) confines to [cwd] and blocks outside reads and cat.
+  assert.equal(evaluatePermissionDecision("read-only", workspace, { kind: "read", rawInput: { Path: join(workspace, "ok.txt") } }), "allow_once")
+  assert.equal(evaluatePermissionDecision("read-only", workspace, { kind: "read", rawInput: { Path: join(c, "note.txt") } }), "reject_once")
+  assert.equal(evaluatePermissionDecision("read-only", workspace, { kind: "execute", rawInput: { CommandLine: `cat ${c}/note.txt` } }), "reject_once")
 
   for (const path of [join(a, "note.txt"), join(b, "note.txt"), brief, "new.txt", "../a/note.txt"]) assert.equal(read(path), "allow_once", path)
   for (const path of [
@@ -464,6 +475,39 @@ test("antigravityReadRoots: the named folders are readable and nothing else is",
     [`cd ${c} && ls`], [`git -C ${c} log`], ["git log"], ["gh pr list"], [`jq . ${a}/note.txt`], [`diff -r ${a} ${b}`], ["touch x", a],
     [`cat ${a}/note.txt; cat ${c}/note.txt`], [`cat ${a}/note.txt > ${a}/copy`],
   ] as const) assert.equal(run(command, cwd), "reject_once", command)
+
+  // Explicit "git" opening allows read-only git in-repo while still blocking outside paths and repo redirects.
+  const withGit = new Set<"git" | "web">(["git"])
+  for (const [command, cwd] of [
+    ["git status"], ["git status --untracked-files=all"], ["git diff HEAD"], ["git diff origin/main...HEAD -- src/a.ts"],
+    ["git show 4f7cd06:src/worker/antigravity-acp.ts"], ["git log -n 5 --oneline"], ["git diff -C HEAD~1..HEAD"],
+    ["git --no-pager diff HEAD | head -n 5"], ["git merge-base origin/main HEAD"],
+  ] as const) assert.equal(run(command, cwd, withGit), "allow_once", `git allow: ${command}`)
+  for (const [command, cwd] of [
+    [`git -C ${c} log`], [`git -C ${a} diff ../c`], [`git --git-dir=${c}/.git log`], [`git --work-tree=${c} status`],
+    [`git diff /dev/null ${c}/note.txt`], [`git diff --no-index ${a}/note.txt ${b}/note.txt`], [`git diff --no-ind ${a}/note.txt ${b}/note.txt`],
+    [`git diff -- ${c}/note.txt`], [`git grep -f ${c}/note.txt note`], [`git grep --file=${c}/note.txt note`],
+    ["git grep --untracked note"], [`git diff ${a}/linkfile`], ["git -c core.pager=cat log"], ["git checkout ."],
+    [`git diff HEAD; cat ${c}/note.txt`],
+  ] as const) assert.equal(run(command, cwd, withGit), "reject_once", `git reject: ${command}`)
+
+  // Explicit "web" opening allows search_web and HTTP(S) fetch while blocking local paths and file:// URLs.
+  const withWeb = new Set<"git" | "web">(["web"])
+  for (const toolCall of [
+    { kind: "search", name: "search_web", title: "\"x\" on Web", rawInput: { query: "x" } },
+    { kind: "search", title: "\"x\" on Web", rawInput: { query: "x" } },
+    { kind: "fetch", rawInput: { Url: "https://example.com" } },
+    { kind: "fetch", rawInput: { url: "http://example.com" } },
+  ]) assert.equal(decide(toolCall, withWeb), "allow_once", JSON.stringify(toolCall))
+  for (const toolCall of [
+    { kind: "search", rawInput: {} },
+    { kind: "search", name: "grep_search", rawInput: { query: "x" } },
+    { kind: "search", title: "\"x\" on Web", rawInput: { query: "x", SearchPath: c } },
+    { kind: "fetch", rawInput: { Url: `file://${c}/note.txt` } },
+    { kind: "fetch", rawInput: { Url: "https://example.com", Path: c } },
+    { kind: "fetch", rawInput: {} },
+  ]) assert.equal(decide(toolCall, withWeb), "reject_once", JSON.stringify(toolCall))
+
   for (const toolCall of [
     { kind: "search", title: "\"x\" on Web", rawInput: { query: "x" } }, { kind: "fetch", rawInput: { Url: "https://example.com" } },
     { kind: "edit", rawInput: { TargetFile: join(a, "note.txt") } }, { kind: "other", title: "Run invoke_subagent", rawInput: { Prompt: "x" } },
@@ -492,19 +536,21 @@ test("antigravityReadRoots: the named folders are readable and nothing else is",
   setEnv("FAKE_AGY_REFUSAL_LOOP", "1")
   await assert.rejects(worker.runAgent(scoped, ctx), { code: "turn_incomplete" })
 
-  // The hook fails open: a call that completes without having asked ends the run.
+  // The hook fails open: a call that completes without having asked ends every read-only run (default included).
   setEnv("FAKE_AGY_SCENARIO", "single-terminal-tool")
   await assert.rejects(worker.runAgent(scoped, ctx), /without asking/)
-  assert.match((await worker.runAgent(spec, ctx)).text, /^ok:/)
+  await assert.rejects(worker.runAgent(spec, ctx), /without asking/)
+  assert.match((await worker.runAgent({ ...spec, sandbox: "workspace-write" }, ctx)).text, /^ok:/)
 
   await assert.rejects(worker.runAgent({ ...spec, antigravityReadRoots: [join(dir, "missing")] }, ctx), { code: "invalid_config" })
+  await assert.rejects(worker.runAgent({ ...spec, sandbox: "workspace-write", antigravityAllow: ["git"] }, ctx), { code: "unsupported_option" })
 })
 
 test("stable per-profile --gemini-dir holds across runs, preserves non-credential dirs, and isolates antigravity-cli", posixOnly, async (t) => {
   const { home, dataDir, worker, spec, logs } = setup(t)
   const ctx = { signal: new AbortController().signal, onProgress() {} }
 
-  await worker.runAgent(spec, ctx)
+  await worker.runAgent({ ...spec, sandbox: "workspace-write" }, ctx)
   const overlayDir = join(dataDir, "gemini-dirs-v1", "default")
   assert.equal(logs()[0].geminiDir, overlayDir)
   assert.equal(lstatSync(join(overlayDir, "antigravity-cli")).isSymbolicLink(), true)
@@ -521,7 +567,7 @@ test("stable per-profile --gemini-dir holds across runs, preserves non-credentia
   const past = new Date(Date.now() - 120_000)
   utimesSync(staleTmp, past, past)
 
-  await worker.runAgent(spec, ctx)
+  await worker.runAgent({ ...spec, sandbox: "workspace-write" }, ctx)
   const launches = logs().filter((e) => e.type === "launch")
   assert.equal(launches.length, 2)
   assert.equal(launches[1].geminiDir, overlayDir)
@@ -586,7 +632,7 @@ test("multi-profile /usage selection, probe deduplication, and runtime quota/aut
   ])
   const launchEvents = logs().filter((e) => e.type === "launch")
   assert.equal(launchEvents.every((l) => l.home === homedir() && l.home !== listed[1]!.home && l.fileTokenStorage === "true"), true)
-  assert.equal(launchEvents.every((l) => l.geminiDir === join(dataDir, "gemini-dirs-v1", "secondary")), true)
+  assert.equal(launchEvents.every((l) => l.geminiDir === join(dataDir, "gemini-dirs-ask-v1", "secondary")), true)
 
   // Deduplication: concurrent fan-out probed each signed-in profile at most once (never 'unsigned')
   const usageCalls = readFileSync(usageLog, "utf8").trim().split("\n").map((l) => JSON.parse(l))
@@ -732,12 +778,13 @@ test("background commands past end_turn are tracked until completion and continu
   const events: WorkerProgress[] = []
   const res = await worker.runAgent({
     ...spec,
+    sandbox: "workspace-write",
     schema: { type: "object", properties: { continued: { const: true } }, required: ["continued"] },
   }, {
     signal: new AbortController().signal,
     onProgress: (e) => events.push(e),
   })
-  assert.deepEqual(res.structured, { continued: true, model: "gemini-4-neon", mode: "default", profileToken: "default" })
+  assert.deepEqual(res.structured, { continued: true, model: "gemini-4-neon", mode: "accept-edits", profileToken: "default" })
   const prompts = logs().filter((e) => e.method === "session/prompt")
   assert.equal(prompts.length, 2)
   assert.match(prompts[1].params.prompt[0].text, /Background command\(s\) finished/)
@@ -748,7 +795,7 @@ test("background commands past end_turn are tracked until completion and continu
   // Failed/cancelled late background update also emits matching isError tool-result before continuing
   const bgFail = setup(t, { env: { FAKE_AGY_SCENARIO: "background", FAKE_AGY_BG_STATUS: "failed" } })
   const failEvents: WorkerProgress[] = []
-  await bgFail.worker.runAgent(bgFail.spec, { signal: new AbortController().signal, onProgress: (e) => failEvents.push(e) })
+  await bgFail.worker.runAgent({ ...bgFail.spec, sandbox: "workspace-write" }, { signal: new AbortController().signal, onProgress: (e) => failEvents.push(e) })
   assert.equal(failEvents.find((e) => e.kind === "tool-result")?.isError, true)
 
   // Cancelled or max_tokens turn drains open calls without waiting on background
@@ -765,11 +812,11 @@ test("background commands past end_turn are tracked until completion and continu
   // Initial tool_call arriving already in a terminal status closes immediately without waiting as background
   const fast = setup(t, { env: { FAKE_AGY_SCENARIO: "single-terminal-tool" } })
   const fastEvents: WorkerProgress[] = []
-  const fastRes = await fast.worker.runAgent(fast.spec, {
+  const fastRes = await fast.worker.runAgent({ ...fast.spec, sandbox: "workspace-write" }, {
     signal: new AbortController().signal,
     onProgress: (e) => fastEvents.push(e),
   })
-  assert.equal(fastRes.text, "ok:gemini-4-neon:medium:default:default")
+  assert.equal(fastRes.text, "ok:gemini-4-neon:medium:accept-edits:default")
   assert.equal(fast.logs().filter((e) => e.method === "session/prompt").length, 1)
   assert.deepEqual(fastEvents.find((e) => e.kind === "tool-result"), {
     kind: "tool-result",
@@ -784,7 +831,7 @@ test("systemPrompt.append uses _meta when advertised, falls back to prompt, and 
   const ctx = { signal: new AbortController().signal, onProgress() {} }
 
   const withAppend = setup(t)
-  await withAppend.worker.runAgent({ ...withAppend.spec, instructions: "SYS_META_INSTR" }, ctx)
+  await withAppend.worker.runAgent({ ...withAppend.spec, sandbox: "workspace-write", instructions: "SYS_META_INSTR" }, ctx)
   const sessionNew = withAppend.logs().find((e) => e.method === "session/new")
   assert.equal(sessionNew.params._meta.antigravity.systemPrompt.append, "SYS_META_INSTR")
   const firstPrompt = withAppend.logs().find((e) => e.method === "session/prompt").params.prompt[0].text
@@ -994,7 +1041,7 @@ test("handles real agy 1.5.27 /usage buckets without reset_time, soft quota fall
   }))
   const secRes = await sanSec.worker.runAgent(sanSec.spec, ctx)
   assert.equal(secRes.text, "ok:gemini-4-neon:medium:default:secondary")
-  assert.equal(sanSec.logs().find((e) => e.type === "launch")?.geminiHome, join(sanSec.dataDir, "gemini-dirs-v1", "secondary"))
+  assert.equal(sanSec.logs().find((e) => e.type === "launch")?.geminiHome, join(sanSec.dataDir, "gemini-dirs-ask-v1", "secondary"))
 
   // Quota error AFTER a tool call must NOT re-run side effects on another profile
   const afterTool = setup(t, { extraProfiles: [{ label: "secondary", signedIn: true }] })
@@ -1052,21 +1099,21 @@ test("background edge cases (perm during wait, duplicate terminal dedup, exit/ti
   // Background permission request evaluated; duplicate terminal & unknown updates deduplicated/ignored
   const bgDup = setup(t, { env: { FAKE_AGY_SCENARIO: "background", FAKE_AGY_BG_DUP_AND_PERM: "1" } })
   const dupEvents: WorkerProgress[] = []
-  await bgDup.worker.runAgent(bgDup.spec, { signal: ctx.signal, onProgress: (e) => dupEvents.push(e) })
+  await bgDup.worker.runAgent({ ...bgDup.spec, sandbox: "workspace-write" }, { signal: ctx.signal, onProgress: (e) => dupEvents.push(e) })
   assert.equal(dupEvents.filter((e) => e.kind === "tool-result").length, 1)
   assert.equal(bgDup.logs().find((e) => e.type === "bgPermOutcome")?.outcome?.optionId, "do-not-run")
 
   // Process exit during background wait -> transport_error
   const bgExit = setup(t, { env: { FAKE_AGY_SCENARIO: "background", FAKE_AGY_BG_EXIT: "1" } })
-  await assert.rejects(bgExit.worker.runAgent(bgExit.spec, ctx), { code: "transport_error" })
+  await assert.rejects(bgExit.worker.runAgent({ ...bgExit.spec, sandbox: "workspace-write" }, ctx), { code: "transport_error" })
 
   // Background wait timeout -> request_timeout
   const bgHang = setup(t, { env: { FAKE_AGY_SCENARIO: "background", FAKE_AGY_BG_HANG: "1" }, backgroundTimeoutMs: 120 })
-  await assert.rejects(bgHang.worker.runAgent(bgHang.spec, ctx), { code: "request_timeout" })
+  await assert.rejects(bgHang.worker.runAgent({ ...bgHang.spec, sandbox: "workspace-write" }, ctx), { code: "request_timeout" })
 
   // Exceeding continuation cap fails immediately before waiting on 6th background command
   const bgLoop = setup(t, { env: { FAKE_AGY_SCENARIO: "background", FAKE_AGY_BG_LOOP: "1" } })
-  await assert.rejects(bgLoop.worker.runAgent(bgLoop.spec, ctx), { code: "turn_incomplete" })
+  await assert.rejects(bgLoop.worker.runAgent({ ...bgLoop.spec, sandbox: "workspace-write" }, ctx), { code: "turn_incomplete" })
 
   // setTestEnv called twice in the same test restores original pre-test env cleanly
   const beforePath = process.env.PATH

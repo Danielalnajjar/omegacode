@@ -86,7 +86,7 @@ const verify = (finding) =>
       `- REFUTED: false positive — mis-read code, already handled, intended behavior, or not present.\n` +
       `Default toward REFUTED when the finding is vague or you cannot locate the code it describes.\n\n` +
       `Finding (JSON):\n${JSON.stringify(finding, null, 2)}`,
-    { label: `verify: ${finding.title.slice(0, 40)}`, phase: "Verify", schema: VERDICT_SCHEMA },
+    { label: `verify: ${finding.title.slice(0, 40)}`, phase: "Verify", schema: VERDICT_SCHEMA, antigravityAllow: ["git"] },
   ).then((v) =>
     v.verdict === "REFUTED"
       ? { refuted: true }
@@ -112,7 +112,7 @@ const verifiedByAngle = await pipeline(
         `pinpoint it, a short title, why it is a real problem through this lens, and a severity ` +
         `(critical|high|medium|low). Only report issues you can point to in the code — no ` +
         `speculation, no style nits.`,
-      { label: `find: ${angleName(angle)}`, phase: "Review", schema: FINDING_SCHEMA },
+      { label: `find: ${angleName(angle)}`, phase: "Review", schema: FINDING_SCHEMA, antigravityAllow: ["git"] },
     ),
   (review, angle) => {
     const name = angleName(angle)
@@ -171,7 +171,7 @@ if (params.gapSweep) {
       `Look for what they missed: cross-cutting issues, interactions between changes, anything in ` +
       `the changed code that no single angle would catch. Up to ${params.maxPerAngle} findings, ` +
       `same bar: concrete, code-anchored, no nits.`,
-    { label: "gap-sweep", phase: "Sweep", schema: FINDING_SCHEMA },
+    { label: "gap-sweep", phase: "Sweep", schema: FINDING_SCHEMA, antigravityAllow: ["git"] },
   )
   const rawSweep = Array.isArray(sweep?.findings) ? sweep.findings : []
   const sweepCandidates = rawSweep.slice(0, params.maxPerAngle)

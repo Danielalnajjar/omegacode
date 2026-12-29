@@ -141,7 +141,7 @@ if (built.length === 1) {
         `${JSON.stringify(verdicts.map((v) => ({ winner: v.winner, scoreA: v.scoreA, scoreB: v.scoreB, reasoning: v.reasoning })), null, 2)}\n\n` +
         `You are the tie-break. Weigh their reasoning against the actual diffs and make the final ` +
         `call — "tie" only as a last resort.`,
-      { label: "tie-break", phase: "Judge", effort: "xhigh", schema: JUDGE_SCHEMA },
+      { label: "tie-break", phase: "Judge", effort: "xhigh", schema: JUDGE_SCHEMA, antigravityAllow: ["git"] },
     )
     verdicts.push({ judge: "tie-break", ...tiebreak })
     winnerSlot = tiebreak.winner === "tie" ? null : tiebreak.winner
@@ -178,7 +178,7 @@ const report = await agent(
         `other implementation worth grafting — read its diff (git diff HEAD...<branch>) and name ` +
         `specific files or ideas; and exact next steps (git commands to inspect each branch, merge the ` +
         `winner, cherry-pick grafts). Both worktree branches are preserved.`),
-  { label: "report", phase: "Report" },
+  { label: "report", phase: "Report", antigravityAllow: ["git"] },
 )
 
 return {

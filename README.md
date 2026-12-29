@@ -100,9 +100,10 @@ Provider-native options stay deliberately provider-specific:
   and there is no network. A plain `gh` read, alone or piped into readers such as `jq`, still reaches
   GitHub. On a host that cannot start the sandbox only plain read commands run. Such an agent calls no
   MCP tool unless the call names it: `claudeMcpTools: ["mcp__btca__ask"]`, exact names only.
-- Antigravity: `antigravityReadRoots: ["/abs/folder"]` limits a `read-only` agent to its `cwd` and the named
-  absolute paths. OmegaCode launches `agy` with a hook that makes it ask before every tool call, and refuses
-  any path that resolves elsewhere.
+- Antigravity: every `read-only` agent is limited by default to its `cwd` (OmegaCode launches `agy`
+  with a hook that makes it ask before every tool call, and refuses any path that resolves elsewhere).
+  `antigravityReadRoots: ["/abs/folder"]` adds extra absolute paths it may read, and
+  `antigravityAllow: ["git" | "web"]` explicitly opens read-only `git` in the repository or web search/fetch.
 - Grok: `grokAgent` selects a user-level agent by name (for example `"librarian"`), loading
   its prompt, tools, disallowed tools, and MCP servers. Isolated Grok runs reject this option.
 - Claude Code: on macOS, a call without `claudeProfile` launches through
@@ -296,15 +297,18 @@ rejects `xhigh`). Unsuffixed models with no `thought_level` selector (such as
 `low`, `high`, or `xhigh`.
 
 Sandbox enforcement fails closed on permission requests and file paths: `read-only` maps to
-ACP mode `default` (denying edits, mutations, unknown tool kinds, and outside-`cwd` file paths,
-with `execute` allowing only plain read commands, judged on their exact arguments, with no `cd` and an in-`cwd` `Cwd`),
+ACP mode `default` with a hook overlay (`gemini-dirs-ask-v1`) that makes `agy` ask before every
+tool call, confining reads and plain shell readers (`ls`, `find`, `fd`, `rg`, `grep`, `cat`, etc.)
+to `cwd` (plus any `antigravityReadRoots`) including through symlinks and `..`, with no `git`, web
+search, subagents, or MCP unless opened via `antigravityAllow: ["git"]` or `["web"]`.
 `workspace-write` maps to `accept-edits` (enforcing `cwd` containment on file tools including
 `~` expansion, rejecting `$HOME`/`${HOME}`/`~user` and symlink escapes, plus best-effort
 outside-`cwd` Bash write detection without an OS sandbox), and `danger-full-access` alone
 maps to `auto`. When multiple signed-in profiles exist (`default` under `~/.gemini` and extras
 under `~/.gemini-profiles/<label>`), OmegaCode selects the profile with the most `/usage`
 headroom, keeps a stable per-profile `--gemini-dir` under
-`$OMEGACODE_HOME/antigravity/gemini-dirs-v1/<profile>` to preserve the prompt prefix cache,
+`$OMEGACODE_HOME/antigravity/gemini-dirs-v1/<profile>` (or `gemini-dirs-ask-v1/<profile>` for
+`read-only`) to preserve the prompt prefix cache,
 and falls back to another profile before side effects begin. Background commands that outlive
 `end_turn` are tracked until completion before continuing the session.
 

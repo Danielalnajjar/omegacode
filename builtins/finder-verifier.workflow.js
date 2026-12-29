@@ -196,6 +196,7 @@ const angleResults = await pipeline(
         `real problem through this angle, and severity (critical|high|medium|low). Skip style nits.`,
       {
         ...finderSpec,
+        ...(finderSpec.provider === undefined || finderSpec.provider === "acp-antigravity" ? { antigravityAllow: ["git"] } : {}),
         label: `find: ${angleLabel(angle)}`,
         phase: "Find",
         schema: FINDING_SCHEMA,
@@ -220,6 +221,7 @@ const angleResults = await pipeline(
             `Candidate finding (JSON):\n${JSON.stringify({ ...candidate, angle: name }, null, 2)}`,
           {
             ...verifierSpec,
+            ...(verifierSpec.provider === undefined || verifierSpec.provider === "acp-antigravity" ? { antigravityAllow: ["git"] } : {}),
             label: `verify: ${candidate.title.slice(0, 40)}`,
             phase: "Verify",
             schema: VERDICT_SCHEMA,

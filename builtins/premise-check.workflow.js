@@ -238,12 +238,14 @@ const challengePrompt =
   `missing constraints, and cheaper/simpler alternatives. Anchor every claim in exact files, symbols, ` +
   `or configs you read, and state the concrete read-only check that settles any uncertainty.`
 
+const planReadRoots = /^\/[^\s\r\n]+$/.test(plan) ? [plan] : null
 const challenge = (c) =>
   agent(challengePrompt, {
     provider: c.provider,
     model: c.model,
     effort: c.effort,
     ...(c.claudeProfile ? { claudeProfile: c.claudeProfile } : {}),
+    ...(c.provider === "acp-antigravity" && planReadRoots ? { antigravityReadRoots: planReadRoots } : {}),
     key: challengeKey(c),
     label: `challenge: ${c.name}`,
     phase: "Challenge",
@@ -393,6 +395,7 @@ const synthesis = await agent(
     model: synthSource.model,
     effort: synthSource.effort,
     ...(synthSource.claudeProfile ? { claudeProfile: synthSource.claudeProfile } : {}),
+    ...(synthSource.provider === "acp-antigravity" && planReadRoots ? { antigravityReadRoots: planReadRoots } : {}),
     label: "synthesize premise check",
     phase: "Synthesize",
     schema: SYNTH_SCHEMA,

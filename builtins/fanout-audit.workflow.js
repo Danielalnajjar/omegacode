@@ -68,6 +68,8 @@ const resolveOptionalSpec = (input, topClaudeProfile, fieldName, fallbackSpec, d
     model,
     ...(effort ? { effort } : {}),
     ...(provider === "claude-code" && profile ? { claudeProfile: profile } : {}),
+    ...(input.antigravityReadRoots !== undefined ? { antigravityReadRoots: input.antigravityReadRoots } : {}),
+    ...(input.antigravityAllow !== undefined ? { antigravityAllow: input.antigravityAllow } : {}),
   }
 }
 

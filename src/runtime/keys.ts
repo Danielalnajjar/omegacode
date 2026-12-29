@@ -76,6 +76,7 @@ export interface KeyedFields {
   codexPlugins?: readonly string[]
   claudeMcpTools?: readonly string[]
   antigravityReadRoots?: readonly string[]
+  antigravityAllow?: readonly string[]
   worktree: unknown
 }
 
@@ -102,6 +103,7 @@ export function keyedSpec(spec: KeyedSpecInput, worktree: unknown): KeyedFields 
     ...(spec.codexMcpServers !== undefined ? { codexMcpServers: spec.codexMcpServers } : {}),
     ...(spec.claudeMcpTools !== undefined ? { claudeMcpTools: spec.claudeMcpTools } : {}),
     ...(spec.antigravityReadRoots !== undefined ? { antigravityReadRoots: spec.antigravityReadRoots } : {}),
+    ...(spec.antigravityAllow !== undefined ? { antigravityAllow: spec.antigravityAllow } : {}),
     ...(spec.codexPlugins !== undefined ? { codexPlugins: spec.codexPlugins } : {}),
     ...(spec.codexPermissions !== undefined ? { codexPermissions: spec.codexPermissions } : {}),
     ...(spec.museExecutionProfile !== undefined ? { museExecutionProfile: spec.museExecutionProfile } : {}),
@@ -131,6 +133,7 @@ export interface KeyedSpecInput {
   codexPlugins?: readonly string[]
   claudeMcpTools?: readonly string[]
   antigravityReadRoots?: readonly string[]
+  antigravityAllow?: readonly string[]
   codexPermissions?: string
   museExecutionProfile?: string
 }

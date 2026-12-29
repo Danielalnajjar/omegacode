@@ -887,6 +887,27 @@ test("antigravityReadRoots takes absolute paths on a read-only Antigravity call"
   }
 })
 
+test("antigravityAllow validates openings and drops them when inheriting another provider", async () => {
+  const b = build()
+  try {
+    const agy = `provider: "acp-antigravity", model: "gemini-4-neon"`
+    await assert.rejects(runBody(b, `return await agent("x", { provider: "codex", model: "gpt-5", antigravityAllow: ["git"] })`), /applies to read-only acp-antigravity agents/)
+    await assert.rejects(runBody(b, `return await agent("x", { ${agy}, sandbox: "workspace-write", antigravityAllow: ["git"] })`), /applies to read-only acp-antigravity agents/)
+    await assert.rejects(runBody(b, `return await agent("x", { ${agy}, worktree: true, antigravityAllow: ["git"] })`), /without `worktree`/)
+    await assert.rejects(runBody(b, `return await agent("x", { ${agy}, antigravityAllow: ["shell"] })`), /antigravityAllow accepts git, web/)
+    await assert.rejects(runBody(b, `return await agent("x", { antigravityAllow: ["shell"] })`), /antigravityAllow accepts git, web/)
+    await assert.rejects(runBody(b, `return await agent("x", { ${agy}, antigravityAllow: "git" })`), /must be an array/)
+    assert.equal(b.worker.calls.length, 0)
+    // Inheriting non-antigravity default (codex) drops the opening cleanly for provider-agnostic workflows.
+    await runBody(b, `return await agent("x", { antigravityAllow: ["git"] })`)
+    assert.equal(b.worker.calls.at(-1)!.antigravityAllow, undefined)
+    await runBody(b, `return await agent("x", { ${agy}, antigravityAllow: ["git", "web", "git"] })`)
+    assert.deepEqual([...b.worker.calls.at(-1)!.antigravityAllow!], ["git", "web"])
+  } finally {
+    b.cleanup()
+  }
+})
+
 test("H14: agent() rejects invalid provider/sandbox/effort/approval/serviceTier/profile values at spec resolution", async () => {
   // Workflow bodies are untyped JS: an unvalidated `sandbox: "readonly"` (typo for "read-only")
   // falls off the worker policy switches and is treated as writable — read-only silently bypassed.

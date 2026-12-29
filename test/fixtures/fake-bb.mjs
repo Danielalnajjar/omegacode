@@ -9,7 +9,9 @@
 // $FAKE_BB_XLARGE_UNAVAILABLE holds a refusal reason for size xlarge. A terminal created with --id
 // on a VM runs its --command there (fake-terminal.mjs), as OmegaCode's relay terminals need;
 // BB takes the first spawn named $FAKE_BB_SPAWN_UNANSWERED but its answer is lost; with
-// $FAKE_BB_ARCHIVE_FAIL set, archiving fails. The first VM named $FAKE_BB_STUCK stays in "provisioning". A VM whose home has a `lost` file is disconnected, as a suspended one is.
+// $FAKE_BB_ARCHIVE_FAIL set, archiving fails. The first VM named $FAKE_BB_STUCK stays in "provisioning". A VM whose home has a `lost` file is disconnected.
+// One with a `suspended` file is suspended, its terminals ended, until its
+// thread gets a message; with $FAKE_BB_RESUME_FAIL set it stays suspended.
 // With $FAKE_BB_MOVED_TO set, only a call whose $BB_SERVER_URL is that address reaches the server.
 // `terminal send --stdin` and `terminal wait --since-seq` reach it, with byte offsets as sequences.
 
@@ -75,6 +77,7 @@ const save = () => {
   writeFileSync(statePath + ".tmp", JSON.stringify(state, null, 2))
   renameSync(statePath + ".tmp", statePath)
 }
+const suspended = (vm) => existsSync(join(vm.home, "suspended"))
 const liveVms = () => state.threads.filter((t) => t.vm && !t.archivedAt).map((t) => t.vm)
 let failure
 const [noun, verb] = args
@@ -88,7 +91,20 @@ if (noun === "status") {
   out(reason ? { available: false, reason } : { available: true, reason: null })
 } else if (noun === "machine" && verb === "list") {
   // As in BB, thread VMs are ephemeral machines, listed only with --all.
-  out([{ id: "host_local", name: "Local", status: "connected" }, ...(args.includes("--all") ? liveVms().map((vm) => ({ id: vm.hostId, name: vm.hostId, status: existsSync(join(vm.home, "lost")) ? "disconnected" : "connected" })) : [])])
+  out([{ id: "host_local", name: "Local", status: "connected" }, ...(args.includes("--all") ? liveVms().map((vm) => ({ id: vm.hostId, name: vm.hostId, status: existsSync(join(vm.home, "lost")) || suspended(vm) ? "disconnected" : "connected", lifecycle: { phase: suspended(vm) ? "suspended" : "active" } })) : [])])
+} else if (noun === "machine" && verb === "resume") {
+  failure = "HTTP 403: forbidden"
+} else if (noun === "thread" && verb === "tell") {
+  const vm = state.threads.find((t) => t.id === args[2] && !t.archivedAt)?.vm
+  if (!vm) failure = `thread ${args[2]} not found`
+  else {
+    if (suspended(vm) && !process.env.FAKE_BB_RESUME_FAIL) {
+      for (const terminal of state.terminals) if (terminal.hostId === vm.hostId) terminal.open = false
+      save()
+      rmSync(join(vm.home, "suspended"))
+    }
+    out({ ok: true })
+  }
 } else if (noun === "thread" && verb === "spawn" && !flag("--model")) {
   // As in BB: a thread-VM provider has no machine yet to list a default model from.
   failure = "Failed to create thread: HTTP 400: Pick a model"
@@ -141,6 +157,7 @@ if (noun === "status") {
 } else if (noun === "terminal" && verb === "create") {
   const vm = liveVms().find((v) => v.hostId === flag("--machine"))
   if (!vm) failure = `machine ${flag("--machine")} not found`
+  else if (suspended(vm)) failure = `machine ${vm.hostId} is suspended`
   else {
     const terminalId = flag("--id") ?? `term_${randomBytes(5).toString("hex")}`
     const terminal = { terminalId, hostId: vm.hostId, command: flag("--command"), open: true }

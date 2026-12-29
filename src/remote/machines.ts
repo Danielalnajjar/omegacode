@@ -61,6 +61,8 @@ export interface LiveMachine {
   id: string
   name: string
   status: string
+  /** BB's lifecycle of a machine a provider created: active, suspending, suspended, resuming, removing… */
+  lifecycle?: { phase?: string }
 }
 
 /** What resolution needs from the outside world. Tests replace every member. */

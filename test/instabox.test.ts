@@ -201,6 +201,42 @@ test("a VM that answers again keeps its agent and checkout; only the turn is rep
   assert.deepEqual(git(f.repo, ["log", "--format=%s", "main..feat/one"]).split("\n"), ["add second-one.txt", "add one.txt"])
 })
 
+/** Suspend the run's VM while its agent has an uncommitted file there. */
+async function suspendWithWork(f: Fixture): Promise<void> {
+  await commitArrived(f)
+  const { home } = threads(f)[0]!.vm
+  const worktrees = join(home, ".omegacode", "remote", "worktrees")
+  const checkout = readdirSync(worktrees, { withFileTypes: true }).find((e) => e.isDirectory())!.name
+  writeFileSync(join(worktrees, checkout, "uncommitted.txt"), "work\n")
+  writeFileSync(join(home, "suspended"), "")
+}
+
+test("a suspended VM is resumed, not replaced, and its agent goes on with its uncommitted work", async (t) => {
+  const f = setup(t)
+  const file = workflow(f, `return await agent("resumable:one.txt", { machine: "instabox-1", worktree: "feat/one" })`, `["instabox-1"]`)
+  const running = runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed, lostGraceMs: 0 })
+  await suspendWithWork(f)
+  const outcome = await running
+  assert.equal(outcome.status, "completed", outcome.error)
+  assert.equal(threads(f).length, 1, "no replacement")
+  assert.equal(git(f.repo, ["show", "feat/one:uncommitted.txt"]), "work")
+  assert.deepEqual(git(f.repo, ["log", "--format=%s", "main..feat/one"]).split("\n"), ["add second-one.txt", "add one.txt"])
+  assert.deepEqual(bbCalls(f).filter((c) => c[1] === "tell").map((c) => c[2]), [threads(f)[0]!.id], "BB resumes a VM for a message to its thread")
+  assert.ok(threads(f).every((h) => h.archivedAt !== null))
+})
+
+test("a suspended VM that BB cannot resume is replaced, and its agent continues from the commits it had sent", async (t) => {
+  const f = setup(t, { FAKE_BB_RESUME_FAIL: "1" })
+  const file = workflow(f, `return await agent("resumable:one.txt", { machine: "instabox-1", worktree: "feat/one" })`, `["instabox-1"]`)
+  const running = runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: { max: 1, ttlMs: 600_000 }, lostGraceMs: 0, wakeLimitMs: 0 })
+  await suspendWithWork(f)
+  const outcome = await running
+  assert.equal(outcome.status, "completed", outcome.error)
+  assert.equal(threads(f).length, 2)
+  assert.deepEqual(git(f.repo, ["log", "--format=%s", "main..feat/one"]).split("\n"), ["add second-one.txt", "add one.txt"])
+  assert.ok(threads(f).every((h) => h.archivedAt !== null))
+})
+
 test("when a lost VM cannot be replaced, the agent fails and its commits are still on its branch", async (t) => {
   const f = setup(t)
   const file = workflow(f, `return await agent("resumable:one.txt", { machine: "instabox-1", worktree: "feat/one" })`, `["instabox-1"]`)

@@ -309,6 +309,15 @@ export class Instaboxes {
     return terminalId
   }
 
+  /**
+   * Have BB resume a name's suspended VM, whose disk it kept, by giving the holder thread a turn: BB refuses
+   * `bb machine resume` to a machine. Resolves once BB has the message. The turn also keeps the idle sweep off the VM
+   * for 15 minutes, in which a renewal opens the keep-awake terminal again.
+   */
+  async wake(name: string, signal: AbortSignal): Promise<void> {
+    await bbWaiting(["thread", "tell", this.record!.threads[name]!, "This message only wakes this machine. Do nothing, send no message to any thread, and reply here with the single word OK.", "--json"], signal)
+  }
+
   private stopRenewing(name: string): void {
     clearInterval(this.renewals.get(name))
     this.renewals.delete(name)

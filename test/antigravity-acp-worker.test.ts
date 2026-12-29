@@ -448,7 +448,7 @@ test("antigravityReadRoots: the named folders are readable and nothing else is",
 
   for (const path of [join(a, "note.txt"), join(b, "note.txt"), brief, "new.txt", "../a/note.txt"]) assert.equal(read(path), "allow_once", path)
   for (const path of [
-    join(c, "note.txt"), join(a, "linkfile"), join(a, "linkdir", "note.txt"), join(a, "..", "c", "note.txt"), "../c/note.txt", dir, "/etc/hostname",
+    `${a}/linkdir/../c/note.txt`, `${a}/linkdir/../b/../c/note.txt`, `${a}/linkdir/../note.txt`, join(c, "note.txt"), join(a, "linkfile"), join(a, "linkdir", "note.txt"), join(a, "..", "c", "note.txt"), "../c/note.txt", dir, "/etc/hostname",
     `file://${c}/note.txt`, "~/.ssh/id_rsa",
   ]) assert.equal(read(path), "reject_once", path)
 
@@ -461,13 +461,15 @@ test("antigravityReadRoots: the named folders are readable and nothing else is",
     ["cat *", a], ["cat */note.txt", a], ["cat ~/.ssh/id_rsa"], ["cat $HOME/x"], [`cat < ${c}/note.txt`], [`grep -R note ${a}`], [`grep -nR note ${a}`],
     [`grep --dereference-recursive note ${a}`], [`rg -L note ${a}`], [`rg --follow note ${a}`], [`find -L ${a}`], [`find ${a} -follow`], [`fd -L note ${a}`],
     [`ls -L ${a}`], [`grep -f${c}/note.txt x`, a], [`grep -nf../c/note.txt x`, a], [`rg --file=${c}/note.txt x`, a], [`wc --files0-from=note.txt`, a],
+    [`cat ${a}/linkdir/../secret.txt`], ["cat linkdir/../note.txt", a], ["ls", `${a}/linkdir/..`], ["ls", "~"], ["ls", "$HOME"],
+    [`grep -rS note ${a}`], [`grep -r -S note ${a}`], [`fd -C ${a}/sub note ../c`], [`fd --base-directory=${a} note`],
     [`cd ${c} && ls`], [`git -C ${c} log`], ["git log"], ["gh pr list"], [`jq . ${a}/note.txt`], [`diff -r ${a} ${b}`], ["touch x", a],
     [`cat ${a}/note.txt; cat ${c}/note.txt`], [`cat ${a}/note.txt > ${a}/copy`],
   ] as const) assert.equal(run(command, cwd), "reject_once", command)
   for (const toolCall of [
     { kind: "search", title: "\"x\" on Web", rawInput: { query: "x" } }, { kind: "fetch", rawInput: { Url: "https://example.com" } },
     { kind: "edit", rawInput: { TargetFile: join(a, "note.txt") } }, { kind: "other", title: "Run invoke_subagent", rawInput: { Prompt: "x" } },
-    { kind: "execute", rawInput: {} }, { kind: "read", rawInput: {} },
+    { kind: "execute", rawInput: {} }, { kind: "execute", rawInput: { CommandLine: "ls", Cwd: a, cwd: c } }, { kind: "read", rawInput: {} },
   ]) assert.equal(decide(toolCall), "reject_once", JSON.stringify(toolCall))
   assert.equal(decide({ kind: "other", title: "Run update_steps", rawInput: { steps: [] } }), "allow_once")
 

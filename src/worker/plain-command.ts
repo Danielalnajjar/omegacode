@@ -227,10 +227,10 @@ const SCOPED_READERS: Record<string, RegExp | undefined> = {
   cat: undefined, head: undefined, tail: undefined, stat: undefined, cut: undefined, tr: undefined, sort: undefined, uniq: undefined, echo: undefined, pwd: undefined,
   wc: /^--f/,
   ls: /^(?:-[^-]*[LH]|--de)/,
-  grep: /^(?:-[^-]*R|--de)/,
+  grep: /^(?:-[^-]*[RS]|--de)/, // -S follows links in the grep of macOS
   rg: /^(?:-[^-]*L|--fo)/,
   find: /^-(?:[LH]|follow)/,
-  fd: /^(?:-[^-]*L|--fo)/,
+  fd: /^(?:-[^-]*[LC]|--fo|--ba)/, // -C changes the folder its other paths start from
 }
 
 /**

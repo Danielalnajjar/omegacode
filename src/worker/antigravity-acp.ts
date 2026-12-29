@@ -1,6 +1,7 @@
+import { realpathSync } from "node:fs"
 import { realpath } from "node:fs/promises"
 import { homedir } from "node:os"
-import { join, resolve } from "node:path"
+import { isAbsolute, join, parse, resolve } from "node:path"
 import { emptyUsage, type AgentResult, type AgentSpec, type Effort, type Sandbox } from "../dsl/types.js"
 import {
   antigravityProfileEnv,
@@ -969,6 +970,21 @@ async function applySessionSelection(
   }
 }
 
+/** The path the system opens: ".." after a link leaves the link's target, not the folder that holds the link. */
+function followPath(base: string, path: string): string {
+  let current = isAbsolute(path) ? parse(path).root : base
+  for (const part of path.split(/[\\/]/)) {
+    if (part === "" || part === ".") continue
+    const next = join(current, part)
+    try {
+      current = realpathSync(next)
+    } catch {
+      current = next
+    }
+  }
+  return current
+}
+
 export function evaluatePermissionDecision(
   sandbox: Sandbox,
   cwd: string,
@@ -991,8 +1007,10 @@ export function evaluatePermissionDecision(
   const rawInputs = calls.map((c) => asRecord(c.rawInput)).filter((r): r is Record<string, unknown> => r !== undefined)
 
   if (readRoots) {
+    // A tool may drop "link/.." from a path before it opens it or let the system follow the link first: both must be inside.
     const insideFrom = (base: string) => (path: string) =>
-      !/^[a-z][a-z0-9+.-]*:\/\//i.test(path) && readRoots.some((root) => withinCwd(root, resolve(base, path)))
+      !/^[a-z][a-z0-9+.-]*:\/\//i.test(path)
+      && [resolve(base, path), followPath(base, path)].every((target) => readRoots.some((root) => withinCwd(root, target)))
     if (kind === "other") return calls.every((c) => c.title === "Run update_steps") ? "allow_once" : "reject_once"
     if (kind === "read" || kind === "search") {
       const paths = extractPaths(locations, rawInputs, READ_PATH_KEYS)
@@ -1000,10 +1018,12 @@ export function evaluatePermissionDecision(
     }
     if (kind === "execute") {
       const allowed = rawInputs.length > 0 && rawInputs.every((input) => {
-        const base = input.Cwd ?? input.cwd ?? cwd
+        const bases = [input.Cwd, input.cwd].filter((dir) => dir !== undefined)
+          .map((dir) => typeof dir === "string" ? normalizeCandidatePath(dir) : null)
         const cmds = readCommands([input])
-        return typeof base === "string" && insideFrom(cwd)(base)
-          && cmds !== undefined && cmds.every((cmd) => readsOnlyInside(cmd, insideFrom(resolve(cwd, base))))
+        return cmds !== undefined && (bases.length > 0 ? bases : [cwd]).every((base) =>
+          base !== null && insideFrom(cwd)(base)
+          && cmds.every((cmd) => readsOnlyInside(cmd, insideFrom(followPath(cwd, base)))))
       })
       return allowed ? "allow_once" : "reject_once"
     }

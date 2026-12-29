@@ -571,6 +571,25 @@ test("two collections of one attempt run one after the other, so a salvage never
   })
 })
 
+test("after a restart of the machine, an earlier agent's recorded pids are not signalled", async () => {
+  await withFixture(async (f) => {
+    await runWorkflow({ file: workflow(f, `return await agent("commit:x.txt", { machine: "Far" })`), quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: f.transport })
+    const machine: RemoteMachine = { hostId: "host_far", label: "Far", ssh: "far" }
+    const repoKey = readdirSync(join(f.farHome, "remote", "repos"))[0]!.replace(/\.git$/, "")
+    const base = git(f.repo, ["rev-parse", "HEAD"])
+    await remoteCall({ machine, transport: f.transport, command: "prepare", request: { repoKey, name: "boot-1", base, generation: 1, branches: {}, payloadBytes: 0 } })
+    const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" })
+    try {
+      writeFileSync(join(f.farHome, "remote", "worktrees", "boot-1.pid"), JSON.stringify({ supervisor: bystander.pid, group: bystander.pid, boot: "an earlier boot" }))
+      await remoteCall({ machine, transport: f.transport, command: "collect", request: { repoKey, name: "boot-1", base, index: 1 }, onBytes: () => {} })
+      assert.deepEqual([bystander.exitCode, bystander.signalCode], [null, null])
+      process.kill(bystander.pid!, 0)
+    } finally {
+      bystander.kill("SIGKILL")
+    }
+  })
+})
+
 test("a prepare whose reply is lost leaves no worktree behind", async () => {
   await withFixture(async (f) => {
     // The helper finishes and answers, but the answer never reaches the run.

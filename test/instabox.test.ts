@@ -13,7 +13,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { runWorkflow } from "../src/runtime/run.ts"
-import { instaboxNames, instaboxSizes, parseTtl, reaperMain } from "../src/remote/instabox.ts"
+import { instaboxNames, instaboxSizes, parseTtl, reaperMain, RENEW_EVERY_MS } from "../src/remote/instabox.ts"
 import { setTestEnv } from "./test-env.ts"
 import { signinFailure } from "../src/runtime/preflight.ts"
 import { AgentError } from "../src/worker/index.ts"
@@ -139,8 +139,6 @@ test("each declared instabox gets one holder VM, agents' commits come back, and 
   assert.ok(held.every((h) => h.archivedAt !== null), "every holder thread is archived")
   const keepAwake = bbCalls(f).filter((c) => c[0] === "terminal" && c[1] === "create")
   assert.equal(keepAwake.length, 2)
-  // Awake past the TTL (600 s) for the reaper's grace, so salvage after a TTL stop is not suspended.
-  assert.ok(keepAwake.every((c) => Number(/^sleep (\d+)$/.exec(c[c.indexOf("--command") + 1]!)?.[1]) > 600))
   assert.equal(bbCalls(f).filter((c) => c[0] === "terminal" && c[1] === "close").length, 2)
   // Three agents, three branches, each with its own commit; the agents ran on the VMs.
   const branches = git(f.repo, ["for-each-ref", "--format=%(refname:short)", "refs/heads/aw/"]).split("\n")
@@ -201,6 +199,42 @@ test("a VM that answers again keeps its agent and checkout; only the turn is rep
   assert.equal(threads(f).length, 1)
   assert.deepEqual(vmLog(threads(f)[0]!, "calls.log"), ["resumable:one.txt", "resumable:one.txt"])
   assert.deepEqual(git(f.repo, ["log", "--format=%s", "main..feat/one"]).split("\n"), ["add second-one.txt", "add one.txt"])
+})
+
+/** Suspend the run's VM while its agent has an uncommitted file there. */
+async function suspendWithWork(f: Fixture): Promise<void> {
+  await commitArrived(f)
+  const { home } = threads(f)[0]!.vm
+  const worktrees = join(home, ".omegacode", "remote", "worktrees")
+  const checkout = readdirSync(worktrees, { withFileTypes: true }).find((e) => e.isDirectory())!.name
+  writeFileSync(join(worktrees, checkout, "uncommitted.txt"), "work\n")
+  writeFileSync(join(home, "suspended"), "")
+}
+
+test("a suspended VM is resumed, not replaced, and its agent goes on with its uncommitted work", async (t) => {
+  const f = setup(t)
+  const file = workflow(f, `return await agent("resumable:one.txt", { machine: "instabox-1", worktree: "feat/one" })`, `["instabox-1"]`)
+  const running = runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed, lostGraceMs: 0 })
+  await suspendWithWork(f)
+  const outcome = await running
+  assert.equal(outcome.status, "completed", outcome.error)
+  assert.equal(threads(f).length, 1, "no replacement")
+  assert.equal(git(f.repo, ["show", "feat/one:uncommitted.txt"]), "work")
+  assert.deepEqual(git(f.repo, ["log", "--format=%s", "main..feat/one"]).split("\n"), ["add second-one.txt", "add one.txt"])
+  assert.deepEqual(bbCalls(f).filter((c) => c[1] === "tell").map((c) => c[2]), [threads(f)[0]!.id], "BB resumes a VM for a message to its thread")
+  assert.ok(threads(f).every((h) => h.archivedAt !== null))
+})
+
+test("a suspended VM that BB cannot resume is replaced, and its agent continues from the commits it had sent", async (t) => {
+  const f = setup(t, { FAKE_BB_RESUME_FAIL: "1" })
+  const file = workflow(f, `return await agent("resumable:one.txt", { machine: "instabox-1", worktree: "feat/one" })`, `["instabox-1"]`)
+  const running = runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: { max: 1, ttlMs: 600_000 }, lostGraceMs: 0, wakeLimitMs: 0 })
+  await suspendWithWork(f)
+  const outcome = await running
+  assert.equal(outcome.status, "completed", outcome.error)
+  assert.equal(threads(f).length, 2)
+  assert.deepEqual(git(f.repo, ["log", "--format=%s", "main..feat/one"]).split("\n"), ["add second-one.txt", "add one.txt"])
+  assert.ok(threads(f).every((h) => h.archivedAt !== null))
 })
 
 test("when a lost VM cannot be replaced, the agent fails and its commits are still on its branch", async (t) => {
@@ -381,6 +415,59 @@ test("the TTL stops the run and releases its VMs", async (t) => {
   assert.equal(outcome.status, "interrupted")
   assert.match(outcome.error!, /instabox TTL/)
   assert.ok(threads(f).every((h) => h.archivedAt !== null))
+})
+
+test("a VM stays awake only while its run renews it, through the salvage grace after the TTL", async (t) => {
+  const f = setup(t)
+  const file = workflow(f, `return await agent("hang", { machine: "instabox-1" })`, `["instabox-1"]`)
+  let renew: (() => void) | undefined
+  const every = globalThis.setInterval
+  t.mock.method(globalThis, "setInterval", ((run: () => void, ms: number) => {
+    if (ms === RENEW_EVERY_MS) renew = run
+    return every(run, ms)
+  }) as typeof setInterval)
+  const now = Date.now.bind(Date)
+  const started = now()
+  const running = runWorkflow({ file, fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: { max: 1, ttlMs: 20_000 } })
+  for (let i = 0; i < 300 && !renew; i++) await new Promise((r) => setTimeout(r, 50))
+  assert.ok(renew, "the run renews the hold")
+  const holds = () => bbCalls(f).filter((c) => c[0] === "terminal" && c[1] === "create").map((c) => c[c.indexOf("--command") + 1]!)
+  const command = holds()[0]!
+  // The guest's own side: a line renews the wait, without one it ends, and the TTL and its grace bound it.
+  const [, seconds] = /^timeout --foreground (\d+) /.exec(command)!
+  assert.ok(Number(seconds) > 20 && Number(seconds) <= 320, command)
+  // The guest is Linux; macOS has no `timeout`.
+  if (process.platform === "linux") {
+    const guest = spawn("sh", ["-c", command.replace(/-rt \d+/, "-rt 1")], { stdio: ["pipe", "ignore", "ignore"] })
+    t.after(() => guest.kill())
+    const held = now()
+    setTimeout(() => guest.stdin.write("renew\n"), 700)
+    await once(guest, "exit", { signal: AbortSignal.timeout(10_000) })
+    assert.ok(now() - held >= 1_600, "a renewal starts the wait again")
+  }
+  const sends = () => bbCalls(f).filter((c) => c[0] === "terminal" && c[1] === "send").length
+  const at = t.mock.method(Date, "now", () => started + 20_000 + 4 * 60_000)
+  renew()
+  for (let i = 0; i < 100 && sends() < 1; i++) await new Promise((r) => setTimeout(r, 50))
+  assert.equal(sends(), 1, "renewed within the grace after the TTL")
+  // The hold ended while the run's machine slept for longer than it waits: the next renewal opens another.
+  const runs = join(process.env.OMEGACODE_HOME!, "runs")
+  const recordFile = join(runs, readdirSync(runs, { recursive: true, encoding: "utf8" }).find((n) => /instabox-[0-9a-f]+\.json$/.test(n))!)
+  const recorded = () => (JSON.parse(readFileSync(recordFile, "utf8")) as { terminals: Record<string, string> }).terminals["instabox-1"]!
+  const ended = recorded()
+  execFileSync(process.env.BB_CLI!, ["terminal", "close", ended])
+  renew()
+  for (let i = 0; i < 100 && recorded() === ended; i++) await new Promise((r) => setTimeout(r, 50))
+  assert.notEqual(recorded(), ended, "an ended hold is opened again")
+  renew()
+  for (let i = 0; i < 100 && sends() < 3; i++) await new Promise((r) => setTimeout(r, 50))
+  assert.deepEqual([bbCalls(f).at(-1)![2], holds().length], [recorded(), 2], "the new hold is renewed")
+  at.mock.mockImplementation(() => started + 20_000 + 6 * 60_000)
+  renew()
+  await new Promise((r) => setTimeout(r, 500))
+  assert.equal(sends(), 3, "not renewed after the grace")
+  at.mock.restore()
+  await running
 })
 
 test("the TTL runs from the start of provisioning", async (t) => {

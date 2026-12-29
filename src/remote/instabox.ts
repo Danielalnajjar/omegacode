@@ -34,6 +34,12 @@ const POLL_MS = 2_000
 const GONE_TIMEOUT_MS = 15 * 60_000
 /** A live run past its TTL keeps its VMs this long: salvage collection takes up to 2 minutes. */
 const REAP_GRACE_MS = 5 * 60_000
+/**
+ * How long a VM stays awake after its run last renewed it. A run and its reaper that are both gone (their machine
+ * restarted) then leave no VM awake for the rest of the TTL. BB outages are much shorter.
+ */
+const AWAKE_SECONDS = 30 * 60
+export const RENEW_EVERY_MS = 5 * 60_000
 /** After the run is gone, a holder spawn it had in flight may still appear for this long. */
 const RESCAN_MS = 10 * 60_000
 const RESCAN_EVERY_MS = 30_000
@@ -136,6 +142,8 @@ export class Instaboxes {
   private started?: Promise<string[] | undefined>
   private project?: Promise<string>
   private readonly checks: Promise<void>[] = []
+  /** Declared name -> the timer that renews its keep-awake terminal. */
+  private readonly renewals = new Map<string, NodeJS.Timeout>()
   /** Names whose last spawn BB neither accepted nor refused: it may have a holder nobody recorded. */
   private readonly unanswered = new Set<string>()
 
@@ -247,14 +255,21 @@ export class Instaboxes {
       await sleep(POLL_MS, undefined, { signal })
     }
     signal.throwIfAborted()
-    // A live machine terminal keeps the VM's idle sweep from suspending it, until the reaper's
-    // grace after the TTL so salvage after a TTL stop runs on an awake VM.
-    const ttlSeconds = Math.max(1, Math.ceil((record.deadline + REAP_GRACE_MS - Date.now()) / 1000))
-    const terminal = (await bbWaiting(["terminal", "create", "--machine", hostId, "--title", `omegacode ${this.runId} keep-awake`, "--command", `sleep ${ttlSeconds}`, "--json"], signal)) as { id?: string; terminalId?: string }
-    const terminalId = terminal?.terminalId ?? terminal?.id
-    if (!terminalId) throw new Error(`bb terminal create on ${hostId} returned no terminal id`)
-    record.terminals[name] = terminalId
+    record.terminals[name] = await this.keepAwake(hostId, record.deadline, (args) => bbWaiting(args, signal))
     writeRecord(this.runId, this.nonce, record)
+    const renew = async () => {
+      if (Date.now() > record.deadline + REAP_GRACE_MS) return this.stopRenewing(name)
+      const renewed = await bb(["terminal", "send", record.terminals[name]!, "--text", "renew", "--enter", "--json"]).then(() => true, () => false)
+      if (renewed || this.renewals.get(name) !== renewal) return
+      // The terminal ended while this machine slept or could not reach BB.
+      const terminalId = await this.keepAwake(hostId, record.deadline, bb)
+      if (this.renewals.get(name) !== renewal) return
+      record.terminals[name] = terminalId
+      writeRecord(this.runId, this.nonce, record)
+    }
+    // A failed renewal is made up for by the next one.
+    const renewal = setInterval(() => void renew().catch(() => {}), RENEW_EVERY_MS).unref()
+    this.renewals.set(name, renewal)
     signal.throwIfAborted()
     const route = await this.route(hostId, signal)
     this.log(`instabox ${name}: thread VM ${hostId} (holder ${threadId}), ${size ? `size ${size}` : "the project's default size"}`)
@@ -281,6 +296,33 @@ export class Instaboxes {
     return { ssh: `${user.trim()}@${dns}`, sshCommand: ["tailscale", "ssh"] }
   }
 
+  /**
+   * Open the machine terminal that keeps the VM's idle sweep from suspending it. It ends when nothing renews it, and at
+   * the latest at the reaper's grace after the TTL, so salvage after a TTL stop runs on an awake VM.
+   */
+  private async keepAwake(hostId: string, deadline: number, call: (args: string[]) => Promise<unknown>): Promise<string> {
+    const seconds = Math.max(1, Math.ceil((deadline + REAP_GRACE_MS - Date.now()) / 1000))
+    const command = `timeout --foreground ${seconds} bash -c 'while read -rt ${AWAKE_SECONDS}; do :; done'`
+    const terminal = (await call(["terminal", "create", "--machine", hostId, "--title", `omegacode ${this.runId} keep-awake`, "--command", command, "--json"])) as { id?: string; terminalId?: string }
+    const terminalId = terminal?.terminalId ?? terminal?.id
+    if (!terminalId) throw new Error(`bb terminal create on ${hostId} returned no terminal id`)
+    return terminalId
+  }
+
+  /**
+   * Have BB resume a name's suspended VM, whose disk it kept, by giving the holder thread a turn: BB refuses
+   * `bb machine resume` to a machine. Resolves once BB has the message. The turn also keeps the idle sweep off the VM
+   * for 15 minutes, in which a renewal opens the keep-awake terminal again.
+   */
+  async wake(name: string, signal: AbortSignal): Promise<void> {
+    await bbWaiting(["thread", "tell", this.record!.threads[name]!, "This message only wakes this machine. Do nothing, send no message to any thread, and reply here with the single word OK.", "--json"], signal)
+  }
+
+  private stopRenewing(name: string): void {
+    clearInterval(this.renewals.get(name))
+    this.renewals.delete(name)
+  }
+
   /** Archive the holder of a name's VM, which makes BB remove the VM; returns the holder's thread id. */
   async abandon(name: string, signal: AbortSignal): Promise<string | undefined> {
     const record = this.record!
@@ -293,6 +335,7 @@ export class Instaboxes {
     this.unanswered.delete(name)
     const threadId = record.threads[name]
     if (!threadId) return undefined
+    this.stopRenewing(name)
     await bbWaiting(["thread", "archive", threadId, "--json"], signal, 2 * 60_000)
     if (!record.archived.includes(threadId)) record.archived.push(threadId)
     writeRecord(this.runId, this.nonce, record)
@@ -331,6 +374,7 @@ export class Instaboxes {
   /** Archive every holder thread this attempt created; returns what could not be released. */
   async release(): Promise<string[]> {
     if (!this.record) return []
+    for (const name of [...this.renewals.keys()]) this.stopRenewing(name)
     this.record = undefined
     return reap(this.runId, this.nonce).catch((err: Error) => [`cannot release this run's instaboxes: ${err.message}`])
   }

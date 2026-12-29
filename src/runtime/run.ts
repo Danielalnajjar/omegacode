@@ -42,6 +42,9 @@ import { launchProblem, readLocalPlace, threadTemplate, type LocalPlace } from "
 
 const LOST_GRACE_MS = 60_000
 const LOST_POLL_MS = 2_000
+/** How long a VM may stay suspended after the run first had BB resume it, before it counts as lost. */
+const WAKE_LIMIT_MS = 15 * 60_000
+const WAKE_RETRY_MS = 5 * 60_000
 
 export interface RunOverrides {
   provider?: ProviderId
@@ -89,6 +92,8 @@ export interface RunOptions {
   remoteTransport?: RemoteTransport
   /** How long a VM the run created may take to answer again before it is replaced (default 60 s). */
   lostGraceMs?: number
+  /** How long a VM the run created may stay suspended once the run has BB resume it, before it is replaced (default 15 minutes). */
+  wakeLimitMs?: number
   /** How long a VM the run creates may take to come up before it is replaced (default 12 minutes). */
   instaboxReadyMs?: number
   /** Where machine names resolve (default: Crew's table and the live `bb machine list`). */
@@ -516,7 +521,13 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     let recovery = recoveries.get(machine.hostId)
     if (!recovery) {
       recovery = (async () => {
-        if (await comesBack(machine, sources, remoteTransport, opts.lostGraceMs ?? LOST_GRACE_MS, creationSignal)) return
+        const wake = async () => {
+          events.emit({ type: "log", message: `instabox ${name}: ${machine.hostId} is suspended; resuming it` })
+          await instaboxes.wake(name, creationSignal).catch((err: unknown) => {
+            events.emit({ type: "log", message: `instabox ${name}: ${machine.hostId} was not resumed: ${errorMessage(err)}` })
+          })
+        }
+        if (await comesBack(machine, sources, remoteTransport, { graceMs: opts.lostGraceMs ?? LOST_GRACE_MS, wakeLimitMs: opts.wakeLimitMs ?? WAKE_LIMIT_MS, wake }, creationSignal)) return
         events.emit({ type: "log", message: `instabox ${name}: ${machine.hostId} did not come back; removing it and creating a replacement` })
         up.delete(name)
         const gone = instaboxes.retire(name, creationSignal)
@@ -671,15 +682,30 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
 }
 
 /**
- * Whether a VM whose connection was lost answers again within `graceMs`. BB is asked first: a call to
- * a suspended VM could wake it, and the agent on it, while it is being replaced.
+ * Whether a VM whose connection was lost answers again within `graceMs`. A suspended one, whose disk
+ * holds its agents' uncommitted work, is resumed first, and its `graceMs` starts when it is up. BB is
+ * asked before the VM is: a call to a VM that is not up could wake it while it is being replaced.
  */
-async function comesBack(machine: RemoteMachine, sources: MachineSources, transport: RemoteTransport, graceMs: number, signal: AbortSignal): Promise<boolean> {
-  const until = Date.now() + graceMs
+async function comesBack(machine: RemoteMachine, sources: MachineSources, transport: RemoteTransport, o: { graceMs: number; wakeLimitMs: number; wake: () => Promise<void> }, signal: AbortSignal): Promise<boolean> {
+  let until = Date.now() + o.graceMs
+  let firstWake: number | undefined
+  let lastWake = 0
   for (;;) {
     const live = await sources.liveMachines().catch((err: Error) => err)
-    if (Array.isArray(live) && live.some((m) => m.id === machine.hostId && m.status === "connected") && await answersHello(machine, transport)) return true
-    if (Date.now() > until) {
+    const seen = Array.isArray(live) ? live.find((m) => m.id === machine.hostId) : undefined
+    if (seen?.status === "connected" && await answersHello(machine, transport)) return true
+    const phase = seen?.lifecycle?.phase
+    if (phase === "suspended") {
+      if (firstWake !== undefined && Date.now() - firstWake >= o.wakeLimitMs) return false
+      if (Date.now() - lastWake >= WAKE_RETRY_MS) {
+        lastWake = Date.now()
+        firstWake ??= lastWake
+        await o.wake()
+      }
+    }
+    // BB ends these phases itself.
+    if (phase === "suspended" || phase === "suspending" || phase === "resuming") until = Date.now() + o.graceMs
+    else if (Date.now() > until) {
       if (!Array.isArray(live)) throw live
       return false
     }

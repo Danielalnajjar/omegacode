@@ -338,12 +338,8 @@ async function syncCache(repo: string, name: string, base: string, branches: Rec
 
 /** No live agent and no lease renewal for ABANDONED_MS: the run that owned it died. */
 function abandoned(name: string): boolean {
-  try {
-    const { supervisor } = JSON.parse(readFileSync(pidPath(name), "utf8")) as RunRecord
-    if (Number.isInteger(supervisor) && supervisor > 1 && alive(supervisor)) return false
-  } catch {
-    // no recorded run
-  }
+  const supervisor = readRunRecord(name)?.supervisor
+  if (supervisor !== undefined && Number.isInteger(supervisor) && supervisor > 1 && alive(supervisor)) return false
   for (const marker of [leasePath(name), worktreePath(name)]) {
     try {
       return Date.now() - statSync(marker).mtimeMs > ABANDONED_MS
@@ -434,6 +430,26 @@ async function removeAttempt(repo: string, name: string): Promise<void> {
 interface RunRecord {
   supervisor: number
   group?: number
+  /** The boot these pids are from: after a restart, a resumed VM's included, they can be other processes. */
+  boot?: string
+}
+
+function readRunRecord(name: string): RunRecord | undefined {
+  try {
+    const record = JSON.parse(readFileSync(pidPath(name), "utf8")) as RunRecord
+    return record.boot === bootId() ? record : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Undefined where the system has no boot id (macOS, Windows). */
+function bootId(): string | undefined {
+  try {
+    return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()
+  } catch {
+    return undefined
+  }
 }
 
 function alive(pid: number, group = false): boolean {
@@ -456,12 +472,8 @@ async function waitGone(pid: number, group: boolean, ms: number): Promise<boolea
 
 /** Stop a run still recorded for this worktree (a timed-out or disconnected agent). */
 async function stopRecordedRun(name: string): Promise<void> {
-  let record: RunRecord
-  try {
-    record = JSON.parse(readFileSync(pidPath(name), "utf8")) as RunRecord
-  } catch {
-    return
-  }
+  const record = readRunRecord(name)
+  if (!record) return
   const { supervisor, group } = record
   if (Number.isInteger(supervisor) && supervisor > 1 && supervisor !== process.pid && alive(supervisor)) {
     // The supervisor stops its own group on SIGTERM; give it that chance first.
@@ -592,7 +604,7 @@ async function supervise(req: RunRequest, abort: AbortController, send: (line: R
     env: { ...process.env, [RUNNER_ENV]: "1" },
   })
   const group = child.pid
-  writeFileSync(pidPath(name), JSON.stringify({ supervisor: process.pid, ...(group ? { group } : {}) } satisfies RunRecord))
+  writeFileSync(pidPath(name), JSON.stringify({ supervisor: process.pid, ...(group ? { group } : {}), boot: bootId() } satisfies RunRecord))
   renewLease(name)
   const lease = setInterval(() => renewLease(name), LEASE_RENEW_MS)
   lease.unref()

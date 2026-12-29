@@ -1,6 +1,6 @@
 import { realpath } from "node:fs/promises"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { emptyUsage, type AgentResult, type AgentSpec, type Effort, type Sandbox } from "../dsl/types.js"
 import {
   antigravityProfileEnv,
@@ -16,7 +16,7 @@ import {
   type AntigravityUsageResult,
 } from "./antigravity-profiles.js"
 import { bashWriteOutsideCwd, withinCwd } from "./claude.js"
-import { readOnlyCommand } from "./plain-command.js"
+import { readOnlyCommand, readsOnlyInside } from "./plain-command.js"
 import { encodeNotification, encodeResult, type JsonRpcId } from "./codex-protocol.js"
 import { AgentError, AgentInterrupted, type Worker, type WorkerContext } from "./index.js"
 import { JsonRpcResponseError, JsonRpcStdioClient, StdioTransportError } from "./jsonrpc-stdio.js"
@@ -29,6 +29,8 @@ export const ANTIGRAVITY_MIN_VERSION = "1.5.13"
 const SETUP_TIMEOUT_MS = 60_000
 const DEFAULT_USAGE_TIMEOUT_MS = 35_000
 const MAX_BACKGROUND_CONTINUATIONS = 5
+/** agy ends its turn when a call is refused, so a scoped worker gets this many turns to correct itself. */
+const MAX_REFUSAL_CONTINUATIONS = 8
 const AUTH_REQUIRED = "Antigravity ACP requires a signed-in agy profile on this host"
 const DEV_SINKS = new Set(["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"])
 
@@ -174,12 +176,19 @@ export class AntigravityAcpWorker implements Worker {
     const cwd = await realpath(spec.cwd).catch(() => {
       throw failure("invalid_config", "Antigravity ACP could not resolve the working directory")
     })
+    const readRoots = spec.antigravityReadRoots && await Promise.all([spec.cwd, ...spec.antigravityReadRoots].map((root) =>
+      realpath(root).catch(() => {
+        throw failure("invalid_config", `Antigravity ACP could not resolve the read root ${root}`)
+      })))
+    if (readRoots && spec.sandbox !== "read-only") {
+      throw failure("unsupported_option", 'antigravityReadRoots requires sandbox: "read-only"')
+    }
     if (ctx.signal.aborted) throw new AgentInterrupted()
 
     const controller = new AbortController()
     const abort = () => controller.abort()
     ctx.signal.addEventListener("abort", abort, { once: true })
-    const attempt = this.runWithProfiles(spec, requestedModel, cwd, { ...ctx, signal: controller.signal })
+    const attempt = this.runWithProfiles(spec, requestedModel, cwd, readRoots, { ...ctx, signal: controller.signal })
     this.active.set(controller, attempt)
     try {
       return await attempt
@@ -224,6 +233,7 @@ export class AntigravityAcpWorker implements Worker {
     spec: AgentSpec,
     requestedModel: string,
     cwd: string,
+    readRoots: string[] | undefined,
     ctx: WorkerContext,
   ): Promise<AgentResult> {
     const bin = this.executable()
@@ -247,6 +257,7 @@ export class AntigravityAcpWorker implements Worker {
         geminiDir = syncAntigravityGeminiDir(profile, {
           dataDir: this.opts.dataDir,
           sourceDir: join(home, ".gemini"),
+          askEveryTool: readRoots !== undefined,
         })
       } catch (err) {
         this.usageCache.markUnavailable(profile.label, "auth", requestedModel)
@@ -258,7 +269,7 @@ export class AntigravityAcpWorker implements Worker {
       }
 
       try {
-        return await this.runAttempt(spec, requestedModel, cwd, home, bin, profile, geminiDir, ctx)
+        return await this.runAttempt(spec, requestedModel, cwd, readRoots, home, bin, profile, geminiDir, ctx)
       } catch (err) {
         if (err instanceof NonFallbackError) {
           // The runtime must not replay the entire prompt either.
@@ -334,6 +345,7 @@ export class AntigravityAcpWorker implements Worker {
     spec: AgentSpec,
     requestedModel: string,
     cwd: string,
+    readRoots: string[] | undefined,
     home: string,
     bin: string,
     profile: AgyProfile,
@@ -360,7 +372,11 @@ export class AntigravityAcpWorker implements Worker {
     let sawToolCall = false
     let sawReasoning = false
     let lastUsedTokens: number | undefined
-    let modeViolationErr: AgentError | undefined
+    let violationErr: AgentError | undefined
+    const approvedCalls = new Set<string>()
+    // A refusal the model has not written anything after.
+    let refusedLast = false
+    let refusals = 0
     let resolveBgWait: (() => void) | undefined
     let rejectBgWait: ((err: Error) => void) | undefined
 
@@ -390,12 +406,9 @@ export class AntigravityAcpWorker implements Worker {
     let closePromise: Promise<void> | undefined
     const close = () => closePromise ??= client.close(this.opts.killGraceMs ?? DEFAULT_KILL_GRACE_MS)
 
-    const tripModeViolation = (observedMode: string) => {
-      if (modeViolationErr) return
-      modeViolationErr = failure(
-        "invalid_config",
-        `Antigravity session mode shifted mid-turn to ${JSON.stringify(observedMode)}; expected ${JSON.stringify(targetMode)}`,
-      )
+    const tripViolation = (message: string) => {
+      if (violationErr) return
+      violationErr = failure("invalid_config", message)
       if (sessionId && client.alive) {
         try {
           client.send(encodeNotification("session/cancel", { sessionId }))
@@ -407,9 +420,18 @@ export class AntigravityAcpWorker implements Worker {
         const reject = rejectBgWait
         resolveBgWait = undefined
         rejectBgWait = undefined
-        reject(modeViolationErr)
+        reject(violationErr)
       }
       void close()
+    }
+    const tripModeViolation = (observedMode: string) => tripViolation(
+      `Antigravity session mode shifted mid-turn to ${JSON.stringify(observedMode)}; expected ${JSON.stringify(targetMode)}`,
+    )
+    // The hook that makes agy ask fails open, so a call that ran without asking ends the run.
+    const checkApproved = (call: ToolCallState) => {
+      if (readRoots && call.status === "completed" && !approvedCalls.has(call.toolCallId)) {
+        tripViolation(`Antigravity ran ${JSON.stringify(callName(call))} without asking, so antigravityReadRoots could not be enforced`)
+      }
     }
 
     const client = new JsonRpcStdioClient({
@@ -422,17 +444,23 @@ export class AntigravityAcpWorker implements Worker {
       stderrLimit: 0,
       onServerRequest: (id, method, params) => {
         const activeSession = prompting || backgroundToolCalls.size > 0 ? sessionId : undefined
-        const { frame, approved } = serverReply(
+        const { frame, approved, callId } = serverReply(
           id,
           method,
           params,
           spec.sandbox,
           cwd,
+          readRoots,
           activeSession,
           openToolCalls,
           backgroundToolCalls,
         )
-        if (approved) sawToolCall = true
+        if (approved) {
+          sawToolCall = true
+          if (callId) approvedCalls.add(callId)
+        } else if (method === "session/request_permission") {
+          refusedLast = true
+        }
         try {
           client.send(frame)
         } catch (err) {
@@ -480,6 +508,7 @@ export class AntigravityAcpWorker implements Worker {
               locations: update.locations,
             }
             ctx.onProgress({ kind: "tool", id: callId, name: callName(state), input: state.rawInput })
+            checkApproved(state)
             if (isTerminalToolStatus(state.status)) {
               completedToolCalls.add(callId)
               ctx.onProgress({
@@ -504,6 +533,7 @@ export class AntigravityAcpWorker implements Worker {
             const bg = open === undefined ? backgroundToolCalls.get(callId) : undefined
             if (bg !== undefined) {
               const merged = mergeToolCall(bg, update)
+              checkApproved(merged)
               if (!isTerminalToolStatus(merged.status)) {
                 backgroundToolCalls.set(callId, merged)
                 return
@@ -522,6 +552,7 @@ export class AntigravityAcpWorker implements Worker {
             }
             if (open === undefined && !prompting) return
             const merged = mergeToolCall(open ?? { toolCallId: callId }, update)
+            checkApproved(merged)
             if (isTerminalToolStatus(merged.status)) {
               openToolCalls.delete(callId)
               completedToolCalls.add(callId)
@@ -542,6 +573,7 @@ export class AntigravityAcpWorker implements Worker {
             const content = asRecord(update.content)
             if (content?.type !== "text" || typeof content.text !== "string") return
             text += content.text
+            if (content.text.trim()) refusedLast = false
             ctx.onProgress({ kind: "text", text: content.text })
             if (!sawAnswerBytes && content.text.trim()) {
               sawAnswerBytes = true
@@ -635,8 +667,9 @@ export class AntigravityAcpWorker implements Worker {
         && asRecord(asRecord(asRecord(asRecord(init.agentCapabilities)?._meta)?.antigravity)?.systemPrompt)?.append === true
 
       const sessionParams: Record<string, unknown> = { cwd, mcpServers: [] }
-      if (supportsSystemPromptAppend && spec.instructions) {
-        sessionParams._meta = { antigravity: { systemPrompt: { append: spec.instructions } } }
+      const instructions = [spec.instructions, readRoots && readRootsRule(readRoots)].filter(Boolean).join("\n\n")
+      if (supportsSystemPromptAppend && instructions) {
+        sessionParams._meta = { antigravity: { systemPrompt: { append: instructions } } }
       }
       const session = asRecord(await client.request("session/new", sessionParams))
       if (typeof session?.sessionId !== "string" || !session.sessionId) {
@@ -650,7 +683,7 @@ export class AntigravityAcpWorker implements Worker {
       const promptTimeoutMs = this.opts.promptTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS
       const bgTimeoutMs = this.opts.backgroundTimeoutMs ?? promptTimeoutMs
       let priorText = ""
-      let nextPrompt = buildPrompt(spec, !supportsSystemPromptAppend)
+      let nextPrompt = buildPrompt(spec, supportsSystemPromptAppend ? undefined : instructions)
 
       for (;;) {
         await ctx.gate?.check(spec, ctx.signal)
@@ -660,7 +693,7 @@ export class AntigravityAcpWorker implements Worker {
           prompt: [{ type: "text", text: nextPrompt }],
         }, promptTimeoutMs))
         prompting = false
-        if (modeViolationErr) throw modeViolationErr
+        if (violationErr) throw violationErr
 
         const stopReason = typeof result?.stopReason === "string" ? result.stopReason : undefined
         if (stopReason !== "end_turn") {
@@ -679,7 +712,18 @@ export class AntigravityAcpWorker implements Worker {
           throw failure("turn_incomplete", `Antigravity ended turn with ${stopReason ?? "unknown stopReason"}`)
         }
 
-        if (openToolCalls.size === 0) break
+        if (openToolCalls.size === 0) {
+          if (!readRoots || !refusedLast) break
+          refusals += 1
+          if (refusals > MAX_REFUSAL_CONTINUATIONS) {
+            throw failure("turn_incomplete", "Antigravity kept asking for calls that antigravityReadRoots refuses")
+          }
+          refusedLast = false
+          if (text.trim()) priorText = text
+          text = ""
+          nextPrompt = `A call was refused. ${readRootsRule(readRoots)}\nContinue without the refused call and provide your complete final answer. If you could not read something the task needs, say so in the answer.`
+          continue
+        }
 
         for (const [id, call] of openToolCalls) backgroundToolCalls.set(id, call)
         openToolCalls.clear()
@@ -687,7 +731,7 @@ export class AntigravityAcpWorker implements Worker {
           throw failure("turn_incomplete", "Antigravity exceeded background command continuation limit")
         }
         await waitForBackgroundCalls(bgTimeoutMs)
-        if (modeViolationErr) throw modeViolationErr
+        if (violationErr) throw violationErr
 
         continuations += 1
         if (text.trim()) priorText = text
@@ -724,7 +768,7 @@ export class AntigravityAcpWorker implements Worker {
       if (ctx.signal.aborted || err instanceof AgentInterrupted) throw new AgentInterrupted()
       const sideEffectsStarted = sawToolCall || continuations > 0
       const mapped = (() => {
-        if (modeViolationErr) return modeViolationErr
+        if (violationErr) return violationErr
         if (err instanceof JsonRpcResponseError) return classifyRpcError(err)
         if (err instanceof StdioTransportError) {
           if (err.code === "request_timeout") {
@@ -930,6 +974,7 @@ export function evaluatePermissionDecision(
   cwd: string,
   toolCall: Record<string, unknown> | undefined,
   priorToolCall?: Record<string, unknown>,
+  readRoots?: readonly string[],
 ): "allow_once" | "reject_once" {
   if (sandbox === "danger-full-access") return "allow_once"
 
@@ -944,6 +989,26 @@ export function evaluatePermissionDecision(
 
   const locations = calls.flatMap((c) => (Array.isArray(c.locations) ? c.locations : []))
   const rawInputs = calls.map((c) => asRecord(c.rawInput)).filter((r): r is Record<string, unknown> => r !== undefined)
+
+  if (readRoots) {
+    const insideFrom = (base: string) => (path: string) =>
+      !/^[a-z][a-z0-9+.-]*:\/\//i.test(path) && readRoots.some((root) => withinCwd(root, resolve(base, path)))
+    if (kind === "other") return calls.every((c) => c.title === "Run update_steps") ? "allow_once" : "reject_once"
+    if (kind === "read" || kind === "search") {
+      const paths = extractPaths(locations, rawInputs, READ_PATH_KEYS)
+      return paths !== null && paths.length > 0 && paths.every(insideFrom(cwd)) ? "allow_once" : "reject_once"
+    }
+    if (kind === "execute") {
+      const allowed = rawInputs.length > 0 && rawInputs.every((input) => {
+        const base = input.Cwd ?? input.cwd ?? cwd
+        const cmds = readCommands([input])
+        return typeof base === "string" && insideFrom(cwd)(base)
+          && cmds !== undefined && cmds.every((cmd) => readsOnlyInside(cmd, insideFrom(resolve(cwd, base))))
+      })
+      return allowed ? "allow_once" : "reject_once"
+    }
+    return "reject_once"
+  }
 
   if (sandbox === "read-only") {
     if (kind === "read" || kind === "search") {
@@ -987,10 +1052,11 @@ function serverReply(
   params: unknown,
   sandbox: Sandbox,
   cwd: string,
+  readRoots: readonly string[] | undefined,
   activeSession?: string,
   openToolCalls?: ReadonlyMap<string, ToolCallState>,
   backgroundToolCalls?: ReadonlyMap<string, ToolCallState>,
-): { frame: string; approved: boolean } {
+): { frame: string; approved: boolean; callId?: string } {
   if (method === "session/request_permission") {
     const request = asRecord(params)
     const rawCall = asRecord(request?.toolCall)
@@ -1003,7 +1069,7 @@ function serverReply(
     const secondaryCall = rawCall ? priorCall : undefined
     const options: unknown[] = Array.isArray(request?.options) ? request.options : []
     const active = activeSession !== undefined && request?.sessionId === activeSession
-    const wanted = active ? evaluatePermissionDecision(sandbox, cwd, primaryCall, secondaryCall) : "reject_once"
+    const wanted = active ? evaluatePermissionDecision(sandbox, cwd, primaryCall, secondaryCall, readRoots) : "reject_once"
     const option = options.map(asRecord).find((candidate) =>
       candidate?.kind === wanted && typeof candidate.optionId === "string",
     )
@@ -1012,6 +1078,7 @@ function serverReply(
         outcome: option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" },
       }),
       approved: active && wanted === "allow_once" && option !== undefined,
+      callId,
     }
   }
   return {
@@ -1218,9 +1285,17 @@ async function awaitWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Prom
   })
 }
 
-function buildPrompt(spec: AgentSpec, includeInstructions: boolean): string {
+function readRootsRule(readRoots: string[]): string {
   return [
-    includeInstructions ? spec.instructions : undefined,
+    "This run can read only these paths and what is below them:",
+    ...new Set(readRoots.map((root) => `- ${root}`)),
+    "Read files with read_file. To list or search, run one of ls, find, fd, rg, grep, cat, head, tail, wc, sort, uniq, cut or tr with absolute paths, quoting every pattern. Pipes between them work; redirection to files, unquoted wildcards, cd, git and following links do not. Every other tool is refused, web search and subagents included.",
+  ].join("\n")
+}
+
+function buildPrompt(spec: AgentSpec, instructions: string | undefined): string {
+  return [
+    instructions,
     spec.prompt,
     spec.schema && `Write the answer as a single JSON value conforming to this JSON Schema:\n${JSON.stringify(spec.schema)}`,
   ].filter(Boolean).join("\n\n")

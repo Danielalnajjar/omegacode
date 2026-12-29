@@ -60,6 +60,8 @@ declare global {
     claudeFallback?: string | string[]
     /** Exact MCP tool names (`mcp__<server>__<tool>`) a read-only Claude agent may call; without it, none. */
     claudeMcpTools?: string[]
+    /** The only folders or files (absolute paths), besides `cwd`, a read-only acp-antigravity agent may read. */
+    antigravityReadRoots?: string[]
     /** Codex child role that the root turn must prove it spawned successfully. */
     codexChildRole?: string
     /** Codex web-search mode sent through thread/start config. */

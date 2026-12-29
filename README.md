@@ -100,6 +100,9 @@ Provider-native options stay deliberately provider-specific:
   and there is no network. A plain `gh` read, alone or piped into readers such as `jq`, still reaches
   GitHub. On a host that cannot start the sandbox only plain read commands run. Such an agent calls no
   MCP tool unless the call names it: `claudeMcpTools: ["mcp__btca__ask"]`, exact names only.
+- Antigravity: `antigravityReadRoots: ["/abs/folder"]` limits a `read-only` agent to its `cwd` and the named
+  absolute paths. OmegaCode launches `agy` with a hook that makes it ask before every tool call, and refuses
+  any path that resolves elsewhere.
 - Grok: `grokAgent` selects a user-level agent by name (for example `"librarian"`), loading
   its prompt, tools, disallowed tools, and MCP servers. Isolated Grok runs reject this option.
 - Claude Code: on macOS, a call without `claudeProfile` launches through

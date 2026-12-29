@@ -79,6 +79,8 @@ interface AgentOptsBase {
   claudeFallback?: string | string[]
   /** Claude-only, for read-only agents: the exact MCP tool names (`mcp__<server>__<tool>`) they may call; without it, none. */
   claudeMcpTools?: string[]
+  /** The only folders or files (absolute paths), besides cwd, a read-only acp-antigravity agent may read. */
+  antigravityReadRoots?: string[]
   /** Codex child role that the root turn must prove it spawned successfully. */
   codexChildRole?: string
   /** Codex web-search mode sent through thread/start config. */
@@ -114,6 +116,8 @@ export interface AgentSpec {
   grokAgent?: string
   claudeProfile?: string
   claudeMcpTools?: string[]
+  /** The only folders or files (absolute paths), besides cwd, a read-only acp-antigravity agent may read. */
+  antigravityReadRoots?: string[]
   codexChildRole?: string
   codexWebSearch?: CodexWebSearch
   codexNetworkAccess?: boolean

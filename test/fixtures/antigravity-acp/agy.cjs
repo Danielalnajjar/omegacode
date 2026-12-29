@@ -335,6 +335,20 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         })
         return
       }
+      if (scenario === "refusal-ends-turn") {
+        // Like agy 1.6.2: a refused call fails and the turn ends without any text.
+        const toolCall = { toolCallId: `scoped_${promptCount}`, kind: "read", title: "File", rawInput: { Path: process.env.FAKE_AGY_REFUSAL_PATH } }
+        if (process.env.FAKE_AGY_REFUSAL_LOOP !== "1" && promptCount > 1) toolCall.rawInput.Path = cwd
+        update({ sessionUpdate: "tool_call", ...toolCall, status: "in_progress" })
+        pendingClientReplies.set("scoped", (res) => {
+          const allowed = res.outcome.optionId === "allow-once"
+          update({ sessionUpdate: "tool_call_update", toolCallId: toolCall.toolCallId, status: allowed ? "completed" : "failed" })
+          if (allowed) textChunk(`answered on turn ${promptCount}`)
+          reply({ stopReason: "end_turn" })
+        })
+        send({ id: "scoped", method: "session/request_permission", params: { sessionId, toolCall, options: PERM_OPTIONS } })
+        return
+      }
       if (scenario === "single-terminal-tool") {
         update({
           sessionUpdate: "tool_call",

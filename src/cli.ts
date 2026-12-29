@@ -251,10 +251,10 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
 
 /** Static integration contract: no provider process, auth, or model call. */
 function cmdCapabilities(flags: Flags): void {
-  const capabilities = { schemaVersion: 1, codexPermissions: true, claudeIsolation: true, grokIsolation: true, providers: PROVIDER_IDS }
+  const capabilities = { schemaVersion: 1, codexPermissions: true, claudeIsolation: true, grokIsolation: true, antigravityReadRoots: true, providers: PROVIDER_IDS }
   console.log(flags.json === true
     ? JSON.stringify(capabilities)
-    : `OmegaCode capabilities (schema 1): codexPermissions, claudeIsolation, grokIsolation; providers: ${PROVIDER_IDS.join(", ")}`)
+    : `OmegaCode capabilities (schema 1): codexPermissions, claudeIsolation, grokIsolation, antigravityReadRoots; providers: ${PROVIDER_IDS.join(", ")}`)
 }
 
 async function cmdServe(flags: Flags): Promise<void> {

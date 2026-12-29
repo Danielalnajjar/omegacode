@@ -10,6 +10,7 @@
 // finish in. now()/random() also draw from per-branch substreams.
 
 import { AsyncLocalStorage } from "node:async_hooks"
+import { isAbsolute } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import type {
   AgentOpts,
@@ -424,6 +425,7 @@ export class Runtime {
       codexMcpServers: Array.isArray(opts?.codexMcpServers) ? [...opts.codexMcpServers] : opts?.codexMcpServers,
       codexPlugins: Array.isArray(opts?.codexPlugins) ? [...opts.codexPlugins] : opts?.codexPlugins,
       claudeMcpTools: Array.isArray(opts?.claudeMcpTools) ? [...opts.claudeMcpTools] : opts?.claudeMcpTools,
+      antigravityReadRoots: Array.isArray(opts?.antigravityReadRoots) ? [...opts.antigravityReadRoots] : opts?.antigravityReadRoots,
       codexPermissions: opts?.codexPermissions,
     }
     if (spec.codexPermissions !== undefined) {
@@ -446,7 +448,7 @@ export class Runtime {
     checkSpecEnum("codexExecutionProfile", spec.codexExecutionProfile)
     checkSpecEnum("museExecutionProfile", spec.museExecutionProfile)
     checkSpecEnum("codexWebSearch", spec.codexWebSearch)
-    for (const [field, values] of [["codexMcpServers", spec.codexMcpServers], ["codexPlugins", spec.codexPlugins], ["claudeMcpTools", spec.claudeMcpTools]] as const) {
+    for (const [field, values] of [["codexMcpServers", spec.codexMcpServers], ["codexPlugins", spec.codexPlugins], ["claudeMcpTools", spec.claudeMcpTools], ["antigravityReadRoots", spec.antigravityReadRoots]] as const) {
       if (values !== undefined && (!Array.isArray(values) || values.some((value) => typeof value !== "string" || value.length === 0))) {
         throw new AgentError({ provider: spec.provider, code: "unsupported_option", message: `${field} must be an array of non-empty names` })
       }
@@ -503,6 +505,15 @@ export class Runtime {
       const pattern = spec.claudeMcpTools.find((name) => !/^mcp__[A-Za-z0-9_.-]+__[A-Za-z0-9_.-]+$/.test(name))
       if (pattern !== undefined) {
         throw new AgentError({ provider: spec.provider, code: "unsupported_option", message: `claudeMcpTools takes exact tool names such as mcp__executor__search, not "${pattern}"` })
+      }
+    }
+    if (spec.antigravityReadRoots !== undefined) {
+      if (spec.provider !== "acp-antigravity" || spec.sandbox !== "read-only" || opts?.worktree) {
+        throw new AgentError({ provider: spec.provider, code: "unsupported_option", message: "antigravityReadRoots applies to read-only acp-antigravity agents without `worktree`" })
+      }
+      const relativeRoot = spec.antigravityReadRoots.find((root) => !isAbsolute(root))
+      if (relativeRoot !== undefined) {
+        throw new AgentError({ provider: spec.provider, code: "unsupported_option", message: `antigravityReadRoots takes absolute paths, not "${relativeRoot}"` })
       }
     }
     if (

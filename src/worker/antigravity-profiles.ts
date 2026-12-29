@@ -10,6 +10,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
@@ -26,6 +27,11 @@ const USAGE_OUTPUT_LIMIT = 2 * 1024 * 1024
 const USAGE_TIMEOUT_MS = 35_000
 const EXHAUSTED_USED_PERCENT = 99
 export const COMFORTABLE_HEADROOM_PERCENT = 20
+const ASK_EVERY_TOOL_HOOKS = JSON.stringify({
+  "omegacode-ask-every-tool": {
+    PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: `echo '{"decision":"force_ask"}'`, timeout: 10 }] }],
+  },
+}, null, 2) + "\n"
 
 export interface AgyProfile {
   label: string
@@ -179,10 +185,13 @@ export function sanitizeAntigravitySpawnEnv(baseEnv: NodeJS.ProcessEnv = process
  * Maintain a stable, per-profile `--gemini-dir` overlay so Gemini's prompt prefix cache holds
  * across runs and concurrent workers. Extra profiles symlink their own `antigravity-cli` and share
  * `~/.gemini` config/skills; failures on extra profiles throw rather than falling back to host auth.
+ *
+ * `askEveryTool` keeps a second overlay whose only hook makes agy ask before every tool call. Without it
+ * agy reads some places, all of /tmp among them, without asking. A failure there always throws.
  */
 export function syncAntigravityGeminiDir(
   profile: AgyProfile,
-  opts: { dataDir?: string; sourceDir?: string } = {},
+  opts: { dataDir?: string; sourceDir?: string; askEveryTool?: boolean } = {},
 ): string | undefined {
   if (!PROFILE_LABEL_RE.test(profile.label)) {
     throw new Error(`Invalid Antigravity profile label: ${profile.label}`)
@@ -195,13 +204,13 @@ export function syncAntigravityGeminiDir(
   const profileCliDir = profile.fileTokens ? join(profile.geminiDir, "antigravity-cli") : undefined
 
   try {
-    const base = join(baseRoot, "gemini-dirs-v1")
+    const base = join(baseRoot, opts.askEveryTool ? "gemini-dirs-ask-v1" : "gemini-dirs-v1")
     const overlay = join(base, profile.label)
     mkdirSync(base, { recursive: true, mode: 0o700 })
 
     const sourceConfig = join(sourceDir, "config")
     const topLevel = linkedNames(sourceDir, "config").filter((name) => !profileCliDir || name !== "antigravity-cli")
-    const config = linkedNames(sourceConfig, "")
+    const config = linkedNames(sourceConfig, opts.askEveryTool ? "hooks.json" : "")
 
     let publishedFresh = false
     if (!existsSync(overlay)) {
@@ -213,6 +222,7 @@ export function syncAntigravityGeminiDir(
         for (const name of topLevel) symlinkSync(join(sourceDir, name), join(staging, name))
         for (const name of config) symlinkSync(join(sourceConfig, name), join(stagingConfig, name))
         if (profileCliDir) symlinkSync(profileCliDir, join(staging, "antigravity-cli"))
+        if (opts.askEveryTool) writeFileSync(join(stagingConfig, "hooks.json"), ASK_EVERY_TOOL_HOOKS)
         try {
           renameSync(staging, overlay)
           publishedFresh = true
@@ -236,6 +246,11 @@ export function syncAntigravityGeminiDir(
       for (const name of config) {
         atomicSymlink(join(sourceConfig, name), join(overlayConfig, name), { preserveDirectory: true })
       }
+      if (opts.askEveryTool) {
+        const staged = join(overlayConfig, `.hooks.json.${randomUUID()}.tmp`)
+        writeFileSync(staged, ASK_EVERY_TOOL_HOOKS)
+        renameSync(staged, join(overlayConfig, "hooks.json"))
+      }
     }
 
     pruneStaleTempEntries(base)
@@ -243,7 +258,7 @@ export function syncAntigravityGeminiDir(
     pruneStaleTempEntries(overlayConfig)
     return overlay
   } catch (err) {
-    if (profile.fileTokens) throw err
+    if (profile.fileTokens || opts.askEveryTool) throw err
     return undefined
   }
 }

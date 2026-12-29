@@ -221,3 +221,36 @@ export function readOnlyCommand(command: string): PlainCommand | undefined {
 export function isReadOnlyBash(command: string): boolean {
   return readOnlyCommand(command) !== undefined
 }
+
+/** Readers whose every file is named in their arguments, with the options that would follow links or lists out of them. */
+const SCOPED_READERS: Record<string, RegExp | undefined> = {
+  cat: undefined, head: undefined, tail: undefined, stat: undefined, cut: undefined, tr: undefined, sort: undefined, uniq: undefined, echo: undefined, pwd: undefined,
+  wc: /^--f/,
+  ls: /^(?:-[^-]*[LH]|--de)/,
+  grep: /^(?:-[^-]*[RS]|--de)/, // -S follows links in the grep of macOS
+  rg: /^(?:-[^-]*L|--fo)/,
+  find: /^-(?:[LH]|follow)/,
+  fd: /^(?:-[^-]*[LC]|--fo|--ba)/, // -C changes the folder its other paths start from
+}
+
+/**
+ * Whether a command reads nothing but paths `inside` accepts. Every word that could name a file counts as
+ * one, so a search pattern that looks like an outside path is refused too.
+ */
+export function readsOnlyInside(command: string, inside: (path: string) => boolean): boolean {
+  const parsed = readOnlyCommand(command)
+  return parsed !== undefined && parsed.programs.every(([program, ...args]) => {
+    const name = program!.text
+    if (!Object.hasOwn(SCOPED_READERS, name)) return false
+    return args.every(({ text, glob }) => {
+      if (glob || (text.startsWith("-") && SCOPED_READERS[name]?.test(text))) return false
+      const paths = [text]
+      // A path can be joined to its option: --file=PATH, -fPATH or -nfPATH.
+      if (text.startsWith("-")) {
+        if (text.includes("=")) paths.push(text.slice(text.indexOf("=") + 1))
+        if (!text.startsWith("--")) for (let i = 2; i < text.length; i++) paths.push(text.slice(i))
+      }
+      return paths.every((path) => path === "" || inside(path))
+    })
+  })
+}

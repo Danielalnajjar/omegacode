@@ -870,6 +870,23 @@ test("claudeMcpTools takes exact tool names on a read-only Claude call", async (
   }
 })
 
+test("antigravityReadRoots takes absolute paths on a read-only Antigravity call", async () => {
+  const b = build()
+  try {
+    const agy = `provider: "acp-antigravity", model: "gemini-4-neon"`
+    await assert.rejects(runBody(b, `return await agent("x", { antigravityReadRoots: ["/a"] })`), /applies to read-only acp-antigravity agents/)
+    await assert.rejects(runBody(b, `return await agent("x", { ${agy}, sandbox: "workspace-write", antigravityReadRoots: ["/a"] })`), /applies to read-only acp-antigravity agents/)
+    await assert.rejects(runBody(b, `return await agent("x", { ${agy}, worktree: true, antigravityReadRoots: [] })`), /without `worktree`/)
+    await assert.rejects(runBody(b, `return await agent("x", { ${agy}, antigravityReadRoots: ["a"] })`), /takes absolute paths/)
+    await assert.rejects(runBody(b, `return await agent("x", { ${agy}, antigravityReadRoots: "/a" })`), /must be an array/)
+    assert.equal(b.worker.calls.length, 0)
+    await runBody(b, `return await agent("x", { ${agy}, antigravityReadRoots: ["/a"] })`)
+    assert.deepEqual([...b.worker.calls.at(-1)!.antigravityReadRoots!], ["/a"])
+  } finally {
+    b.cleanup()
+  }
+})
+
 test("H14: agent() rejects invalid provider/sandbox/effort/approval/serviceTier/profile values at spec resolution", async () => {
   // Workflow bodies are untyped JS: an unvalidated `sandbox: "readonly"` (typo for "read-only")
   // falls off the worker policy switches and is treated as writable — read-only silently bypassed.

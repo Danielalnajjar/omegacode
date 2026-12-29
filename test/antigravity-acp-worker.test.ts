@@ -142,6 +142,8 @@ function setup(
     "FAKE_AGY_BG_HANG",
     "FAKE_AGY_BG_DUP_AND_PERM",
     "FAKE_AGY_BG_LOOP",
+    "FAKE_AGY_REFUSAL_PATH",
+    "FAKE_AGY_REFUSAL_LOOP",
     "ANTIGRAVITY_PROFILE",
   ]) {
     setEnv(key, undefined)
@@ -425,6 +427,79 @@ test("strict sandbox & mode mapping: read-only fails closed, auto allowed only u
   setEnv("FAKE_AGY_DROP_MODE", undefined)
   setEnv("FAKE_AGY_SCENARIO", "mode-drift")
   await assert.rejects(worker.runAgent({ ...spec, sandbox: "read-only" }, ctx), { code: "invalid_config" })
+})
+
+test("antigravityReadRoots: the named folders are readable and nothing else is", posixOnly, async (t) => {
+  const { dir, home, dataDir, workspace, worker, spec, logs, setEnv } = setup(t)
+  const ctx = { signal: new AbortController().signal, onProgress() {} }
+  const [a, b, c] = ["a", "b", "c"].map((name) => join(dir, name)) as [string, string, string]
+  for (const root of [a, b, c]) {
+    mkdirSync(root)
+    writeFileSync(join(root, "note.txt"), root)
+  }
+  symlinkSync(c, join(a, "linkdir"))
+  symlinkSync(join(c, "note.txt"), join(a, "linkfile"))
+  const brief = join(dir, "brief.md")
+  writeFileSync(brief, "brief")
+  const roots = [workspace, a, b, brief]
+  const decide = (toolCall: Record<string, unknown>) => evaluatePermissionDecision("read-only", workspace, toolCall, undefined, roots)
+  const read = (Path: string) => decide({ kind: "read", rawInput: { Path } })
+  const run = (CommandLine: string, Cwd?: string) => decide({ kind: "execute", rawInput: { CommandLine, ...(Cwd ? { Cwd } : {}) } })
+
+  for (const path of [join(a, "note.txt"), join(b, "note.txt"), brief, "new.txt", "../a/note.txt"]) assert.equal(read(path), "allow_once", path)
+  for (const path of [
+    `${a}/linkdir/../c/note.txt`, `${a}/linkdir/../b/../c/note.txt`, `${a}/linkdir/../note.txt`, join(c, "note.txt"), join(a, "linkfile"), join(a, "linkdir", "note.txt"), join(a, "..", "c", "note.txt"), "../c/note.txt", dir, "/etc/hostname",
+    `file://${c}/note.txt`, "~/.ssh/id_rsa",
+  ]) assert.equal(read(path), "reject_once", path)
+
+  for (const [command, cwd] of [
+    [`cat ${a}/note.txt ${b}/note.txt ${brief}`], ["cat note.txt | head -n 5", a], ["ls -la", b], [`rg -n "foo|bar" ${a} | sort | uniq -c`],
+    [`find ${a} -name '*.txt'`], [`grep -rn --include='*.txt' note ${a}`], [`cat ../b/note.txt`, a],
+  ] as const) assert.equal(run(command, cwd), "allow_once", command)
+  for (const [command, cwd] of [
+    [`cat ${c}/note.txt`], ["ls", c], ["ls", dir], ["cat ../c/note.txt", a], [`cat ${a}/linkfile`], ["cat linkdir/note.txt", a], [`ls ${a}/linkdir`],
+    ["cat *", a], ["cat */note.txt", a], ["cat ~/.ssh/id_rsa"], ["cat $HOME/x"], [`cat < ${c}/note.txt`], [`grep -R note ${a}`], [`grep -nR note ${a}`],
+    [`grep --dereference-recursive note ${a}`], [`rg -L note ${a}`], [`rg --follow note ${a}`], [`find -L ${a}`], [`find ${a} -follow`], [`fd -L note ${a}`],
+    [`ls -L ${a}`], [`grep -f${c}/note.txt x`, a], [`grep -nf../c/note.txt x`, a], [`rg --file=${c}/note.txt x`, a], [`wc --files0-from=note.txt`, a],
+    [`cat ${a}/linkdir/../secret.txt`], ["cat linkdir/../note.txt", a], ["ls", `${a}/linkdir/..`], ["ls", "~"], ["ls", "$HOME"],
+    [`grep -rS note ${a}`], [`grep -r -S note ${a}`], [`fd -C ${a}/sub note ../c`], [`fd --base-directory=${a} note`],
+    [`cd ${c} && ls`], [`git -C ${c} log`], ["git log"], ["gh pr list"], [`jq . ${a}/note.txt`], [`diff -r ${a} ${b}`], ["touch x", a],
+    [`cat ${a}/note.txt; cat ${c}/note.txt`], [`cat ${a}/note.txt > ${a}/copy`],
+  ] as const) assert.equal(run(command, cwd), "reject_once", command)
+  for (const toolCall of [
+    { kind: "search", title: "\"x\" on Web", rawInput: { query: "x" } }, { kind: "fetch", rawInput: { Url: "https://example.com" } },
+    { kind: "edit", rawInput: { TargetFile: join(a, "note.txt") } }, { kind: "other", title: "Run invoke_subagent", rawInput: { Prompt: "x" } },
+    { kind: "execute", rawInput: {} }, { kind: "execute", rawInput: { CommandLine: "ls", Cwd: a, cwd: c } }, { kind: "read", rawInput: {} },
+  ]) assert.equal(decide(toolCall), "reject_once", JSON.stringify(toolCall))
+  assert.equal(decide({ kind: "other", title: "Run update_steps", rawInput: { steps: [] } }), "allow_once")
+
+  // agy is launched with a hook file of its own that makes it ask for every call; the user's stays untouched.
+  const userHooks = join(home, ".gemini", "config", "hooks.json")
+  writeFileSync(userHooks, "{}")
+  const scoped = { ...spec, antigravityReadRoots: [a, b] }
+  setEnv("FAKE_AGY_SCENARIO", "refusal-ends-turn")
+  setEnv("FAKE_AGY_REFUSAL_PATH", join(c, "note.txt"))
+  assert.equal((await worker.runAgent(scoped, ctx)).text, "answered on turn 2")
+  const overlay = join(dataDir, "gemini-dirs-ask-v1", "default")
+  assert.equal(logs()[0]!.geminiDir, overlay)
+  const hooks = join(overlay, "config", "hooks.json")
+  assert.equal(lstatSync(hooks).isFile(), true)
+  assert.match(readFileSync(hooks, "utf8"), /force_ask/)
+  assert.equal(readFileSync(userHooks, "utf8"), "{}")
+  const prompts = logs().filter((entry) => entry.method === "session/prompt").map((entry) => entry.params.prompt[0].text as string)
+  assert.equal(prompts.length, 2)
+  assert.match(prompts[1]!, /^A call was refused/)
+  assert.ok(prompts[1]!.includes(b))
+
+  setEnv("FAKE_AGY_REFUSAL_LOOP", "1")
+  await assert.rejects(worker.runAgent(scoped, ctx), { code: "turn_incomplete" })
+
+  // The hook fails open: a call that completes without having asked ends the run.
+  setEnv("FAKE_AGY_SCENARIO", "single-terminal-tool")
+  await assert.rejects(worker.runAgent(scoped, ctx), /without asking/)
+  assert.match((await worker.runAgent(spec, ctx)).text, /^ok:/)
+
+  await assert.rejects(worker.runAgent({ ...spec, antigravityReadRoots: [join(dir, "missing")] }, ctx), { code: "invalid_config" })
 })
 
 test("stable per-profile --gemini-dir holds across runs, preserves non-credential dirs, and isolates antigravity-cli", posixOnly, async (t) => {

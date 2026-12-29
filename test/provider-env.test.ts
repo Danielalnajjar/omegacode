@@ -8,7 +8,6 @@ import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { crewFixture } from "./crew-fixture.ts"
 import { setTestEnv } from "./test-env.ts"
 import { runWorkflow } from "../src/runtime/run.ts"
 
@@ -236,26 +235,23 @@ console.log(JSON.stringify({payload_type:'run.terminal.completed',payload:{termi
   }
 })
 
-test("Crew scope travels through the worker process to a nested workflow without BB session variables", posixOnly, async t => {
+test("managed BB origin travels through the worker process to a nested workflow without BB session variables", posixOnly, async t => {
   const dir = mkdtempSync(join(tmpdir(), "omega-nested-"))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const crew = crewFixture(dir)
   const bin = join(dir, "opencode.cjs")
   const record = join(dir, "launch.json")
   const file = join(dir, "outer.workflow.js")
-  setTestEnv(t, { PATH: process.env.PATH, HOME: dir, RECORD: record, OMEGACODE_HOME: dir, ...crew.env })
+  setTestEnv(t, { PATH: process.env.PATH, HOME: dir, RECORD: record, OMEGACODE_HOME: dir, BB_THREAD_ID: "thr_original" })
   writeFakeBin(bin, "1.16.2", JSON.stringify({ type: "text", part: { text: "ok" } }))
   writeFileSync(file, 'export const meta = { name: "outer", description: "outer" }\nreturn await agent("outer", {provider:"opencode", model:"other", sandbox:"danger-full-access"})')
   const outer = await runWorkflow({ file, quiet: true, overrides: { opencodeBin: bin } })
   assert.equal(outer.status, "completed", outer.error)
   const { env } = JSON.parse(readFileSync(record, "utf8")) as Launch
-  assert.deepEqual(JSON.parse(env.OMEGACODE_BB_ORIGIN!), { threadIds: ["thr_original"], crewIds: ["w-1001"] })
+  assert.deepEqual(JSON.parse(env.OMEGACODE_BB_ORIGIN!), { threadIds: ["thr_original"] })
 
   delete process.env.BB_THREAD_ID
   Object.assign(process.env, env)
-  crew.set("held", [])
-  writeFileSync(file, 'export const meta = { name: "nested", description: "nested" }\nreturn await agent("standalone", { provider:"acp-antigravity", model:models.geminiCarbon, threadId:args.threadId })')
-  const nested = await runWorkflow({ file, quiet: true, fake: true, args: { threadId: "thr_other", originCrewIds: [] } })
+  writeFileSync(file, 'export const meta = { name: "nested", description: "nested" }\nreturn await agent("standalone", { provider:"opencode", model:"" })')
+  const nested = await runWorkflow({ file, quiet: true, fake: true })
   assert.equal(nested.errorCode, "provider_held")
-  assert.equal(crew.calls().at(-1).threadId, "thr_original")
 })

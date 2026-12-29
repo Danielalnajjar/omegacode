@@ -49,7 +49,7 @@ export async function signinCall(factory: WorkerFactory, route: SigninRoute, sig
   try {
     const spec: AgentSpec = { ...route, prompt: "Reply with OK", cwd }
     const worker = factory.get(spec.provider, spec.serviceTier, spec.codexExecutionProfile)
-    // The gate keeps the worker's own dispatch-time Crew hold checks, as for an agent.
+    // The gate keeps managed-run dispatch rules, as for an agent.
     const ctx = { signal, onProgress: () => {}, ...(gate ? { gate } : {}) }
     const call = spec.claudeProfile !== undefined && worker.prepareAgentCall
       ? await worker.prepareAgentCall(spec, ctx)
@@ -62,9 +62,10 @@ export async function signinCall(factory: WorkerFactory, route: SigninRoute, sig
 
 /**
  * Run a route's check with a time limit, retrying once on a retryable provider error
- * (`beforeAttempt` checks a Crew hold before each attempt). A sign-in-class failure throws SigninError naming
- * the route, the machine and the provider's first error line; a run abort or a Crew hold rethrows
- * as it came; any other failure resolves, and the agents meet it under their own error handling.
+ * (`beforeAttempt` checks managed-run rules before each attempt). A sign-in-class failure throws
+ * SigninError naming the route, the machine and the provider's first error line; a run abort or
+ * provider hold rethrows as it came; any other failure resolves, and the agents meet it under their
+ * own error handling.
  */
 export async function checkSignin(check: (signal: AbortSignal) => Promise<void>, route: SigninRoute, where: string, signal: AbortSignal, beforeAttempt?: () => Promise<void>): Promise<void> {
   try {

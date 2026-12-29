@@ -62,7 +62,7 @@ export interface JournalResult {
   claudeProfileLabel?: string
 }
 
-export type JournalEntry = { type: "origin"; origin: DispatchOrigin } | JournalMeta | JournalStarted | JournalResult
+export type JournalEntry = JournalMeta | JournalStarted | JournalResult
 
 export interface LoadedJournal {
   origin?: DispatchOrigin
@@ -163,8 +163,7 @@ export class Journal {
       if (entry.type === "meta") {
         out.meta = entry
         out.origin = entry.origin
-      } else if (entry.type === "origin") out.origin = entry.origin
-      else if (entry.type === "result") out.results.set(entry.key, entry)
+      } else if (entry.type === "result") out.results.set(entry.key, entry)
       if ((entry.type === "started" || entry.type === "result") && typeof entry.index === "number") {
         out.indexByKey.set(entry.key, entry.index)
       }

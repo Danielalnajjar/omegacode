@@ -626,7 +626,6 @@ export class CodexWorker implements Worker {
     try {
       startResult = await this.threadStartSemaphore.run(async () => {
         if (ctx.signal.aborted) throw new AgentInterrupted()
-        await ctx.gate?.check(spec, ctx.signal)
         for (const [key, value] of Object.entries(ctx.gate?.environment() ?? {})) {
           startParams.config[`shell_environment_policy.set.${key}`] = value
         }
@@ -1038,7 +1037,6 @@ export class CodexWorker implements Worker {
     seedUsage?: AgentUsage,
     requiredChildRole?: string,
   ): Promise<AgentResult> {
-    await ctx.gate?.check({ provider: PROVIDER, model: turnParams.model }, ctx.signal)
     const { threadId } = turnParams
     const proof = this.childRoleProofs.get(threadId)
     let onAbort: (() => void) | undefined

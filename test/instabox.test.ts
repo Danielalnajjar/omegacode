@@ -532,7 +532,7 @@ test("--fake, a nested run and a remote turn create no instabox, with no bb call
   await assert.rejects(runWorkflow({ file: workflow(fake, body), fake: true, quiet: true, overrides: { cwd: fake.repo }, instabox: allowed }), /--fake run cannot create instabox/)
   assert.deepEqual(bbCalls(fake), [])
   for (const marker of ["OMEGACODE_CHILD", "OMEGACODE_BB_ORIGIN", "OMEGACODE_REMOTE_RUNNER"]) {
-    const f = setup(t, { [marker]: marker === "OMEGACODE_BB_ORIGIN" ? JSON.stringify({ threadIds: [], crewIds: [] }) : "1" })
+    const f = setup(t, { [marker]: marker === "OMEGACODE_BB_ORIGIN" ? JSON.stringify({ threadIds: [] }) : "1" })
     await assert.rejects(runWorkflow({ file: workflow(f, body), fake: false, quiet: true, overrides: { cwd: f.repo }, instabox: allowed }), /only a top-level run/, marker)
     assert.deepEqual(bbCalls(f), [], marker)
   }

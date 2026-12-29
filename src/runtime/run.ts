@@ -314,7 +314,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   // A stop asked of a new run before it got here is still meant for it.
   if (opts.resumeRunId) clearRequests(runId)
   const journal = new Journal(runId)
-  const gate = runGate(runId, baseTimeMs, journal, loaded)
+  const gate = runGate(runId, baseTimeMs, loaded)
   if (!loaded.meta) {
     journal.append({ type: "meta", origin: gate.origin, runId, workflowFile: filePath, fileHash, args: opts.args ?? null, seed, createdAt: baseTimeMs, keyVersion: KEY_VERSION, fake: modes.fake, agentTimeoutMs: defaults.agentTimeoutMs })
   }

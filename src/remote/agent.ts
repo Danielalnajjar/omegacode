@@ -417,9 +417,6 @@ export async function remoteSignin(o: { machine: RemoteMachine; transport: Remot
       request: { origin: o.gate?.origin ?? null, route: o.route, fake: o.fake, ...(o.claudeModel ? { claudeModel: o.claudeModel } : {}) },
       signal: o.signal,
       abortGraceMs: RUN_ABORT_GRACE_MS,
-      onProgress: e => {
-        if (e.kind === "origin") o.gate?.carry(e.crewIds)
-      },
     })
   } catch (err) {
     throw remoteAgentError(err, o.route.provider, o.machine, o.signal)
@@ -453,10 +450,7 @@ export class RemoteWorker implements Worker {
         signal: ctx.signal,
         abortGraceMs: RUN_ABORT_GRACE_MS,
         onBytes: this.o.onCommits,
-        onProgress: e => {
-          if (e.kind === "origin") ctx.gate?.carry(e.crewIds)
-          else ctx.onProgress(e)
-        },
+        onProgress: ctx.onProgress,
       })) as RunReply
       if (!reply?.result || typeof reply.result.text !== "string") {
         throw new AgentError({ provider: this.id, code: "remote_protocol", message: `${this.o.machine.label} returned a malformed agent result` })

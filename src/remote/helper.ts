@@ -568,7 +568,7 @@ function notUnderstood(what: string): HelperError {
 async function runTurn(req: RunRequest, abort: AbortController, send: (line: ReplyBody) => void, makeFactory: RemoteFactory): Promise<RunReply> {
   checkRunRequest(req)
   const spec = req.spec
-  const gate = new ProviderGate(parseOrigin(req.origin), crewIds => send({ t: "progress", e: { kind: "origin", crewIds } }))
+  const gate = new ProviderGate(parseOrigin(req.origin))
   const factory = makeFactory(req)
   try {
     const worker = factory.get(spec.provider, spec.serviceTier, spec.codexExecutionProfile)
@@ -583,7 +583,7 @@ async function runTurn(req: RunRequest, abort: AbortController, send: (line: Rep
       if (!worker.prepareAgentCall) throw new AgentError({ provider: spec.provider, code: "claude_profile_unavailable", message: `Claude profile ${spec.claudeProfile} cannot be prepared by this worker; no fallback occurred` })
       call = await worker.prepareAgentCall(spec, ctx)
     }
-    await gate.check(spec, ctx.signal, true)
+    await gate.check(spec, ctx.signal)
     return { result: await call(spec, ctx) }
   } finally {
     await factory.shutdownAll()
@@ -809,9 +809,8 @@ export async function remoteMain(command: string | undefined, opts: RemoteMainOp
         const req = request as SigninRequest
         const unknownRoute = unknownKeys(req.route, AGENT_SPEC_KEYS)
         if (unknownRoute.length > 0) throw notUnderstood(`agent option${unknownRoute.length > 1 ? "s" : ""} ${unknownRoute.join(", ")}`)
-        // A Crew hold on this machine stops the check before any provider call, as in `run`.
-        const gate = new ProviderGate(parseOrigin(req.origin), crewIds => send({ t: "progress", e: { kind: "origin", crewIds } }))
-        await gate.check(req.route, abort.signal, true)
+        const gate = new ProviderGate(parseOrigin(req.origin))
+        await gate.check(req.route, abort.signal)
         const factory = (opts.factory ?? defaultRemoteFactory)(req)
         try {
           await signinCall(factory, req.route, abort.signal, gate)

@@ -36,6 +36,7 @@ import { providerHeld, type ProviderGate } from "./provider-gate.js"
 import { Journal, type LoadedJournal } from "./journal.js"
 import { branchKey, chainKey, explicitKey, keyedSpec, ROOT_KEY } from "./keys.js"
 import type { EventSink, Handover } from "./events.js"
+import type { HelperBooking, MemoryLedger } from "./memory-ledger.js"
 import { AgentTranscript } from "./transcript.js"
 import { fmtDur } from "./progress.js"
 import { Semaphore } from "./semaphore.js"
@@ -200,6 +201,8 @@ export interface RuntimeOpts {
   observeStartCriticalAgent?: (agent: StartCriticalAgent) => void
   /** Reports dispatch after checkout preparation; expire only this worker if startup stalls. */
   onProviderDispatch?: (index: number, provider: AgentSpec["provider"], expire: () => void) => void
+  /** The dispatched agent waits for memory on its machine; another dispatch follows when it starts. */
+  onProviderWait?: (index: number) => void
   onProviderProgress?: (index: number) => void
   /** meta.phases, announced as pending phase events up front so the viewer shows the full plan. */
   declaredPhases?: Array<{ title: string; detail?: string }>
@@ -219,6 +222,8 @@ export interface RuntimeOpts {
   onSigninFailure?: (message: string) => void
   /** Why this machine cannot launch the spec's provider, or undefined when it can (off for --fake). */
   localLaunch?: (spec: AgentSpec) => Promise<string | undefined>
+  /** Books each agent's memory on this machine; undefined (also as its answer) where there is no ledger. */
+  memoryLedger?: () => Promise<MemoryLedger | undefined>
 }
 
 /**
@@ -266,8 +271,6 @@ export class Runtime {
   // that second emit is what places the terminal renderer's header at the right spot in the stream.
   private readonly announcedPhases = new Set<number>()
   private readonly sem: Semaphore
-  /** Taken before `sem`, by agents on this machine. */
-  private readonly localSem: Semaphore
   private readonly worktreeMutex = new Semaphore(1)
   private readonly explicitKeys = new Set<string>()
   /** Local branches that in-flight remote agents will publish to; two may not share one. */
@@ -288,7 +291,6 @@ export class Runtime {
 
   constructor(private readonly o: RuntimeOpts) {
     this.sem = new Semaphore(o.defaults.concurrency)
-    this.localSem = new Semaphore(o.defaults.localConcurrency)
     this.rootCtx = newKeyContext(ROOT_KEY, o.seed)
     // Fresh display indices start past anything a prior attempt journaled, so an agent whose key is
     // NOT in the journal can never collide with a journaled agent's index/transcript (see agentImpl).
@@ -710,8 +712,36 @@ export class Runtime {
       promptPreview: preview(spec.prompt),
     })
 
-    const inSlot = <R>(work: () => Promise<R>) => machine ? this.sem.run(work) : this.localSem.run(() => this.sem.run(work))
-    return (await inSlot(async () => {
+    const inSlot = async <R>(work: (booking?: HelperBooking) => Promise<R>): Promise<R> => {
+      const ledger = machine ? undefined : await this.o.memoryLedger?.()
+      if (!ledger) return await this.sem.run(() => work())
+      return await this.sem.run(async () => {
+        const waitingSince = Date.now()
+        let waited = false
+        const booking = await ledger.book({
+          id: `omegacode:${this.o.runId}:${index}`,
+          stage: `${spec.provider} agent ${index} of ${this.o.runId}`,
+          provider: spec.provider,
+          signal: this.o.signal,
+          onWait: (reason) => {
+            waited = true
+            this.log(`[${label}] waiting for memory: ${reason}`)
+          },
+        }).catch((err) => {
+          // Turned down before it started, so agent() records it like any other refusal.
+          if (!(err instanceof AgentInterrupted)) call.queued = false
+          throw err
+        })
+        if (!booking) return await work()
+        if (waited) this.log(`[${label}] starting after ${fmtDur(Date.now() - waitingSince)} of waiting for memory`)
+        try {
+          return await work(booking)
+        } finally {
+          await booking.release()
+        }
+      })
+    }
+    return (await inSlot(async (booking) => {
       if (this.o.signal.aborted) throw new AgentInterrupted()
       // Budget is re-checked INSIDE the slot: queued agents all passed the pre-admission check at
       // usage≈0, so without this they would overrun the ceiling on a fan-out.
@@ -874,6 +904,7 @@ export class Runtime {
             gate,
             signal: own.signal,
             ...(accountTurn === undefined ? {} : { accountTurn }),
+            ...(booking ? { onSpawn: (pid: number) => booking.bind(pid) } : {}),
             onProgress: (e: WorkerProgress) => {
               if (own.signal.aborted) return
               if (isProviderProgress(e)) noteProviderProgress()
@@ -924,6 +955,14 @@ export class Runtime {
                     ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
                   })
                   break
+                case "memory-wait":
+                  // The startup deadline counts from the end of the wait.
+                  if (e.reason === undefined) noteDispatch()
+                  else {
+                    this.o.onProviderWait?.(index)
+                    this.log(`[${label}] waiting for memory on ${where.machine}: ${e.reason}`)
+                  }
+                  break
                 case "claude-profile": {
                   const name = e.label.trim()
                   if (!name) break
@@ -946,11 +985,12 @@ export class Runtime {
               }
             },
           }
-          this.o.onProviderDispatch?.(index, spec.provider, () => own.expire(new AgentError({
+          const noteDispatch = () => this.o.onProviderDispatch?.(index, spec.provider, () => own.expire(new AgentError({
             provider: spec.provider,
             code: "agent_start_stalled",
             message: "Start-critical agent did not reach authenticated provider work before its startup deadline.",
           })))
+          noteDispatch()
           const prepared = runSpec.claudeProfile !== undefined && worker.prepareAgentCall
             ? await withinDeadline(worker.prepareAgentCall(runSpec, workerCtx))
             : undefined

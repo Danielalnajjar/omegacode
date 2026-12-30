@@ -11,6 +11,7 @@ import { promisify } from "node:util"
 import { parseOrigin, ProviderGate } from "../runtime/provider-gate.js"
 import { dataRoot } from "../runtime/journal.js"
 import { DefaultWorkerFactory } from "../worker/factory.js"
+import { openMemoryLedger } from "../runtime/memory-ledger.js"
 import { AgentError, AgentInterrupted, type WorkerFactory, type WorkerProgress } from "../worker/index.js"
 import { buildId, packageVersion } from "./build.js"
 import { defaultMachineSources, enrolledDataDirs } from "./machines.js"
@@ -570,13 +571,27 @@ async function runTurn(req: RunRequest, abort: AbortController, send: (line: Rep
   const spec = req.spec
   const gate = new ProviderGate(parseOrigin(req.origin))
   const factory = makeFactory(req)
+  const ledger = req.fake ? undefined : await openMemoryLedger(defaultMachineSources, (message) => console.error(message))
   try {
+    let waited = false
+    const booking = await ledger?.book({
+      id: `omegacode:${req.name}`,
+      stage: `${spec.provider} agent ${req.name}`,
+      provider: spec.provider,
+      signal: abort.signal,
+      onWait: (reason) => {
+        waited = true
+        send({ t: "progress", e: { kind: "memory-wait", reason } })
+      },
+    })
+    if (waited) send({ t: "progress", e: { kind: "memory-wait" } })
     const worker = factory.get(spec.provider, spec.serviceTier, spec.codexExecutionProfile)
     const ctx = {
       gate,
       signal: abort.signal,
       accountTurn: req.accountTurn,
       onProgress: (e: WorkerProgress) => send({ t: "progress", e }),
+      ...(booking ? { onSpawn: (pid: number) => booking.bind(pid) } : {}),
     }
     let call = (s: typeof spec, c: typeof ctx) => worker.runAgent(s, c)
     if (spec.claudeProfile !== undefined) {
@@ -587,6 +602,7 @@ async function runTurn(req: RunRequest, abort: AbortController, send: (line: Rep
     return { result: await call(spec, ctx) }
   } finally {
     await factory.shutdownAll()
+    await ledger?.close()
   }
 }
 

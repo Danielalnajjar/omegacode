@@ -30,7 +30,7 @@ export class TerminalRenderer {
     switch (e.type) {
       case "run":
         if (e.status === "started") this.write(C.bold(`\n▶ workflow ${e.runId}\n`))
-        else this.write((e.status === "completed" ? C.green : C.red)(`\n${e.status === "completed" ? "✓" : "✗"} ${e.status}${e.error ? ": " + e.error : ""}\n`))
+        else this.write((e.status === "completed" ? C.green : C.red)(`\n${e.status === "completed" ? "✓" : e.status === "incomplete" ? "!" : "✗"} ${e.status}${e.error ? ": " + e.error : ""}\n`))
         break
       case "phase":
         // Pending events announce declared-but-unreached phases (for the viewer); the header

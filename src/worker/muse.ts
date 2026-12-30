@@ -194,7 +194,7 @@ export class MuseWorker implements Worker {
     let terminal: { type: string; payload: Record<string, unknown> } | undefined
     const run = runJsonlSubprocess({
       provider: PROVIDER, bin: this.bin, args, cwd: spec.cwd, env: { ...opts.env, ...opts.ctx.gate?.environment() },
-      signal: opts.ctx.signal, spawnProcess: this.spawnProcess, stallTimeoutMs: this.stallTimeoutMs,
+      signal: opts.ctx.signal, spawnProcess: this.spawnProcess, onSpawn: opts.ctx.onSpawn, stallTimeoutMs: this.stallTimeoutMs,
       onValue: (value) => {
         if (!isObject(value) || !isObject(value.payload)) return
         const payload = value.payload

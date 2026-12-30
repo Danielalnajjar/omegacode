@@ -323,6 +323,7 @@ export class GrokWorker implements Worker {
         signal: ctx.signal,
         stallTimeoutMs: this.stallTimeoutMs,
         spawnProcess: this.spawnProcess,
+        onSpawn: ctx.onSpawn,
         onValue: (value) => {
           if (!isObject(value)) return
           if (sessionId === undefined && typeof value.sessionId === "string") sessionId = value.sessionId

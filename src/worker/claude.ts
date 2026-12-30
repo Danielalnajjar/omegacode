@@ -7,6 +7,9 @@
 //   danger-full-access   → everything allowed.
 // One query() per agent turn.
 
+import { AsyncLocalStorage } from "node:async_hooks"
+import type { ChildProcess } from "node:child_process"
+import { subscribe } from "node:diagnostics_channel"
 import { accessSync, constants, readlinkSync, realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
@@ -21,6 +24,22 @@ import { Semaphore } from "../runtime/semaphore.js"
 import { readOnlyShell } from "./read-only-shell.js"
 import { DEFAULT_STALL_TIMEOUT_MS } from "./subprocess-jsonl.js"
 import { assertValidSchema, toClaudeOutputFormat } from "./schema.js"
+
+/**
+ * The SDK does not tell which process it started, and a custom spawn would lose the stderr it puts into its errors.
+ * So the Claude process is picked out of Node's own notices, by the stream format only that command line has.
+ */
+const spawnListener = new AsyncLocalStorage<(pid: number) => void>()
+subscribe("child_process", (message) => {
+  const onSpawn = spawnListener.getStore()
+  if (!onSpawn) return
+  const { process: child } = message as { process: ChildProcess }
+  child.once("spawn", () => { if (child.spawnargs.includes("stream-json")) onSpawn(child.pid!) })
+})
+
+function reportSpawn<T>(onSpawn: ((pid: number) => void) | undefined, start: () => T): T {
+  return onSpawn ? spawnListener.run(onSpawn, start) : start()
+}
 
 const WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"])
 // Tool input keys that name a filesystem target a write tool will modify.
@@ -272,7 +291,7 @@ export class ClaudeWorker implements Worker {
       let streamUsage = emptyUsage()
       const runQuery = this.opts.queryFn ?? query
       Object.assign(options.env!, ctx.gate?.environment())
-      stream = runQuery({ prompt: spec.prompt, options })[Symbol.asyncIterator]()
+      stream = reportSpawn(ctx.onSpawn, () => runQuery({ prompt: spec.prompt, options })[Symbol.asyncIterator]())
       const stallTimeoutMs = this.opts.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS
       while (true) {
         let timer: ReturnType<typeof setTimeout> | undefined

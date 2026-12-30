@@ -593,6 +593,7 @@ export class CodexWorker implements Worker {
       throw new AgentError({ provider: PROVIDER, code: "unsupported_option", message: profileToolError, retryable: false })
     }
     await this.waitForStarted(ctx.signal)
+    if (this.client?.pid !== undefined) ctx.onSpawn?.(this.client.pid)
     const { config: threadToolConfig, appPlugins, appDisabledTools } = await this.resolveThreadToolConfig(spec, ctx.signal)
     const instructions = [spec.instructions]
     if (spec.codexChildRole !== undefined) {

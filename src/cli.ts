@@ -6,7 +6,7 @@ import { get as httpGet } from "node:http"
 import { homedir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import { localAgentLimit, newRunId, runWorkflow, type RunOutcome, type RunOverrides } from "./runtime/run.js"
+import { newRunId, runWorkflow, type RunOutcome, type RunOverrides } from "./runtime/run.js"
 import { compileWorkflowBody, parseWorkflow, WorkflowSyntaxError } from "./runtime/sandbox.js"
 import { listWorkflows, resolveWorkflowName, WorkflowNotFoundError } from "./runtime/registry.js"
 import { dataRoot, Journal, JournalNotFoundError, listRunIds, ResumePreconditionError, runDir } from "./runtime/journal.js"
@@ -574,15 +574,14 @@ async function cmdRun(flags: Flags): Promise<void> {
       result: outcome.result, error: outcome.error, errorCode: outcome.errorCode,
     }, null, 2) + "\n")
     warnFailedAgents(outcome)
-    if (outcome.status !== "completed") process.exitCode = 1
-    else failWhenNoAgentSucceeded(outcome.agentCounts)
-  } else if (outcome.status === "completed") {
+    setRunExitCode(outcome)
+  } else if (hasResult(outcome.status)) {
     const r = outcome.result
     process.stdout.write((typeof r === "string" ? r : JSON.stringify(r, null, 2)) + "\n")
     process.stderr.write(`agents: ${outcome.agentCounts.done} done, ${failedCount(outcome)}, ${outcome.agentCounts.unfinished} unfinished\n`)
     process.stderr.write(`\nrunId: ${outcome.runId} — resume with: omegacode run ${file} --resume ${outcome.runId}\n`)
     warnFailedAgents(outcome)
-    failWhenNoAgentSucceeded(outcome.agentCounts)
+    setRunExitCode(outcome)
   } else {
     process.stderr.write(`\n${outcome.status}: ${outcome.error ?? ""}\nresume with: omegacode run ${file} --resume ${outcome.runId}\n`)
     warnFailedAgents(outcome)
@@ -772,8 +771,8 @@ async function cmdWait(flags: Flags): Promise<void> {
   if (!ended) return commandError(flags, `run not found: ${runId}`)
   const { snapshot, timedOut } = ended
   writeStatus(timedOut ? { ...snapshot, status: "stale", error: `timed out after ${timeoutMs}ms` } : snapshot, flags)
-  if (timedOut || snapshot.status !== "completed") process.exitCode = 1
-  else failWhenNoAgentSucceeded(snapshot.agentCounts)
+  if (timedOut) process.exitCode = 1
+  else setRunExitCode(snapshot)
 }
 
 /** Poll a run until it has ended or `timeoutMs` is over; undefined when there is no such run. */
@@ -834,17 +833,33 @@ async function cmdOtelExport(flags: Flags): Promise<void> {
 }
 
 function isTerminalStatus(status: RunStatusSnapshot["status"]): boolean {
-  return status === "completed" || status === "failed" || status === "interrupted" || status === "stale"
+  return hasResult(status) || status === "failed" || status === "interrupted" || status === "stale"
+}
+
+/** The workflow ran to its end and returned a result, with or without all of its agents. */
+function hasResult(status: RunStatusSnapshot["status"]): boolean {
+  return status === "completed" || status === "incomplete"
+}
+
+/** A run that lost agents but has its result: neither the success of 0 nor the missing result of 1. */
+const INCOMPLETE_EXIT_CODE = 3
+
+function setRunExitCode(run: { status: RunStatusSnapshot["status"]; agentCounts: AgentCounts }): void {
+  if (!hasResult(run.status)) process.exitCode = 1
+  else {
+    if (run.status === "incomplete") process.exitCode = INCOMPLETE_EXIT_CODE
+    failWhenNoAgentSucceeded(run.agentCounts)
+  }
 }
 
 type RunFailures = Pick<RunOutcome, "runId" | "agentCounts" | "refused" | "lost" | "error"> & { status: RunStatusSnapshot["status"] }
 
-/** Names the agents that failed. A run completes past those inside parallel or pipeline, so its status alone hides them. */
+/** Names the agents that failed. */
 function warnFailedAgents(run: RunFailures): void {
   warnRefusedAgents(run)
   if (run.lost.length === 0) return
   process.stderr.write(`warning: ${describeLost(run.lost)}\n`)
-  if (run.status !== "completed") return
+  if (run.status !== "incomplete") return
   process.stderr.write(`Unless the workflow handled the failure, their results are null. Rerun only them: repeat the original omegacode run command, including its --args or --args-file and provider flags, with --resume ${run.runId}\n`)
 }
 
@@ -862,12 +877,12 @@ function failedCount({ agentCounts, refused }: Pick<RunFailures, "agentCounts" |
 
 /**
  * A run whose every agent failed delivered no work, yet its workflow can still complete because
- * parallel and pipeline turn agent failures into null. A gate that reads the exit code must not
- * pass it, so run and wait exit 1; a run with at least one finished agent keeps exit 0 and the warning.
+ * parallel and pipeline turn agent failures into null. There is no result worth reading then,
+ * so run and wait exit 1; an incomplete run with at least one finished agent exits 3.
  */
 function failWhenNoAgentSucceeded(counts: AgentCounts): void {
   if (counts.done > 0 || counts.failed === 0) return
-  process.stderr.write(`error: all ${counts.failed} agent(s) failed and none finished; treating the run as failed despite its completed status\n`)
+  process.stderr.write(`error: all ${counts.failed} agent(s) failed and none finished; treating the run as failed\n`)
   process.exitCode = 1
 }
 
@@ -1181,8 +1196,8 @@ Usage:
       --provider ${PROVIDER_IDS.join("|")}   default provider (per-agent opts override)
       --model <m>                          default model (id or models.<family>) — set together with --provider (both or neither)
       --effort <e>  --sandbox read-only|workspace-write|danger-full-access
-      --cwd <dir>  --concurrency <N>       working dir; max concurrent agents (default ${DEFAULTS.concurrency}), of which
-                                           at most ${localAgentLimit()} on this machine, by its memory
+      --cwd <dir>  --concurrency <N>       working dir; max concurrent agents (default ${DEFAULTS.concurrency}); on a BB
+                                           machine each waits while memory is short
       --agent-timeout-ms <N>               per-agent wall-clock limit (default ${DEFAULTS.agentTimeoutMs}; 0 disables)
       --budget <N>                         output-token ceiling (enables budget.*)
       Codex workers start with MCP servers and plugins disabled. Enable per agent with

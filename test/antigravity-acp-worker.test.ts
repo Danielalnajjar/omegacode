@@ -429,6 +429,9 @@ test("strict sandbox & mode mapping: read-only fails closed, auto allowed only u
   setEnv("FAKE_AGY_DROP_MODE", undefined)
   setEnv("FAKE_AGY_SCENARIO", "mode-drift")
   await assert.rejects(worker.runAgent({ ...spec, sandbox: "read-only" }, ctx), { code: "invalid_config" })
+  // A fall back to the mode that asks before every call is no escalation.
+  setEnv("FAKE_AGY_DRIFT_MODE", "default")
+  assert.equal((await worker.runAgent({ ...spec, sandbox: "workspace-write" }, ctx)).status, "completed")
 })
 
 test("antigravityReadRoots: the named folders are readable and nothing else is", posixOnly, async (t) => {
@@ -533,8 +536,20 @@ test("antigravityReadRoots: the named folders are readable and nothing else is",
   assert.match(prompts[1]!, /^A call was refused/)
   assert.ok(prompts[1]!.includes(b))
 
+  // An agent that may write is refused outside its cwd in the same way, and goes on in the same way.
+  assert.equal((await worker.runAgent({ ...spec, sandbox: "workspace-write" }, ctx)).text, "answered on turn 2")
+
+  setEnv("FAKE_AGY_REFUSAL_LOOP", "until-last")
+  assert.equal((await worker.runAgent(scoped, ctx)).text, "answered without the call")
   setEnv("FAKE_AGY_REFUSAL_LOOP", "1")
   await assert.rejects(worker.runAgent(scoped, ctx), { code: "turn_incomplete" })
+
+  // agy ends a turn that failed as if it had completed; its error is no answer.
+  setEnv("FAKE_AGY_SCENARIO", "failed-turn")
+  setEnv("FAKE_AGY_FAILED_TURN", "⚠ UNAVAILABLE (code 503): The service is currently unavailable.")
+  await assert.rejects(worker.runAgent(spec, ctx), (err: AgentError) => err.code === "rate_limited" && /503/.test(err.message))
+  setEnv("FAKE_AGY_FAILED_TURN", "⚠ INVALID_ARGUMENT (code 400): bad request")
+  await assert.rejects(worker.runAgent(spec, ctx), { code: "provider_error", retryable: false })
 
   // The hook fails open: a call that completes without having asked ends every read-only run (default included).
   setEnv("FAKE_AGY_SCENARIO", "single-terminal-tool")
@@ -872,7 +887,7 @@ test("Runtime allows Antigravity overload fallback only before an edit and never
   const retries: string[] = []
   const runtime = new Runtime({
     runId,
-    defaults: { ...DEFAULTS, localConcurrency: 1, ...spec, sandbox: "workspace-write" },
+    defaults: { ...DEFAULTS, ...spec, sandbox: "workspace-write" },
     factory: { get: () => worker, async shutdownAll() {} },
     journal: new Journal(runId),
     loaded: Journal.load(runId),

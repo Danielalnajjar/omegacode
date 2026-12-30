@@ -281,8 +281,6 @@ export interface RunDefaults {
   cwd: string
   /** Agents at a time, wherever they run. */
   concurrency: number
-  /** Of those, how many may run on this machine. */
-  localConcurrency: number
   /** Lifetime agent() call cap (runaway-loop backstop). */
   maxAgents: number
   /** Max items per parallel()/pipeline() call. */
@@ -293,7 +291,7 @@ export interface RunDefaults {
   budget: number | null
 }
 
-export const DEFAULTS: Omit<RunDefaults, "cwd" | "localConcurrency"> = {
+export const DEFAULTS: Omit<RunDefaults, "cwd"> = {
   provider: "codex",
   sandbox: "read-only",
   approval: "never",

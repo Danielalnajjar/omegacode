@@ -23,7 +23,7 @@ export interface Handover {
 }
 
 export type WorkflowEvent =
-  | { t: number; type: "run"; status: "started" | "completed" | "failed" | "interrupted"; runId: string; workflowFile?: string; workflowName?: string; error?: string; errorCode?: RunErrorCode }
+  | { t: number; type: "run"; status: "started" | "completed" | "incomplete" | "failed" | "interrupted"; runId: string; workflowFile?: string; workflowName?: string; error?: string; errorCode?: RunErrorCode }
   /**
    * `pending: true` marks a phase declared in meta.phases but not yet entered by phase().
    * Declared phases are announced up front (so the viewer can show the full plan); the same

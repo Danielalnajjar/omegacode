@@ -48,7 +48,8 @@ export async function agentOutcomes(runId: string): Promise<AgentOutcome[]> {
     }))
 }
 
-export type RunStatus = "started" | "completed" | "failed" | "interrupted" | "unknown" | "stale"
+/** `incomplete`: the workflow returned its result, but at least one agent failed on the way. */
+export type RunStatus = "started" | "completed" | "incomplete" | "failed" | "interrupted" | "unknown" | "stale"
 
 export interface AgentCounts {
   done: number
@@ -325,7 +326,7 @@ export async function loadRunStatus(runId: string): Promise<RunStatusSnapshot | 
   const snapshot = foldSnapshot(runId, events, await heartbeatMtime(runId))
   const logPath = join(runDir(runId), "run.log")
   let result: unknown
-  if (snapshot.status === "completed") {
+  if (snapshot.status === "completed" || snapshot.status === "incomplete") {
     try {
       result = JSON.parse(await readFile(join(runDir(runId), "result.json"), "utf8"))
     } catch {

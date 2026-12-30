@@ -103,6 +103,10 @@ export class JsonRpcStdioClient {
     return !this.dead && this.child !== null
   }
 
+  get pid(): number | undefined {
+    return this.child?.pid
+  }
+
   /** Spawn the child and wire its streams. Throws StdioTransportError on spawn failure. */
   start(): void {
     if (this.child) return

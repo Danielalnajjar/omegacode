@@ -4,7 +4,8 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { execFileSync, spawn, type ChildProcess } from "node:child_process"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Runtime } from "../src/runtime/primitives.ts"
+import { MemoryLedger } from "../src/runtime/memory-ledger.ts"
+import { Runtime, type RuntimeOpts } from "../src/runtime/primitives.ts"
 import { ensureRunDir, Journal, type JournalEntry, type JournalStarted, type LoadedJournal } from "../src/runtime/journal.ts"
 import { FileEventSink } from "../src/runtime/event-sink.ts"
 import { agentTranscriptPath } from "../src/runtime/transcript.ts"
@@ -75,7 +76,6 @@ function defaults(over: Partial<RunDefaults> = {}): RunDefaults {
     approval: "never",
     cwd: process.cwd(),
     concurrency: DEFAULTS.concurrency,
-    localConcurrency: DEFAULTS.concurrency,
     maxAgents: DEFAULTS.maxAgents,
     maxFanout: DEFAULTS.maxFanout,
     agentTimeoutMs: DEFAULTS.agentTimeoutMs,
@@ -104,6 +104,7 @@ function build(opts: {
   ac?: AbortController
   declaredPhases?: Array<{ title: string; detail?: string }>
   machines?: MachinePlan
+  memoryLedger?: RuntimeOpts["memoryLedger"]
 } = {}): Built {
   const home = mkdtempSync(join(tmpdir(), "omega-prim-"))
   const prev = process.env.OMEGACODE_HOME
@@ -126,6 +127,7 @@ function build(opts: {
     signal: ac.signal,
     declaredPhases: opts.declaredPhases,
     machines: opts.machines,
+    memoryLedger: opts.memoryLedger,
     stopWaits: { graceMs: 200, limitMs: 1000 },
   })
   return {
@@ -1547,20 +1549,44 @@ test("parallelSettled gives each failure's reason where parallel gives null", as
   }
 })
 
-test("the local limit holds agents on this machine back, and lets the others through", async () => {
-  let running = 0
+test("booked agents are held back by memory alone, and each booking ends with its agent", async () => {
+  const booked = new Set<string>()
   let most = 0
-  const b = build({ defaults: { localConcurrency: 2 }, hooks: { run: async () => {
-    most = Math.max(most, ++running)
+  const ledger = new MemoryLedger("host_x", assert.fail, async ([command, ...args]) => {
+    const op = args[args.indexOf("--op") + 1]!
+    if (command === "release") return { released: booked.delete(op) }
+    if (booked.size >= 3) return { admitted: false, reason: "short", retryAfterMs: 5 }
+    booked.add(op)
+    most = Math.max(most, booked.size)
+    return { admitted: true, reason: null, retryAfterMs: null }
+  })
+  const b = build({ memoryLedger: async () => ledger, hooks: { run: async (spec) => {
     await new Promise((r) => setTimeout(r, 20))
-    running--
+    if (spec.prompt === "a2") throw new Error("killed")
     return { text: "ok", status: "completed", usage: emptyUsage() }
   } } })
   try {
     await runBody(b, `return await parallel([1, 2, 3, 4, 5, 6].map((n) => () => agent("a" + n)))`)
-    assert.equal(most, 2)
+    assert.equal(most, 3)
     assert.equal(b.worker.calls.length, 6)
+    assert.equal(booked.size, 0)
+    assert.ok(b.sink.events.some((e) => e.type === "log" && /waiting for memory: short/.test(e.message)))
   } finally {
+    await ledger.close()
+    b.cleanup()
+  }
+})
+
+test("an agent its machine refuses to book ends as refused, not as queued", async () => {
+  const ledger = new MemoryLedger("host_x", assert.fail, async () => ({ admitted: false, reason: "takes no work", retryAfterMs: null }))
+  const b = build({ memoryLedger: async () => ledger })
+  try {
+    assert.deepEqual(await runBody(b, `return await parallel([() => agent("a")])`), [null])
+    const last = b.sink.events.filter((e) => e.type === "agent").at(-1)!
+    assert.deepEqual([last.index, last.state, last.refused, last.error], [1, "failed", true, "takes no work"])
+    assert.equal(b.worker.calls.length, 0)
+  } finally {
+    await ledger.close()
     b.cleanup()
   }
 })

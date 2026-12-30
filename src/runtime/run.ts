@@ -3,7 +3,6 @@
 
 import { createHash, randomBytes } from "node:crypto"
 import { linkSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs"
-import { totalmem } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { DEFAULTS, type Effort, type ProviderId, type RunDefaults, type Sandbox } from "../dsl/types.js"
@@ -38,6 +37,7 @@ import { buildArchive } from "../remote/build.js"
 import { sshTransport, type RemoteTransport } from "../remote/client.js"
 import { defaultMachineSources, MachineError, type MachinePlan, type MachineSources, type RemoteMachine } from "../remote/machines.js"
 import { alive, INSTABOX_SIZES, instaboxNames, Instaboxes, instaboxSizes, isInstaboxName, type HolderRoute, type InstaboxOptions, type InstaboxSize } from "../remote/instabox.js"
+import { openMemoryLedger, type MemoryLedger } from "./memory-ledger.js"
 import { launchProblem, readLocalPlace, threadTemplate, type LocalPlace } from "./launchability.js"
 
 const LOST_GRACE_MS = 60_000
@@ -107,7 +107,7 @@ export interface RunOptions {
 export interface RunOutcome {
   runId: string
   result: unknown
-  status: "completed" | "failed" | "interrupted"
+  status: "completed" | "incomplete" | "failed" | "interrupted"
   agentCounts: AgentCounts
   /** The agent() calls turned down before any worker started; `agentCounts.failed` includes them. */
   refused: Refusal[]
@@ -428,6 +428,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   let deadline: number | undefined
   // Read once, on the first local agent: a run with only remote or replayed agents never reads it.
   let localPlace: Promise<LocalPlace | undefined> | undefined
+  let ledger: Promise<MemoryLedger | undefined> | undefined
   const admitBoxes = (names: string[]): Promise<void> => {
     // The TTL runs from the start of the first provisioning, so a slow VM cannot outlive it.
     if (deadline === undefined) {
@@ -556,6 +557,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       const limit = provider === "muse" ? MUSE_DEFAULT_STALL_TIMEOUT_MS : STARTUP_STALL_MS
       providerStartups.set(index, { deadline: Date.now() + limit, expire })
     },
+    onProviderWait: (index) => providerStartups.delete(index),
     onProviderProgress: noteProviderProgress,
     machines,
     instaboxes: boxes.length > 0 ? { names: boxes, ready: readyBox } : undefined,
@@ -565,6 +567,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       localPlace ??= readLocalPlace(sources, threadTemplate())
       return launchProblem(spec.provider, await localPlace, factory.get(spec.provider, spec.serviceTier, spec.codexExecutionProfile).executable?.())
     },
+    memoryLedger: modes.fake ? undefined : () => ledger ??= openMemoryLedger(sources, (message) => events.emit({ type: "log", message })),
     onSigninFailure: (message) => {
       if (ac.signal.aborted) return
       signinFailure = message
@@ -649,6 +652,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       errorCode = "agent_restart_failed"
       result = undefined
     }
+    if (status === "completed" && [...agentStates.values()].includes("failed")) status = "incomplete"
     tearingDown = true
     clearInterval(requestPoll)
     clearTimeout(ttlTimer)
@@ -662,6 +666,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     process.removeListener("SIGTERM", onSig)
     opts.signal?.removeEventListener("abort", onSig)
     await factory.shutdownAll()
+    await (await ledger)?.close()
     events.emit({ type: "run", status, runId, error, errorCode })
     await events.close()
     // Stop beating and release the run lock only after teardown and the terminal event have flushed.
@@ -729,14 +734,6 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-/**
- * How many agents this machine runs at once, however high --concurrency is: one per GiB of memory, less one
- * for the rest of the machine (3 on a small thread VM's 4 GiB). An agent and its tools need about that.
- */
-export function localAgentLimit(memoryBytes = totalmem()): number {
-  return Math.max(1, Math.round(memoryBytes / 2 ** 30) - 1)
-}
-
 function resolveDefaults(meta: { defaultProvider?: ProviderId; defaultModel?: string; defaultSandbox?: Sandbox }, opts: RunOptions): RunDefaults {
   const o = opts.overrides ?? {}
   // An invalid concurrency (0 / NaN / fractional) would build a Semaphore that never admits anyone:
@@ -771,7 +768,6 @@ function resolveDefaults(meta: { defaultProvider?: ProviderId; defaultModel?: st
     approval: DEFAULTS.approval,
     cwd: resolve(o.cwd ?? process.cwd()),
     concurrency,
-    localConcurrency: Math.min(concurrency, localAgentLimit()),
     maxAgents: DEFAULTS.maxAgents,
     maxFanout: DEFAULTS.maxFanout,
     agentTimeoutMs: DEFAULTS.agentTimeoutMs,

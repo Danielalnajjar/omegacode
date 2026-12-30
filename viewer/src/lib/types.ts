@@ -1,7 +1,7 @@
 // Mirrors the omegacode viewer API (src/server/serve.ts + runtime/events.ts + runtime/transcript.ts).
 
 export type ProviderId = "codex" | "claude-code" | (string & {})
-export type RunStatus = "started" | "completed" | "failed" | "interrupted" | "unknown" | "stale"
+export type RunStatus = "started" | "completed" | "incomplete" | "failed" | "interrupted" | "unknown" | "stale"
 export type AgentState = "queued" | "sending-checkout" | "running" | "done" | "failed" | "skipped"
 
 /** One worker of a call that another Claude account took over from. */
@@ -84,7 +84,7 @@ export type ChatChunk =
   | { t: number; kind: "handover"; reason: Handover["reason"]; error: string; claudeProfileLabel?: string; prompt: string }
   | { t: number; kind: "status"; state: "running" | "done" | "failed"; error?: string; cached?: boolean }
 
-export const isTerminalRun = (s: RunStatus): boolean => s === "completed" || s === "failed" || s === "interrupted" || s === "stale"
+export const isTerminalRun = (s: RunStatus): boolean => s === "completed" || s === "incomplete" || s === "failed" || s === "interrupted" || s === "stale"
 /** Holds a slot: its checkout is on the way or its turn is running. */
 export const isActiveAgent = (s: AgentState | RunStatus): boolean => s === "running" || s === "sending-checkout"
 export const isTerminalAgent = (s: AgentState): boolean => s === "done" || s === "failed" || s === "skipped"

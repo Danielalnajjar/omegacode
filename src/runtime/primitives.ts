@@ -864,8 +864,9 @@ export class Runtime {
       try {
         if (unlaunchable !== undefined) throw new AgentError({ provider: spec.provider, code: "provider_unavailable", message: unlaunchable })
         // A resume converts the answer its earlier attempt finished. Not that of a writable agent on
-        // another machine, whose commits may not have come back with it.
-        if (priorAttempt && spec.schema && (!machine || readOnly())) {
+        // another machine, whose commits may not have come back with it; an explicit `worktree`
+        // makes an agent writable there.
+        if (priorAttempt && spec.schema && (!machine || (readOnly() && !opts?.worktree))) {
           try {
             answer = readFileSync(answerPath, "utf8")
             answerSaved = true

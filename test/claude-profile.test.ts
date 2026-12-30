@@ -184,8 +184,10 @@ test("picks take turns over the accounts with room, give back the reservation th
     assert.deepEqual(calls().at(-1), [...release, "pick-a"])
     await assert.rejects(pickClaudeProfile(new AbortController().signal, 0, fixture(`process.stdout.write("{}")`)), (error: unknown) =>
       error instanceof AgentError && error.code === "claude_profile_unavailable")
-    await assert.rejects(pickClaudeProfile(new AbortController().signal, 0, fixture(`process.exit(3)`)), (error: unknown) =>
-      error instanceof AgentError && error.code === "claude_profile_unavailable")
+    for (const [exit, message] of [[3, "Subscription Picker could not check the Claude accounts."], [4, "No Claude account can take this work right now."]] as const) {
+      await assert.rejects(pickClaudeProfile(new AbortController().signal, 0, fixture(`process.stdout.write(JSON.stringify({ reason: "account a@example.com is full" })); process.exitCode = ${exit}`)), (error: unknown) =>
+        error instanceof AgentError && error.code === "claude_profile_unavailable" && error.message === message)
+    }
     const missing = ((_name: string, _args: string[], options: unknown, callback: unknown) =>
       execFile(join(root, "no-such-bb"), [], options as never, callback as never)) as typeof execFile
     assert.equal(await pickClaudeProfile(new AbortController().signal, 0, missing), null)

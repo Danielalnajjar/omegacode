@@ -437,7 +437,8 @@ export class AntigravityAcpWorker implements Worker {
       }
       void close()
     }
-    // agy can fall back to "default" on its own. There it asks before every call, so the sandbox still holds.
+    // A late notice of agy's starting mode can arrive during the turn. In "default" agy asks before every call, so
+    // even a real change to it leaves the sandbox in force.
     const checkMode = (observedMode: string) => {
       if (observedMode === targetMode || observedMode === "default") return
       tripViolation(`Antigravity session mode shifted mid-turn to ${JSON.stringify(observedMode)}; expected ${JSON.stringify(targetMode)}`)

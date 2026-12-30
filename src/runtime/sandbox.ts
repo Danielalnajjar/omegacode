@@ -244,6 +244,7 @@ export async function runInSandbox(opts: RunInSandboxOptions): Promise<unknown> 
   const sandbox: Record<string, unknown> = {
     agent: opts.globals.agent,
     reviewCompleted: opts.globals.reviewCompleted ?? (() => false),
+    launchProblem: opts.globals.launchProblem ?? (async () => undefined),
     parallel: opts.globals.parallel,
     parallelSettled: opts.globals.parallelSettled,
     pipeline: opts.globals.pipeline,

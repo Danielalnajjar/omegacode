@@ -329,6 +329,7 @@ async function runBuiltinStubbed(
   args: unknown,
   handler: (prompt: string, opts: AgentOpts | undefined, callIndex: number) => unknown | Promise<unknown>,
   gitDiff: NonNullable<WorkflowGlobals["gitDiff"]> = async () => STUB_CHANGE,
+  more: Partial<WorkflowGlobals> = {},
 ): Promise<{
   result: unknown
   calls: Array<{ prompt: string; opts: AgentOpts | undefined }>
@@ -376,6 +377,7 @@ async function runBuiltinStubbed(
     budget: { total: null, spent: () => 0, remaining: () => Infinity },
     args,
     gitDiff,
+    ...more,
   }
   const result = JSON.parse(JSON.stringify(await runInSandbox({ body, filename: file, globals })))
   return { result, calls, logs }
@@ -1367,6 +1369,28 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
     const providers = fallback.calls.map((call) => call.opts?.provider)
     assert.deepEqual(providers, ["acp-antigravity", "claude-code"])
     assert.deepEqual((fallback.result as { fellBackFrom: string[] }).fellBackFrom, ["Gemini Neon"])
+  })
+
+  test("default reviewers skip a provider this machine cannot run, also for the synthesis of a resumed run", async () => {
+    const noGemini = { launchProblem: async (provider: string) => (provider === "acp-antigravity" ? "no Gemini here" : undefined) }
+    const review = (_prompt: string, opts: AgentOpts | undefined) => opts?.phase === "Synthesize"
+      ? { report: "merged", verdict: "approve", findings: [], challengedPremises: [], missingConstraints: [], alternatives: [] }
+      : { ...READ, assessment: "a", summary: "s", verdict: "approve", findings: [], challengedPremises: [], missingConstraints: [], alternatives: [] }
+    const providers = (run: { calls: Array<{ opts: AgentOpts | undefined }> }) => run.calls.map((call) => call.opts?.provider)
+
+    const panel = await runBuiltinStubbed("cross-family-review", {}, review, undefined, noGemini)
+    assert.deepEqual(providers(panel), ["claude-code", "codex", "claude-code"])
+    const premise = await runBuiltinStubbed("premise-check", { plan: "p" }, review, undefined, noGemini)
+    assert.deepEqual(providers(premise), ["claude-code"])
+    const { fellBackFrom, failedChallengers } = premise.result as { fellBackFrom: string[]; failedChallengers: string[] }
+    assert.deepEqual([fellBackFrom, failedChallengers], [["Gemini Neon"], []])
+
+    await assert.rejects(runBuiltinStubbed("cross-family-review", { authorFamily: "codex" }, review, undefined, noGemini), /only 1 can run here: no Gemini here/)
+
+    // Gemini's review is in the journal: its seat stays, but another reviewer combines them.
+    const journaled = { ...noGemini, reviewCompleted: (key: string) => key.includes("acp-antigravity") }
+    assert.deepEqual(providers(await runBuiltinStubbed("cross-family-review", {}, review, undefined, journaled)), ["acp-antigravity", "claude-code", "claude-code"])
+    assert.deepEqual(providers(await runBuiltinStubbed("premise-check", { plan: "p", count: 2 }, review, undefined, journaled)), ["acp-antigravity", "claude-code", "claude-code"])
   })
 })
 

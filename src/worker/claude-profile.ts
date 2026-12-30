@@ -204,6 +204,9 @@ function pickOnce(exclude: string[], signal: AbortSignal, runExecFile: typeof ex
         if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return resolve(null)
         if (error?.killed) return reject(new ResolverTimeout())
         if (error && isBbOutage(stdout, stderr)) return reject(new BbOutage(bbFailure(error, stderr)))
+        // The picker's documented refusals; its reasons name accounts, so only their meaning is passed on.
+        if (error?.code === 3) return reject(refused("Subscription Picker could not check the Claude accounts."))
+        if (error?.code === 4) return reject(refused("No Claude account can take this work right now."))
         if (error) return reject(unavailable(`the picker failed: ${bbFailure(error, stderr)}`))
         try {
           const { profileId, ranked, reservation } = JSON.parse(stdout) as { profileId: unknown; ranked?: Array<{ profileId: string; verdict: string }>; reservation?: { pickId?: string } }
@@ -233,7 +236,11 @@ function releasePick(pickId: string | undefined, runExecFile: typeof execFile): 
 }
 
 function unavailable(cause: string): AgentError {
-  return new AgentError({ provider: "claude-code", code: "claude_profile_unavailable", message: `Selected Claude profile is unavailable: ${cause}. Repair it with Subscription Picker; no fallback occurred` })
+  return refused(`Selected Claude profile is unavailable: ${cause}. Repair it with Subscription Picker; no fallback occurred`)
+}
+
+function refused(message: string): AgentError {
+  return new AgentError({ provider: "claude-code", code: "claude_profile_unavailable", message })
 }
 
 export interface PreparedClaudeProfile {

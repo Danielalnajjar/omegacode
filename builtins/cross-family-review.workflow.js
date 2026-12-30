@@ -366,6 +366,16 @@ const changeSummary = {
 const reviewKey = (r) => `review:${JSON.stringify([r.name, r.provider, r.model, r.effort, r.claudeProfile ?? "", change.fingerprint])}`
 // A lift must not displace completed fallback seats while resuming synthesis.
 const completedSeat = r => reviewCompleted(reviewKey(r))
+if (cfg.reviewers == null) {
+  const problems = await Promise.all(pool.map((r) => (completedSeat(r) ? undefined : launchProblem(r.provider))))
+  pool.forEach((r, i) => problems[i] && log(`skipping ${r.name}: ${problems[i]}`))
+  pool = pool.filter((_, i) => !problems[i])
+  if (pool.length < targetCount) {
+    throw new Error(
+      `cross-family-review: requested ${targetCount} distinct reviewer families, only ${pool.length} can run here: ${problems.filter(Boolean).join(" ")}`,
+    )
+  }
+}
 if (cfg.reviewers == null || pool.filter(completedSeat).length === targetCount) {
   pool.sort((a, b) => Number(completedSeat(b)) - Number(completedSeat(a)))
 }
@@ -553,6 +563,8 @@ if (explicitSynth) {
   synthesis = await synthesize(explicitSynth)
 } else {
   for (const reviewer of reviews) {
+    // A resumed run can hold the review of a provider that cannot run here now.
+    if (await launchProblem(reviewer.provider)) continue
     const [result] = await parallel([() => synthesize(reviewer)])
     if (result) {
       synthesis = result

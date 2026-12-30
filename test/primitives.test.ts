@@ -1577,6 +1577,20 @@ test("booked agents are held back by memory alone, and each booking ends with it
   }
 })
 
+test("an agent its machine refuses to book ends as refused, not as queued", async () => {
+  const ledger = new MemoryLedger("host_x", assert.fail, async () => ({ admitted: false, reason: "takes no work", retryAfterMs: null }))
+  const b = build({ memoryLedger: async () => ledger })
+  try {
+    assert.deepEqual(await runBody(b, `return await parallel([() => agent("a")])`), [null])
+    const last = b.sink.events.filter((e) => e.type === "agent").at(-1)!
+    assert.deepEqual([last.index, last.state, last.refused, last.error], [1, "failed", true, "takes no work"])
+    assert.equal(b.worker.calls.length, 0)
+  } finally {
+    await ledger.close()
+    b.cleanup()
+  }
+})
+
 test("a worktree makes a read-only agent writable and leaves full access as it is", async () => {
   const repo = makeGitRepo()
   try {

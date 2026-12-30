@@ -573,13 +573,18 @@ async function runTurn(req: RunRequest, abort: AbortController, send: (line: Rep
   const factory = makeFactory(req)
   const ledger = req.fake ? undefined : await openMemoryLedger(defaultMachineSources, (message) => console.error(message))
   try {
+    let waited = false
     const booking = await ledger?.book({
       id: `omegacode:${req.name}`,
       stage: `${spec.provider} agent ${req.name}`,
       provider: spec.provider,
       signal: abort.signal,
-      onWait: (reason) => send({ t: "progress", e: { kind: "memory-wait", reason } }),
+      onWait: (reason) => {
+        waited = true
+        send({ t: "progress", e: { kind: "memory-wait", reason } })
+      },
     })
+    if (waited) send({ t: "progress", e: { kind: "memory-wait" } })
     const worker = factory.get(spec.provider, spec.serviceTier, spec.codexExecutionProfile)
     const ctx = {
       gate,

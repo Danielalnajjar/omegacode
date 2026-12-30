@@ -201,6 +201,8 @@ export interface RuntimeOpts {
   observeStartCriticalAgent?: (agent: StartCriticalAgent) => void
   /** Reports dispatch after checkout preparation; expire only this worker if startup stalls. */
   onProviderDispatch?: (index: number, provider: AgentSpec["provider"], expire: () => void) => void
+  /** The dispatched agent waits for memory on its machine; another dispatch follows when it starts. */
+  onProviderWait?: (index: number) => void
   onProviderProgress?: (index: number) => void
   /** meta.phases, announced as pending phase events up front so the viewer shows the full plan. */
   declaredPhases?: Array<{ title: string; detail?: string }>
@@ -725,6 +727,10 @@ export class Runtime {
             waited = true
             this.log(`[${label}] waiting for memory: ${reason}`)
           },
+        }).catch((err) => {
+          // Turned down before it started, so agent() records it like any other refusal.
+          if (!(err instanceof AgentInterrupted)) call.queued = false
+          throw err
         })
         if (!booking) return await work()
         if (waited) this.log(`[${label}] starting after ${fmtDur(Date.now() - waitingSince)} of waiting for memory`)
@@ -950,7 +956,12 @@ export class Runtime {
                   })
                   break
                 case "memory-wait":
-                  this.log(`[${label}] waiting for memory on ${where.machine}: ${e.reason}`)
+                  // The startup deadline counts from the end of the wait.
+                  if (e.reason === undefined) noteDispatch()
+                  else {
+                    this.o.onProviderWait?.(index)
+                    this.log(`[${label}] waiting for memory on ${where.machine}: ${e.reason}`)
+                  }
                   break
                 case "claude-profile": {
                   const name = e.label.trim()
@@ -974,11 +985,12 @@ export class Runtime {
               }
             },
           }
-          this.o.onProviderDispatch?.(index, spec.provider, () => own.expire(new AgentError({
+          const noteDispatch = () => this.o.onProviderDispatch?.(index, spec.provider, () => own.expire(new AgentError({
             provider: spec.provider,
             code: "agent_start_stalled",
             message: "Start-critical agent did not reach authenticated provider work before its startup deadline.",
           })))
+          noteDispatch()
           const prepared = runSpec.claudeProfile !== undefined && worker.prepareAgentCall
             ? await withinDeadline(worker.prepareAgentCall(runSpec, workerCtx))
             : undefined

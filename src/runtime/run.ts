@@ -557,6 +557,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       const limit = provider === "muse" ? MUSE_DEFAULT_STALL_TIMEOUT_MS : STARTUP_STALL_MS
       providerStartups.set(index, { deadline: Date.now() + limit, expire })
     },
+    onProviderWait: (index) => providerStartups.delete(index),
     onProviderProgress: noteProviderProgress,
     machines,
     instaboxes: boxes.length > 0 ? { names: boxes, ready: readyBox } : undefined,

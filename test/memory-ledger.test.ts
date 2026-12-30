@@ -73,3 +73,17 @@ test("a machine that takes no work refuses the helper, and an ended run stops it
   await assert.rejects(waiting, AgentInterrupted)
   await b.ledger.close()
 })
+
+test("waiting helpers do not hold back the renewal of running ones, and all stop with the run", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] })
+  const b = build({ claim: [yes, { ...short, retryAfterMs: 60_000 }] })
+  await b.book()
+  const waiting = Array.from({ length: 12 }, () => assert.rejects(b.book(), AgentInterrupted))
+  await settled()
+  t.mock.timers.tick(2 * 60_000)
+  await settled()
+  assert.equal(b.commands().filter((command) => command === "heartbeat").length, 1)
+  b.ac.abort()
+  await Promise.all(waiting)
+  await b.ledger.close()
+})

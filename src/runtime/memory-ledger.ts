@@ -35,7 +35,8 @@ const RENEW_MS = 2 * 60_000
 const CALL_TIMEOUT_MS = 20_000
 const MAX_WAIT_MS = 10_000
 /** Each `bb` call is a Node process of its own, so a wide fan-out must not start them all at once. */
-const PARALLEL_CALLS = 8
+const PARALLEL_CLAIMS = 8
+const PARALLEL_RENEWALS = 4
 
 export interface HelperRequest {
   /** Unique among the machine's bookings. */
@@ -75,7 +76,9 @@ interface Claim {
 }
 
 export class MemoryLedger {
-  private readonly calls = new Semaphore(PARALLEL_CALLS)
+  private readonly claims = new Semaphore(PARALLEL_CLAIMS)
+  /** Apart from the claims, which hold their slot while they wait for memory, so running agents stay booked. */
+  private readonly renewals = new Semaphore(PARALLEL_RENEWALS)
   private readonly live = new Set<Booking>()
   private renewing: Promise<unknown> | undefined
   private readonly timer: ReturnType<typeof setInterval>
@@ -83,14 +86,14 @@ export class MemoryLedger {
 
   constructor(private readonly hostId: string, private readonly warn: (message: string) => void, private readonly call: LedgerCall = callBb) {
     this.timer = setInterval(() => {
-      this.renewing ??= Promise.all([...this.live].map((booking) => this.calls.run(() => booking.renew()))).finally(() => { this.renewing = undefined })
+      this.renewing ??= Promise.all([...this.live].map((booking) => this.renewals.run(() => booking.renew()))).finally(() => { this.renewing = undefined })
     }, RENEW_MS)
     this.timer.unref()
   }
 
   /** Waits while the machine is short of memory. Undefined: the ledger did not answer, so the helper is not booked. */
   async book(request: HelperRequest): Promise<HelperBooking | undefined> {
-    return await this.calls.run(async () => {
+    return await this.claims.run(async () => {
       const booking = new Booking(request, (args) => this.ask(args), () => this.live.delete(booking))
       let waiting = false
       for (;;) {
@@ -111,7 +114,7 @@ export class MemoryLedger {
         waiting = true
         await delay(Math.min(claim.retryAfterMs, MAX_WAIT_MS), undefined, { signal: request.signal }).catch(() => { throw new AgentInterrupted() })
       }
-    }, request.signal)
+    }, request.signal).catch((err) => { throw request.signal.aborted ? new AgentInterrupted() : err })
   }
 
   async close(): Promise<void> {

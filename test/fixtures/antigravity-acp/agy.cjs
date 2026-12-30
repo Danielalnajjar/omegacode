@@ -273,8 +273,9 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         return send({ id, error: { code: -32001, message: "Service temporarily overloaded" } })
       }
       if (scenario === "mode-drift") {
-        update({ sessionUpdate: "current_mode_update", currentModeId: "auto" })
-        return
+        const drift = process.env.FAKE_AGY_DRIFT_MODE ?? "auto"
+        update({ sessionUpdate: "current_mode_update", currentModeId: drift })
+        if (drift !== "default") return
       }
       if (process.env.FAKE_AGY_SOFT_QUOTA_PROFILE === profileToken) {
         update({ sessionUpdate: "usage_update", used: 0, size: 1048576 })

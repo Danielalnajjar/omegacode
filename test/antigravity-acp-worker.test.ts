@@ -429,6 +429,9 @@ test("strict sandbox & mode mapping: read-only fails closed, auto allowed only u
   setEnv("FAKE_AGY_DROP_MODE", undefined)
   setEnv("FAKE_AGY_SCENARIO", "mode-drift")
   await assert.rejects(worker.runAgent({ ...spec, sandbox: "read-only" }, ctx), { code: "invalid_config" })
+  // A fall back to the mode that asks before every call is no escalation.
+  setEnv("FAKE_AGY_DRIFT_MODE", "default")
+  assert.equal((await worker.runAgent({ ...spec, sandbox: "workspace-write" }, ctx)).status, "completed")
 })
 
 test("antigravityReadRoots: the named folders are readable and nothing else is", posixOnly, async (t) => {

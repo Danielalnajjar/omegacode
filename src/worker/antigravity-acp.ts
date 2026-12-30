@@ -437,9 +437,11 @@ export class AntigravityAcpWorker implements Worker {
       }
       void close()
     }
-    const tripModeViolation = (observedMode: string) => tripViolation(
-      `Antigravity session mode shifted mid-turn to ${JSON.stringify(observedMode)}; expected ${JSON.stringify(targetMode)}`,
-    )
+    // agy can fall back to "default" on its own. There it asks before every call, so the sandbox still holds.
+    const checkMode = (observedMode: string) => {
+      if (observedMode === targetMode || observedMode === "default") return
+      tripViolation(`Antigravity session mode shifted mid-turn to ${JSON.stringify(observedMode)}; expected ${JSON.stringify(targetMode)}`)
+    }
     // The hook that makes agy ask fails open, so a call that ran without asking ends the run.
     const checkApproved = (call: ToolCallState) => {
       if (readRoots && call.status === "completed" && !approvedCalls.has(call.toolCallId)) {
@@ -494,7 +496,7 @@ export class AntigravityAcpWorker implements Worker {
           case "current_mode_update": {
             if (!prompting && backgroundToolCalls.size === 0) return
             const mode = readString(update.currentModeId) ?? readString(update.modeId)
-            if (mode && mode !== targetMode) tripModeViolation(mode)
+            if (mode) checkMode(mode)
             return
           }
           case "config_option_update": {
@@ -505,7 +507,7 @@ export class AntigravityAcpWorker implements Worker {
               : update.configId === "mode" && typeof update.value === "string"
                 ? update.value
                 : undefined
-            if (updatedMode && updatedMode !== targetMode) tripModeViolation(updatedMode)
+            if (updatedMode) checkMode(updatedMode)
             return
           }
           case "tool_call": {
@@ -797,6 +799,9 @@ export class AntigravityAcpWorker implements Worker {
           }
           if (err.code === "spawn_failed" && /ENOENT|not found|EACCES/i.test(err.message)) {
             return failure("binary_not_found", `cannot execute "${bin}" — is agy installed and on PATH?`)
+          }
+          if (err.code === "process_exited") {
+            return failure("transport_error", `agy ended before its turn did: ${err.message.split("\n", 1)[0]}`)
           }
           return failure("transport_error", "Antigravity ACP stdio failed; check the agy executable and login")
         }

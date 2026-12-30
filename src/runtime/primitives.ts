@@ -184,6 +184,8 @@ export interface StartCriticalAgent {
   failed: boolean
 }
 
+type LaunchSpec = Pick<AgentSpec, "provider" | "serviceTier" | "codexExecutionProfile">
+
 export interface RuntimeOpts {
   gate?: ProviderGate
   runId: string
@@ -221,7 +223,7 @@ export interface RuntimeOpts {
   /** A route's sign-in check failed; the run stops. */
   onSigninFailure?: (message: string) => void
   /** Why this machine cannot launch the spec's provider, or undefined when it can (off for --fake). */
-  localLaunch?: (spec: AgentSpec) => Promise<string | undefined>
+  localLaunch?: (spec: LaunchSpec) => Promise<string | undefined>
   /** Books each agent's memory on this machine; undefined (also as its answer) where there is no ledger. */
   memoryLedger?: () => Promise<MemoryLedger | undefined>
 }
@@ -317,6 +319,7 @@ export class Runtime {
     return {
       agent: this.agent.bind(this) as WorkflowGlobals["agent"],
       reviewCompleted: key => this.o.loaded.results.get(explicitKey(key))?.status === "completed",
+      launchProblem: (provider) => this.launchProblem({ provider }),
       parallel: this.parallel.bind(this),
       parallelSettled: this.parallelSettled.bind(this),
       pipeline: this.pipeline.bind(this),
@@ -1407,7 +1410,7 @@ export class Runtime {
     throw new WorkflowError(`agent({schema}) returned no structured output; ${structuredOutputTextDiagnostic(result.text)}`)
   }
 
-  private launchProblem(spec: AgentSpec): Promise<string | undefined> {
+  private launchProblem(spec: LaunchSpec): Promise<string | undefined> {
     const check = this.o.localLaunch
     if (!check) return Promise.resolve(undefined)
     let pending = this.launchChecks.get(spec.provider)

@@ -242,6 +242,8 @@ export interface GitDiffOptions {
 /** The injected globals available inside a workflow file. */
 export interface WorkflowGlobals {
   reviewCompleted?: (key: string) => boolean
+  /** Why this machine cannot run a provider's agents, or undefined when it can. */
+  launchProblem?: (provider: ProviderId) => Promise<string | undefined>
   agent: <T = string>(prompt: string, opts?: AgentOpts) => Promise<T>
   parallel: <T>(thunks: Array<() => Promise<T>>) => Promise<T[]>
   /** `parallel`, with each failure and its reason in the result instead of null. */

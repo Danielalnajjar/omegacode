@@ -150,6 +150,8 @@ const isExcluded = (entry) => excludedFamilies.has(entry.family) || excludedProv
 // even if a newly eligible family would otherwise move it to a later slot.
 const challengeKey = c => `challenge:${JSON.stringify([c.name, c.provider, c.model, c.effort])}`
 const completedSeat = c => reviewCompleted(challengeKey(c))
+// The default order with nobody passed over, for the fallback report.
+let routed = []
 let selected
 if (cfg.challengers != null) {
   if (!Array.isArray(cfg.challengers) || cfg.challengers.length === 0) {
@@ -166,7 +168,11 @@ if (cfg.challengers != null) {
   })
 } else {
   // The default order is a fallback list: a challenger that fails or is held gives its seat to the next family.
-  selected = DEFAULT_CHALLENGERS.filter((entry) => !isExcluded(entry))
+  routed = DEFAULT_CHALLENGERS.filter((entry) => !isExcluded(entry))
+  const problems = await Promise.all(routed.map((c) => (completedSeat(c) ? undefined : launchProblem(c.provider))))
+  routed.forEach((c, i) => problems[i] && log(`skipping ${c.name}: ${problems[i]}`))
+  selected = routed
+    .filter((_, i) => !problems[i])
     .sort((a, b) => Number(completedSeat(b)) - Number(completedSeat(a)))
     .map((entry) => ({
       ...entry,
@@ -174,7 +180,7 @@ if (cfg.challengers != null) {
     }))
   if (selected.length === 0) {
     throw new Error(
-      `premise-check: exclusions (${rawExclusions.join(", ") || "none"}) left no eligible challengers; loosen exclusions or supply "challengers"`,
+      `premise-check: exclusions (${rawExclusions.join(", ") || "none"}) left no eligible challengers; loosen exclusions or supply "challengers"${problems.filter(Boolean).map((problem) => `. ${problem}`).join("")}`,
     )
   }
 }
@@ -302,9 +308,9 @@ for (const c of completed) log(`${c.challenger}: ${c.verdict} (${c.challengedPre
 
 // Default challengers passed over. Read from the routed order, because a resume tries completed seats first.
 const ran = (name) => completed.some((c) => c.challenger === name)
-const routed = cfg.challengers != null ? [] : DEFAULT_CHALLENGERS.filter((c) => !isExcluded(c)).map((c) => c.name)
-const tried = completed.length < count ? routed.length : routed.findLastIndex(ran)
-const fellBackFrom = routed.filter((name, i) => i < tried && !ran(name))
+const order = routed.map((c) => c.name)
+const tried = completed.length < count ? order.length : order.findLastIndex(ran)
+const fellBackFrom = order.filter((name, i) => i < tried && !ran(name))
 const coverageParts = []
 if (fellBackFrom.length > 0) coverageParts.push(`Fell back: no result from ${fellBackFrom.join(", ")}.`)
 else if (failed.length > 0) coverageParts.push(`Challenger(s) failed: ${failed.join(", ")}.`)
@@ -352,11 +358,14 @@ if (completed.length === 1) {
 }
 
 phase("Synthesize")
+// A resumed run can hold the challenge of a provider that cannot run here now.
+const synthProblems = await Promise.all(completed.map((c) => launchProblem(c.provider)))
+const source = completed.find((_, i) => !synthProblems[i]) ?? completed[0]
 const synthSource = explicitSynth ?? {
-  provider: completed[0].provider,
-  model: completed[0].model,
+  provider: source.provider,
+  model: source.model,
   effort: "medium",
-  ...(completed[0].claudeProfile ? { claudeProfile: completed[0].claudeProfile } : {}),
+  ...(source.claudeProfile ? { claudeProfile: source.claudeProfile } : {}),
 }
 
 const SYNTH_SCHEMA = {

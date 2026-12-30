@@ -10,6 +10,7 @@
 // finish in. now()/random() also draw from per-branch substreams.
 
 import { AsyncLocalStorage } from "node:async_hooks"
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { isAbsolute } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import type {
@@ -37,7 +38,7 @@ import { Journal, type LoadedJournal } from "./journal.js"
 import { branchKey, chainKey, explicitKey, keyedSpec, ROOT_KEY } from "./keys.js"
 import type { EventSink, Handover } from "./events.js"
 import type { HelperBooking, MemoryLedger } from "./memory-ledger.js"
-import { AgentTranscript } from "./transcript.js"
+import { AgentTranscript, agentAnswerPath } from "./transcript.js"
 import { fmtDur } from "./progress.js"
 import { Semaphore } from "./semaphore.js"
 import { contains, createWorktree, earlierCommitsNote, findGitRoot, HandoverRefs, handoverPrompt, headOf, resumeWorktree, snapshot, SNAPSHOT_SUBJECT, stopProcessesIn, teardownWorktree, unmergedTip, type Worktree } from "./worktree.js"
@@ -830,6 +831,26 @@ export class Runtime {
       }
       const unsettled = (err: Error) => this.log(`[${label}] could not update the refs to earlier workers' commits: ${err.message}`)
       const readOnly = () => runSpec.sandbox === "read-only"
+      const answerPath = agentAnswerPath(this.o.runId, index)
+      /** The answer of an agent whose work is done; from then on only its conversion to the schema is repeated. */
+      let answer: string | undefined
+      let answerSaved = false
+      const keepAnswer = (text: string) => {
+        if (!text.trim()) return
+        answer = text
+        try {
+          writeFileSync(`${answerPath}.tmp`, text, "utf8")
+          renameSync(`${answerPath}.tmp`, answerPath)
+          answerSaved = true
+        } catch (err) {
+          this.log(`[${label}] could not save its finished answer: ${(err as Error).message}`)
+        }
+      }
+      const dropAnswer = () => {
+        answer = undefined
+        answerSaved = false
+        rmSync(answerPath, { force: true })
+      }
       let handoverRefs: HandoverRefs | undefined
       /** The current worker's provider call, and a checkout still being prepared when its deadline ended. */
       let working: Promise<unknown> | undefined
@@ -842,6 +863,17 @@ export class Runtime {
       let outcome: "done" | "failed" | "skipped" = "failed"
       try {
         if (unlaunchable !== undefined) throw new AgentError({ provider: spec.provider, code: "provider_unavailable", message: unlaunchable })
+        // A resume converts the answer its earlier attempt finished. Not that of a writable agent on
+        // another machine, whose commits may not have come back with it; an explicit `worktree`
+        // makes an agent writable there.
+        if (priorAttempt && spec.schema && (!machine || (readOnly() && !opts?.worktree))) {
+          try {
+            answer = readFileSync(answerPath, "utf8")
+            answerSaved = true
+            this.log(`[${label}] resuming from its finished answer: ${answerPath}`)
+          } catch { /* it had not finished */ }
+        }
+        if (answer === undefined) dropAnswer()
         const gate = this.o.gate
         if (gate?.origin) await withinDeadline(gate.check(runSpec, deadline.signal))
         const prepareWorktree = async () => {
@@ -958,6 +990,9 @@ export class Runtime {
                     ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
                   })
                   break
+                case "answer":
+                  keepAnswer(e.text)
+                  break
                 case "memory-wait":
                   // The startup deadline counts from the end of the wait.
                   if (e.reason === undefined) noteDispatch()
@@ -994,6 +1029,7 @@ export class Runtime {
             message: "Start-critical agent did not reach authenticated provider work before its startup deadline.",
           })))
           noteDispatch()
+          if (answer !== undefined) noteProviderProgress()
           const prepared = runSpec.claudeProfile !== undefined && worker.prepareAgentCall
             ? await withinDeadline(worker.prepareAgentCall(runSpec, workerCtx))
             : undefined
@@ -1002,12 +1038,14 @@ export class Runtime {
           }
           // Set when a provider error ends an attempt that may have changed files, so the next one is told.
           let cutOff = false
+          let rejected: { problem: string; text: string } | undefined
           const runAttempt = async (attemptSpec: AgentSpec) => {
             if (gate?.origin) await gate.check(attemptSpec, own.signal)
-            const turnSpec = cutOff ? withNote(attemptSpec, "An earlier session of this task was cut off by a provider error. You cannot see that session. Any file changes it made are still in place, so check them before repeating work.") : attemptSpec
+            const turnSpec = answer !== undefined ? { ...attemptSpec, instructions: spec.instructions, conversion: { answer, ...(rejected ? { rejected } : {}) } } : cutOff ? withNote(attemptSpec, "An earlier session of this task was cut off by a provider error. You cannot see that session. Any file changes it made are still in place, so check them before repeating work.") : attemptSpec
             try {
               return await (prepared ? prepared(turnSpec, workerCtx) : worker.runAgent(turnSpec, workerCtx))
             } catch (err) {
+              if (answer !== undefined) throw err
               // A retry starts the whole task again in a new session, over whatever this one changed.
               if (err instanceof AgentError && err.code === "turn_stalled" && err.retryable && usedTool && attemptSpec.sandbox !== "read-only") {
                 throw new AgentError({ provider: err.provider, code: err.code, message: `${err.message}; not retried, because it had already used tools and may have changed files`, usage: err.usage })
@@ -1039,7 +1077,8 @@ export class Runtime {
             // One corrective retry on a missing or schema-invalid structured result (DESIGN §6.3).
             if (spec.schema && err instanceof WorkflowError && isStructuredOutputFailure(err)) {
               this.o.events.emit({ type: "log", message: `[${label}] structured output retry: ${err.message}` })
-              const corrective = {
+              rejected = { problem: withoutOutputText(err.message), text: result.text }
+              const corrective = answer !== undefined ? runSpec : {
                 ...runSpec,
                 instructions: `${runSpec.instructions ?? ""}\n\nAn earlier session ran this task, but its final answer did not match the required JSON schema (${withoutOutputText(err.message)}). You cannot see that session. Any file changes it made are still in place, so check them before repeating work. Give the final answer through the structured output tool if this session has one; otherwise finish with only a JSON value. Either way it must match the schema exactly.`.trim(),
               }
@@ -1138,6 +1177,8 @@ export class Runtime {
               lost = remote ?? lost
               remote = undefined
               turn = undefined
+              // The work that belongs to the answer may be lost with the machine.
+              if (!readOnly()) dropAnswer()
               runSpec = { ...callSpec }
             }
           }
@@ -1282,7 +1323,8 @@ export class Runtime {
         const skipped = err instanceof AgentSkipped
         if (skipped && !machine) await delay(SKIP_STOP_MS, undefined, { signal: this.o.signal }).catch(() => {})
         const durationMs = Date.now() - startedAt
-        const message = (err instanceof Error ? err.message : String(err)) + (usedUp ? `; every fallback account (${fallbacks.length}) has been used` : "")
+        const saved = answerSaved ? `; the agent had finished, and its answer is saved at ${answerPath}` : ""
+        const message = (err instanceof Error ? err.message : String(err)) + (usedUp ? `; every fallback account (${fallbacks.length}) has been used` : "") + saved
         // Failed turns still bill (L6): fold the provider-reported usage of the failing attempt into
         // the run totals and the journal, so budget ceilings see the spend end-to-end. attemptUsage
         // already holds any completed-but-rejected attempts (e.g. a persistent schema miss).
@@ -1323,6 +1365,7 @@ export class Runtime {
           ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
         })
         if (skipped) return null as T
+        if (saved && err instanceof AgentError) err.message = message
         throw err instanceof AgentError || err instanceof AgentInterrupted ? err : new AgentFailedError(`agent failed: ${message}`)
       } finally {
         clearDeadline()
@@ -1650,6 +1693,7 @@ function isProviderProgress(event: WorkerProgress): boolean {
     case "reasoning":
       return event.text.trim().length > 0
     case "tool":
+    case "answer":
       return true
     case "tool-result":
       return event.name !== "codex-thread-cleanup"

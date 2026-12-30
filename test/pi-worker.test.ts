@@ -411,3 +411,17 @@ test("unknown event types are ignored (forward compatibility)", async () => {
   const result = await h.worker.runAgent(spec(), ctx())
   assert.equal(result.text, "ok")
 })
+
+test("a conversion runs only the extraction turn, on the given answer", async () => {
+  const h = harness([
+    versionOk,
+    (p) => {
+      p.pushLine({ type: "message_end", message: assistantMessage('{"answer": 42}') })
+      p.end(0)
+    },
+  ])
+  const schema = { type: "object", properties: { answer: { type: "number" } }, required: ["answer"] }
+  assert.deepEqual((await h.worker.runAgent(spec({ schema, conversion: { answer: "it is 42" } }), ctx())).structured, { answer: 42 })
+  assert.ok(h.spawned[1]!.args.includes("--no-tools"))
+  assert.match(h.spawned[1]!.proc.stdin.chunks[0]!, /it is 42/)
+})

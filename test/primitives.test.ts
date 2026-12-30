@@ -1,14 +1,14 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { execFileSync, spawn, type ChildProcess } from "node:child_process"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { MemoryLedger } from "../src/runtime/memory-ledger.ts"
 import { Runtime, type RuntimeOpts } from "../src/runtime/primitives.ts"
 import { ensureRunDir, Journal, type JournalEntry, type JournalStarted, type LoadedJournal } from "../src/runtime/journal.ts"
 import { FileEventSink } from "../src/runtime/event-sink.ts"
-import { agentTranscriptPath } from "../src/runtime/transcript.ts"
+import { agentAnswerPath, agentTranscriptPath } from "../src/runtime/transcript.ts"
 import { runInSandbox } from "../src/runtime/sandbox.ts"
 import { explicitKey } from "../src/runtime/keys.ts"
 import type { EventSink, WorkflowEventInput } from "../src/runtime/events.ts"
@@ -1917,5 +1917,74 @@ test("W2-omegacode-5: resuming a worktree agent without fallbacks preserves dirt
   } finally {
     second.cleanup()
     rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+// ---- a finished answer survives its failed conversion -----------------------------------------
+
+const STALLED = () => new AgentError({ provider: "codex", code: "extraction_stall", message: "no output", retryable: true, usage: { ...emptyUsage(), outputTokens: 3 } })
+
+test("a failed conversion is repeated from the saved answer, not the agent's work", async () => {
+  const b = build({
+    defaults: { sandbox: "workspace-write" },
+    hooks: {
+      run: async (s, ctx, call) => {
+        if (call === 0) {
+          ctx.onProgress({ kind: "tool", name: "shell" })
+          ctx.onProgress({ kind: "answer", text: "# the long answer" })
+          throw STALLED()
+        }
+        if (call === 1) return { text: "7", structured: 7, status: "completed", usage: { ...emptyUsage(), outputTokens: 2 } }
+        return { text: '"ok"', structured: "ok", status: "completed", usage: { ...emptyUsage(), outputTokens: 1 } }
+      },
+    },
+  })
+  try {
+    assert.equal(await runBody(b, `return await agent("p", { instructions: "mine", schema: { type: "string" } })`), "ok")
+    assert.equal(b.worker.calls[0]!.conversion, undefined)
+    assert.deepEqual(b.worker.calls[1]!.conversion, { answer: "# the long answer" })
+    assert.equal(b.worker.calls[2]!.conversion!.answer, "# the long answer")
+    assert.equal(b.worker.calls[2]!.conversion!.rejected!.text, "7")
+    assert.match(b.worker.calls[2]!.conversion!.rejected!.problem, /must be string/)
+    assert.ok(b.worker.calls.every((call) => call.instructions === "mine"), "a conversion gets no note about repeating work")
+    assert.equal(b.runtime.totalUsage.outputTokens, 6)
+  } finally {
+    b.cleanup()
+  }
+})
+
+test("a conversion that fails for good names the saved answer, and a resume converts that answer", async () => {
+  const key = explicitKey("long")
+  const body = `return await agent("p", { key: "long", schema: { type: "string" } })`
+  const failing = build({
+    hooks: {
+      run: async (_s, ctx) => {
+        ctx.onProgress({ kind: "answer", text: "# the long answer" })
+        throw new AgentError({ provider: "codex", code: "codex_error", message: "refused", retryable: false })
+      },
+    },
+  })
+  try {
+    const path = agentAnswerPath("run_test", 1)
+    await assert.rejects(runBody(failing, body), (err: Error) => err instanceof AgentError && err.message.includes(path))
+    assert.equal(readFileSync(path, "utf8"), "# the long answer")
+    const failed = failing.sink.events.find((e) => e.type === "agent" && e.state === "failed") as { error?: string }
+    assert.ok(failed.error?.includes(path))
+  } finally {
+    failing.cleanup()
+  }
+
+  const resumed = build({
+    loaded: { results: new Map(), indexByKey: new Map([[key, 1]]) },
+    hooks: { run: async () => ({ text: '"ok"', structured: "ok", status: "completed", usage: emptyUsage() }) },
+  })
+  try {
+    const path = agentAnswerPath("run_test", 1)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, "# the long answer")
+    assert.equal(await runBody(resumed, body), "ok")
+    assert.deepEqual(resumed.worker.calls.map((call) => call.conversion), [{ answer: "# the long answer" }])
+  } finally {
+    resumed.cleanup()
   }
 })

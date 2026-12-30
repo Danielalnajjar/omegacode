@@ -630,3 +630,23 @@ test("forwards MODELS.grok and MODELS.grokBuildFast cleanly", async () => {
   assert.equal(flagAfter(h.spawned[1]!.args, "-m"), MODELS.grok)
   assert.equal(flagAfter(h.spawned[2]!.args, "-m"), MODELS.grokBuildFast)
 })
+
+test("a conversion runs only the tool-less turn, on the given answer", async () => {
+  const h = harness([
+    versionOk,
+    (p, call) => {
+      const prompt = readFileSync(call.args[call.args.indexOf("--prompt-file") + 1]!, "utf8")
+      assert.match(prompt, /it is 42/)
+      assert.doesNotMatch(prompt, /do the thing/)
+      assert.ok(!call.args.includes("--resume"))
+      assert.ok(call.args.includes("--tools"))
+      p.pushLine({ type: "text", data: '{"answer": 42}' })
+      p.pushLine({ type: "end", stopReason: "end_turn" })
+      p.end(0)
+    },
+  ])
+  const schema = { type: "object", properties: { answer: { type: "number" } }, required: ["answer"] }
+  const c = ctx()
+  assert.deepEqual((await h.worker.runAgent(spec({ schema, conversion: { answer: "it is 42" } }), c)).structured, { answer: 42 })
+  assert.ok(!c.events.some((e) => e.kind === "answer"))
+})

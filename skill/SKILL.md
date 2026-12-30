@@ -69,7 +69,7 @@ Script body hooks:
   - Muse (`provider: 'muse'`): `models.museEmber`, `models.museWonderFull`, `models.museWonderFullContributor`, `models.museSpark` (Wonder Full dispatches as contributor on Pro via `contributor_mode_enabled` and on Linux via `muse-hub`)
   - Antigravity (`provider: 'acp-antigravity'`): `models.geminiNeon`, `models.geminiHydrogen`, `models.geminiCarbon`, `models.geminiOrchestratorNeon`
 
-Agents are told their final text IS the return value (not a human-facing message), so they return raw data. For structured output, use the schema option — validation happens at the worker layer and the agent retries once on a mismatch.
+Agents are told their final text IS the return value (not a human-facing message), so they return raw data. For structured output, use the schema option — validation happens at the worker layer and the agent retries once on a mismatch. A codex, grok, opencode, pi or muse agent answers first and converts that answer to the schema in a second turn; the finished answer is saved at `agents/<index>.answer.md` in the run directory before that turn. From then on only the conversion is repeated, also on `--resume`, and an agent whose conversion fails for good names the file in its error. To have a resume do the agent's work again, delete the file.
 
 ## Providers
 

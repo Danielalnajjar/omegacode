@@ -108,6 +108,7 @@ export const AGENT_SPEC_KEYS = [
   "prompt", "provider", "model", "effort", "cwd", "sandbox", "approval", "instructions", "schema", "maxTurns",
   "serviceTier", "codexExecutionProfile", "museExecutionProfile", "claudeAgent", "grokAgent", "claudeProfile", "claudeMcpTools", "antigravityReadRoots", "antigravityAllow",
   "codexChildRole", "codexWebSearch", "codexNetworkAccess", "codexMcpServers", "codexPlugins", "codexPermissions",
+  "conversion",
 ] as const satisfies readonly (keyof AgentSpec)[]
 type UnlistedSpecKey = Exclude<keyof AgentSpec, (typeof AGENT_SPEC_KEYS)[number]>
 const allSpecKeysListed: [UnlistedSpecKey] extends [never] ? true : UnlistedSpecKey = true

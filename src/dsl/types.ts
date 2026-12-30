@@ -132,6 +132,8 @@ export interface AgentSpec {
   codexPlugins?: string[]
   /** Codex named permission profile; caller owns filesystem/network policy. */
   codexPermissions?: string
+  /** Set by the runtime on a retry or a resume: the agent has answered, and only turning `answer` into `schema` is left. */
+  conversion?: { answer: string; rejected?: { problem: string; text: string } }
 }
 
 export interface AgentUsage {

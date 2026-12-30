@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url"
 import { runWorkflow } from "../src/runtime/run.ts"
 import { loadRunStatus } from "../src/runtime/run-store.ts"
 import { Journal, runDir } from "../src/runtime/journal.ts"
+import { agentAnswerPath } from "../src/runtime/transcript.ts"
 import { defaultMachineSources, MachineError, resolveMachines, type LiveMachine, type MachineSources, type RemoteMachine } from "../src/remote/machines.ts"
 import { planMachines, RemoteWorker } from "../src/remote/agent.ts"
 import { remoteCall, type RemoteTransport } from "../src/remote/client.ts"
@@ -783,6 +784,27 @@ test("resume replays a completed remote agent without contacting the machine's w
     const cached = events(first.runId).filter((e) => e.type === "agent" && e.cached === true)
     assert.equal(cached.length, 2)
     assert.ok(cached.every((e) => e.machine === "Far Machine"))
+  })
+})
+
+test("a resume converts a remote agent's saved answer only when the agent could not write", async () => {
+  await withFixture(async (f) => {
+    const dropping = localTransport(() => f.farHome, (command, child) => {
+      if (command === "run") cutReply(child, firstLine)
+    })
+    const resumedFromAnswer = async (options: string) => {
+      const file = workflow(f, `return await parallel([() => agent("report", { machine: "Far", sandbox: "read-only", ${options} schema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] } })])`)
+      const opts = { file, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources }
+      const first = await runWorkflow({ ...opts, remoteTransport: dropping })
+      assert.deepEqual(first.result, [null])
+      writeFileSync(agentAnswerPath(first.runId, 1), "the finished answer")
+      const resumed = await runWorkflow({ ...opts, resumeRunId: first.runId, remoteTransport: f.transport })
+      assert.deepEqual(resumed.result, [{ ok: false }], resumed.error)
+      return JSON.stringify(events(first.runId)).includes("resuming from its finished answer")
+    }
+    assert.equal(await resumedFromAnswer(""), true)
+    // Its own worktree makes the agent writable, and commits of the lost attempt may not have come back.
+    assert.equal(await resumedFromAnswer(`worktree: "feat/report",`), false)
   })
 })
 

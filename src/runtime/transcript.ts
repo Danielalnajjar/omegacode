@@ -30,6 +30,11 @@ export function agentTranscriptPath(runId: string, index: number): string {
   return join(agentsDir(runId), `${index}.jsonl`)
 }
 
+/** An agent's finished answer, kept from before it is converted to the call's schema. */
+export function agentAnswerPath(runId: string, index: number): string {
+  return join(agentsDir(runId), `${index}.answer.md`)
+}
+
 /** Path for a transcript named by an opaque file stem (e.g. a journal key) rather than an index. */
 export function agentTranscriptPathByName(runId: string, name: string): string {
   return join(agentsDir(runId), `${sanitizeName(name)}.jsonl`)

@@ -20,6 +20,7 @@ import { join } from "node:path"
 import { addUsage, emptyUsage, type AgentResult, type AgentSpec, type AgentUsage, type Effort } from "../dsl/types.js"
 import type { Worker, WorkerContext, WorkerProgress } from "./index.js"
 import { AgentError, AgentInterrupted } from "./index.js"
+import { conversionPrompt, withWorkingUsage } from "./conversion.js"
 import { assertValidSchema, parseJsonLoose, parseValidJson } from "./schema.js"
 import {
   captureStdout,
@@ -119,19 +120,21 @@ export class PiWorker implements Worker {
     }
     await this.ensureVersion()
 
-    const args = this.baseArgs(spec)
-    const working = await this.runTurn(spec, args, spec.prompt, ctx, true)
-    if (!spec.schema) return { text: working.text, status: "completed", usage: working.usage }
-
-    const workingStructured = parseValidJson(working.text, spec.schema)
-    if (workingStructured !== undefined) {
-      return { text: working.text, structured: workingStructured, status: "completed", usage: working.usage }
+    let working: { text: string; usage: AgentUsage }
+    if (spec.conversion) working = { text: spec.conversion.answer, usage: emptyUsage() }
+    else {
+      working = await this.runTurn(spec, this.baseArgs(spec), spec.prompt, ctx, true)
+      if (!spec.schema) return { text: working.text, status: "completed", usage: working.usage }
+      const workingStructured = parseValidJson(working.text, spec.schema)
+      if (workingStructured !== undefined) {
+        return { text: working.text, structured: workingStructured, status: "completed", usage: working.usage }
+      }
+      ctx.onProgress({ kind: "answer", text: working.text })
     }
 
     // Extraction turn (two-phase structured output, codex precedent): silent, tool-less, no
     // thinking. --no-session means there is NO conversational continuity, so the working answer is
-    // replayed in the prompt. Instructions are forwarded (same --append-system-prompt) so the
-    // runtime's corrective schema retry reaches the turn that actually emits JSON.
+    // replayed in the prompt.
     const extractionArgs = [
       "--mode",
       "json",
@@ -142,7 +145,8 @@ export class PiWorker implements Worker {
       "off",
       ...(spec.instructions ? ["--append-system-prompt", spec.instructions] : []),
     ]
-    const extraction = await this.runTurn(spec, extractionArgs, extractionPrompt(spec, working.text), ctx, false)
+    const extraction = await this.runTurn(spec, extractionArgs, conversionPrompt(working.text, spec.conversion?.rejected, spec.schema!), ctx, false)
+      .catch((err: unknown) => { throw withWorkingUsage(err, working.usage) })
     let structured: unknown
     try {
       structured = parseJsonLoose(extraction.text)
@@ -353,16 +357,6 @@ export class PiWorker implements Worker {
     }
     return { text, usage }
   }
-}
-
-function extractionPrompt(spec: AgentSpec, workingText: string): string {
-  // --no-session means no conversational continuity: replay the working answer explicitly.
-  return (
-    `Earlier you produced this answer:\n\n${workingText}\n\n` +
-    "Return that answer as a single JSON value that conforms to the following JSON Schema. " +
-    "Output ONLY the JSON — no prose, no explanation, no code fences.\n\nSchema:\n" +
-    JSON.stringify(spec.schema)
-  )
 }
 
 /** Concatenate an assistant message's text content blocks. */

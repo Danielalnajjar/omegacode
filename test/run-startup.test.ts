@@ -38,6 +38,7 @@ if (process.argv.includes("mcp") && process.argv.includes("list")) {
     const reply = (result) => send({ id, result });
     const notify = (method, data) => send({ method, params: { threadId, ...data } });
     if (method === "initialize") reply({ userAgent: "test-app-server" });
+    else if (method === "config/read") reply({ config: {}, origins: {} });
     else if (method === "thread/start") reply({ thread: { id: "thread-" + id } });
     else if (method === "thread/unsubscribe") reply({ status: "notLoaded" });
     else if (method === "turn/interrupt") reply({});

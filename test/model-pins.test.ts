@@ -53,6 +53,8 @@ test("shipped workflows, the skill, and the README read model ids from `models` 
     ...["builtins", "examples"].flatMap((dir) =>
       readdirSync(root + dir).filter((f) => f.endsWith(".workflow.js")).map((f) => `${dir}/${f}`)),
     "skill/SKILL.md",
+    "skill/references/machines.md",
+    "skill/references/providers.md",
     "README.md",
   ]
   const literals = files.flatMap((file) =>
@@ -71,7 +73,7 @@ test("shipped workflows, the skill, and the README read model ids from `models` 
     "builtins/second-opinion.workflow.js",
     "examples/explore-codebase.workflow.js",
     "examples/parity-audit.workflow.js",
-    "skill/SKILL.md",
+    "skill/references/providers.md",
   ], "every file that pins a model must read it from `models`")
 })
 

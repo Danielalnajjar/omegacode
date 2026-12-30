@@ -10,6 +10,7 @@ export type WorkerProgress =
   | { kind: "tool-result"; id?: string; name?: string; output?: string; isError?: boolean }
   | { kind: "usage"; usage: Partial<AgentUsage> }
   | { kind: "phase"; phase: string } // worker-internal phase marker (e.g. codex working/extraction turn) for observability; consumers may ignore it
+  | { kind: "memory-wait"; reason: string } // a remote machine is short of memory, so the turn has not started there yet
   | { kind: "claude-profile"; label: string } // authored subscription name after profile resolve; display-only, never a chat chunk
 
 export interface WorkerContext {
@@ -18,6 +19,8 @@ export interface WorkerContext {
   /** Position of this call among the run's Claude calls that name no account; they take turns over the accounts with room. */
   accountTurn?: number
   onProgress: (e: WorkerProgress) => void
+  /** The process that does this call's work, each time one starts for it. Several calls can share one. */
+  onSpawn?: (pid: number) => void
 }
 
 export type PreparedAgentCall = (spec: AgentSpec, ctx: WorkerContext) => Promise<AgentResult>

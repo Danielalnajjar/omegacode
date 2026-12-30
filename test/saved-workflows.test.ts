@@ -788,9 +788,9 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
 
       const gemini = { provider: "acp-antigravity" }
       const recovered = run(1, [gemini, { provider: "acp-cursor" }, { provider: "grok", model: "grok" }, { provider: "grok" }])
-      assert.equal(recovered.status, 0, recovered.stdout + recovered.stderr)
+      assert.equal(recovered.status, 3, recovered.stdout + recovered.stderr)
       const done = JSON.parse(recovered.stdout)
-      assert.equal(done.status, "completed")
+      assert.equal(done.status, "incomplete")
       assert.deepEqual(done.agentCounts, { done: 1, failed: 3, unfinished: 0, skipped: 0 })
       assert.match(readFileSync(log, "utf8"), /"optionId":"do-not-run"/)
       assert.match(done.agents[0].error, /read-only mode refuses/)

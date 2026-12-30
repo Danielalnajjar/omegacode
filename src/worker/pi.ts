@@ -265,6 +265,7 @@ export class PiWorker implements Worker {
       signal: ctx.signal,
       stallTimeoutMs: this.stallTimeoutMs,
       spawnProcess: this.spawnProcess,
+      onSpawn: ctx.onSpawn,
       onValue: (value) => {
         if (!isObject(value)) return
         switch (value.type) {

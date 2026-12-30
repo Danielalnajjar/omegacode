@@ -215,6 +215,7 @@ export class OpencodeWorker implements Worker {
       signal: ctx.signal,
       stallTimeoutMs: this.stallTimeoutMs,
       spawnProcess: this.spawnProcess,
+      onSpawn: ctx.onSpawn,
       onValue: (value) => {
         if (!isObject(value)) return
         if (sessionID === undefined && typeof value.sessionID === "string") sessionID = value.sessionID

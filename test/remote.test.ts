@@ -628,7 +628,7 @@ test("a connection lost mid-turn fails the agent with a clear error and keeps no
     })
     const file = workflow(f, `return await parallel([() => agent("hang", { machine: "Far" })])`)
     const out = await runWorkflow({ file, quiet: true, overrides: { cwd: f.repo }, machineSources: f.sources, remoteTransport: transport })
-    assert.equal(out.status, "completed")
+    assert.equal(out.status, "incomplete")
     assert.deepEqual(out.result, [null])
     const failed = events(out.runId).find((e) => e.type === "agent" && e.state === "failed")
     assert.match(String(failed?.error), /connection to Far Machine \(me@far\) ended before the remote run reported a result/)

@@ -46,6 +46,7 @@ export interface JsonlRunOpts {
   stderrLimit?: number
   stdoutFrameLimit?: number
   spawnProcess?: SpawnProcess
+  onSpawn?: (pid: number) => void
 }
 
 export interface JsonlExit {
@@ -81,6 +82,7 @@ export function runJsonlSubprocess(o: JsonlRunOpts): Promise<JsonlExit> & { clos
       reject(spawnFailure(o.provider, o.bin, err))
       return
     }
+    if (child.pid !== undefined) o.onSpawn?.(child.pid)
 
     const stallMs = o.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS
     const graceMs = o.killGraceMs ?? DEFAULT_KILL_GRACE_MS

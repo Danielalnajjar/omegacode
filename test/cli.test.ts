@@ -286,7 +286,7 @@ describe("CLI end-to-end (--fake)", () => {
     assert.doesNotMatch(r.stderr, /"type":"run\.started"/)
   })
 
-  test("completed run reports an agent failure that pipeline converted to null", async () => {
+  test("an incomplete run reports an agent failure that pipeline converted to null", async () => {
     const failing = join(home, "failed-agent.workflow.js")
     writeFileSync(failing,
       `export const meta = { name: "failed-agent", description: "fake pipeline failure" }\n` +
@@ -295,9 +295,9 @@ describe("CLI end-to-end (--fake)", () => {
       `  ? await agent("bad", { schema: impossible }) : await agent("good"))\n`,
     )
     const run = await runCli(["run", failing, "--fake", "--no-serve", "--json"], { OMEGACODE_HOME: home })
-    assert.equal(run.code, 0, run.stderr)
+    assert.equal(run.code, 3, run.stderr)
     const outcome = JSON.parse(run.stdout)
-    assert.equal(outcome.status, "completed")
+    assert.equal(outcome.status, "incomplete")
     assert.equal(outcome.result[1], null)
     assert.deepEqual(outcome.agentCounts, { done: 1, failed: 1, unfinished: 0, skipped: 0 })
     assert.deepEqual(outcome.agents.map((a: { label: string; state: string }) => [a.label, a.state]), [["good", "done"], ["bad", "failed"]])
@@ -323,7 +323,7 @@ describe("CLI end-to-end (--fake)", () => {
     }
   })
 
-  test("a completed run in which every agent failed exits 1 from run and wait, with and without --json", async () => {
+  test("an incomplete run in which every agent failed exits 1 from run and wait, with and without --json", async () => {
     const allFailed = join(home, "all-failed.workflow.js")
     writeFileSync(allFailed,
       `export const meta = { name: "all-failed", description: "every agent fails inside parallel" }\n` +
@@ -334,7 +334,7 @@ describe("CLI end-to-end (--fake)", () => {
     const json = await runCli(["run", allFailed, "--fake", "--no-serve", "--json"], { OMEGACODE_HOME: home })
     assert.equal(json.code, 1, json.stderr)
     const outcome = JSON.parse(json.stdout)
-    assert.equal(outcome.status, "completed")
+    assert.equal(outcome.status, "incomplete")
     assert.deepEqual(outcome.agentCounts, { done: 0, failed: 2, unfinished: 0, skipped: 0 })
     assert.match(json.stderr, message)
 
@@ -347,7 +347,7 @@ describe("CLI end-to-end (--fake)", () => {
     const { runId } = JSON.parse(launch.stdout)
     const waited = await runCli(["wait", runId, "--json", "--poll-ms", "50", "--timeout-ms", "10000"], { OMEGACODE_HOME: home })
     assert.equal(waited.code, 1, waited.stderr)
-    assert.equal(JSON.parse(waited.stdout).status, "completed")
+    assert.equal(JSON.parse(waited.stdout).status, "incomplete")
     assert.match(waited.stderr, message)
   })
 
@@ -365,7 +365,7 @@ describe("CLI end-to-end (--fake)", () => {
     }
   })
 
-  test("a run whose agents were all refused before starting fails; one with some refused completes and says why", async () => {
+  test("a run whose agents were all refused before starting fails; one with some refused is incomplete and says why", async () => {
     const bad = `agent("bad " + n, { provider: "claude-code", model: models.sonnet, codexPlugins: ["x@y"] })`
     const write = (name: string, body: string) => {
       const path = join(home, `${name}.workflow.js`)
@@ -389,14 +389,14 @@ describe("CLI end-to-end (--fake)", () => {
 
     const some = write("some-refused", `return await parallel([() => agent("good"), ...[1, 2].map((n) => () => ${bad})])`)
     const partial = await runCli(["run", some, "--fake", "--no-serve"], { OMEGACODE_HOME: home })
-    assert.equal(partial.code, 0, partial.stderr)
+    assert.equal(partial.code, 3, partial.stderr)
     assert.match(partial.stderr, why)
     assert.match(partial.stderr, /1 done, 2 failed \(2 refused before starting\)/)
 
     // Its resume replays the finished agent and is refused the same calls: the same outcome, not a failed restart.
     const runId = /runId: (\S+)/.exec(partial.stderr)![1]!
     const resumed = await runCli(["run", some, "--resume", runId, "--fake", "--no-serve"], { OMEGACODE_HOME: home })
-    assert.equal(resumed.code, 0, resumed.stderr)
+    assert.equal(resumed.code, 3, resumed.stderr)
     assert.match(resumed.stderr, why)
   })
 

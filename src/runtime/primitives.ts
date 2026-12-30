@@ -36,6 +36,7 @@ import { providerHeld, type ProviderGate } from "./provider-gate.js"
 import { Journal, type LoadedJournal } from "./journal.js"
 import { branchKey, chainKey, explicitKey, keyedSpec, ROOT_KEY } from "./keys.js"
 import type { EventSink, Handover } from "./events.js"
+import type { HelperBooking, MemoryLedger } from "./memory-ledger.js"
 import { AgentTranscript } from "./transcript.js"
 import { fmtDur } from "./progress.js"
 import { Semaphore } from "./semaphore.js"
@@ -219,6 +220,8 @@ export interface RuntimeOpts {
   onSigninFailure?: (message: string) => void
   /** Why this machine cannot launch the spec's provider, or undefined when it can (off for --fake). */
   localLaunch?: (spec: AgentSpec) => Promise<string | undefined>
+  /** Books each agent's memory on this machine; undefined (also as its answer) where there is no ledger. */
+  memoryLedger?: () => Promise<MemoryLedger | undefined>
 }
 
 /**
@@ -266,7 +269,7 @@ export class Runtime {
   // that second emit is what places the terminal renderer's header at the right spot in the stream.
   private readonly announcedPhases = new Set<number>()
   private readonly sem: Semaphore
-  /** Taken before `sem`, by agents on this machine. */
+  /** Taken by the agents on this machine whose memory is not booked. */
   private readonly localSem: Semaphore
   private readonly worktreeMutex = new Semaphore(1)
   private readonly explicitKeys = new Set<string>()
@@ -710,8 +713,33 @@ export class Runtime {
       promptPreview: preview(spec.prompt),
     })
 
-    const inSlot = <R>(work: () => Promise<R>) => machine ? this.sem.run(work) : this.localSem.run(() => this.sem.run(work))
-    return (await inSlot(async () => {
+    const inSlot = async <R>(work: (booking?: HelperBooking) => Promise<R>): Promise<R> => {
+      if (machine) return await this.sem.run(() => work())
+      const ledger = await this.o.memoryLedger?.()
+      if (!ledger) return await this.localSem.run(() => this.sem.run(() => work()))
+      return await this.sem.run(async () => {
+        const waitingSince = Date.now()
+        let waited = false
+        const booking = await ledger.book({
+          id: `omegacode:${this.o.runId}:${index}`,
+          stage: `${spec.provider} agent ${index} of ${this.o.runId}`,
+          provider: spec.provider,
+          signal: this.o.signal,
+          onWait: (reason) => {
+            waited = true
+            this.log(`[${label}] waiting for memory: ${reason}`)
+          },
+        })
+        if (!booking) return await this.localSem.run(() => work())
+        if (waited) this.log(`[${label}] starting after ${fmtDur(Date.now() - waitingSince)} of waiting for memory`)
+        try {
+          return await work(booking)
+        } finally {
+          await booking.release()
+        }
+      })
+    }
+    return (await inSlot(async (booking) => {
       if (this.o.signal.aborted) throw new AgentInterrupted()
       // Budget is re-checked INSIDE the slot: queued agents all passed the pre-admission check at
       // usage≈0, so without this they would overrun the ceiling on a fan-out.
@@ -874,6 +902,7 @@ export class Runtime {
             gate,
             signal: own.signal,
             ...(accountTurn === undefined ? {} : { accountTurn }),
+            ...(booking ? { onSpawn: (pid: number) => booking.bind(pid) } : {}),
             onProgress: (e: WorkerProgress) => {
               if (own.signal.aborted) return
               if (isProviderProgress(e)) noteProviderProgress()
@@ -923,6 +952,9 @@ export class Runtime {
                     cacheCreationInputTokens: e.usage.cacheCreationInputTokens,
                     ...(claudeProfileLabel ? { claudeProfileLabel } : {}),
                   })
+                  break
+                case "memory-wait":
+                  this.log(`[${label}] waiting for memory on ${where.machine}: ${e.reason}`)
                   break
                 case "claude-profile": {
                   const name = e.label.trim()

@@ -160,7 +160,7 @@ test("a silent start-critical agent releases its only slot so a queued agent can
       }
     },
   })
-  assert.equal(outcome.status, "completed")
+  assert.equal(outcome.status, "incomplete")
   const terminal = await loadRunStatus(outcome.runId)
   assert.deepEqual(terminal?.agents.map(({ label, state }) => [label, state]), [
     ["setup", "done"], ["Probe A", "failed"], ["Probe B", "done"], ["summary", "done"],
@@ -172,7 +172,7 @@ test("one start-critical agent's provider progress preserves downstream recovery
   mode("started-then-refused")
   const outcome = await runWorkflow({ file, quiet: true })
   const terminal = await loadRunStatus(outcome.runId)
-  assert.equal(terminal?.status, "completed")
+  assert.equal(terminal?.status, "incomplete")
   assert.equal(terminal.errorCode, undefined)
   assert.deepEqual(terminal.result, { probes: [null, null], summary: "actual model work" })
 })
@@ -184,7 +184,7 @@ test("all unmarked agents can fail on a fresh run without a typed startup failur
     return await parallel([() => agent("fresh"), () => agent("quiet")])
   `)
   const outcome = await runWorkflow({ file, quiet: true })
-  assert.equal(outcome.status, "completed")
+  assert.equal(outcome.status, "incomplete")
   assert.equal(outcome.errorCode, undefined)
   assert.deepEqual(outcome.result, [null, null])
 })
@@ -219,7 +219,7 @@ test("queued critical calls do not displace the ordinary startup watchdog", { sk
 test("a resumed fan-out that makes no progress fails, even when a previous lane is cached", { skip: process.platform === "win32", timeout: 10_000 }, async (t) => {
   const { file } = setup(t)
   const first = await runWorkflow({ file, quiet: true })
-  assert.equal(first.status, "completed")
+  assert.equal(first.status, "incomplete")
   assert.deepEqual(first.agentCounts, { done: 1, failed: 2, skipped: 0, unfinished: 0 })
 
   const resumed = await runWorkflow({ file, resumeRunId: first.runId, quiet: true })
@@ -387,7 +387,7 @@ test("a Codex cyberPolicy block ends its lane after one attempt", { skip: proces
       if (event.type === "log" && event.message.includes("retrying after")) retries.push(event.message)
     },
   })
-  assert.equal(outcome.status, "completed", outcome.error)
+  assert.equal(outcome.status, "incomplete", outcome.error)
   assert.deepEqual(retries, [])
   assert.equal(readFileSync(join(home, "blocked-turns"), "utf8"), "turn\n")
   const lost = [{ label: "audit lane", error: "flagged for possible cybersecurity risk" }]

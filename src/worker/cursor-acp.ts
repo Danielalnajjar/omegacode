@@ -178,6 +178,7 @@ export class CursorAcpWorker implements Worker {
       ctx.signal.addEventListener("abort", cancel, { once: true })
       Object.assign(env, ctx.gate?.environment())
       client.start()
+      if (client.pid !== undefined) ctx.onSpawn?.(client.pid)
       const init = asRecord(await client.request("initialize", {
         protocolVersion: 1,
         // Cursor otherwise advertises opaque expanded variant IDs without a

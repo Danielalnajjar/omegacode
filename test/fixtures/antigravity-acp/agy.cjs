@@ -285,7 +285,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         thoughtChunk("Analyzing quota message")
         update({ sessionUpdate: "usage_update", used: 42, size: 1048576 })
         textChunk("⚠ Individual quota reached.")
-        return reply({ stopReason: "end_turn" })
+        return reply({ stopReason: "end_turn", usage: { totalTokens: 42 } })
       }
       if (process.env.FAKE_AGY_QUOTA_FAIL_PROFILE === profileToken || scenario === "quota") {
         return send({ id, error: { code: 429, message: "RESOURCE_EXHAUSTED: quota exceeded" } })
@@ -335,10 +335,18 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         })
         return
       }
+      if (scenario === "failed-turn") {
+        textChunk(process.env.FAKE_AGY_FAILED_TURN)
+        return reply({ stopReason: "end_turn" })
+      }
       if (scenario === "refusal-ends-turn") {
+        if (promptText.startsWith("A call was refused again") && process.env.FAKE_AGY_REFUSAL_LOOP === "until-last") {
+          textChunk("answered without the call")
+          return reply({ stopReason: "end_turn" })
+        }
         // Like agy 1.6.2: a refused call fails and the turn ends without any text.
         const toolCall = { toolCallId: `scoped_${promptCount}`, kind: "read", title: "File", rawInput: { Path: process.env.FAKE_AGY_REFUSAL_PATH } }
-        if (process.env.FAKE_AGY_REFUSAL_LOOP !== "1" && promptCount > 1) toolCall.rawInput.Path = cwd
+        if (!process.env.FAKE_AGY_REFUSAL_LOOP && promptCount > 1) toolCall.rawInput.Path = cwd
         update({ sessionUpdate: "tool_call", ...toolCall, status: "in_progress" })
         pendingClientReplies.set("scoped", (res) => {
           const allowed = res.outcome.optionId === "allow-once"

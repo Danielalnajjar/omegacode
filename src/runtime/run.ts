@@ -38,6 +38,7 @@ import { buildArchive } from "../remote/build.js"
 import { sshTransport, type RemoteTransport } from "../remote/client.js"
 import { defaultMachineSources, MachineError, type MachinePlan, type MachineSources, type RemoteMachine } from "../remote/machines.js"
 import { alive, INSTABOX_SIZES, instaboxNames, Instaboxes, instaboxSizes, isInstaboxName, type HolderRoute, type InstaboxOptions, type InstaboxSize } from "../remote/instabox.js"
+import { openMemoryLedger, type MemoryLedger } from "./memory-ledger.js"
 import { launchProblem, readLocalPlace, threadTemplate, type LocalPlace } from "./launchability.js"
 
 const LOST_GRACE_MS = 60_000
@@ -107,7 +108,7 @@ export interface RunOptions {
 export interface RunOutcome {
   runId: string
   result: unknown
-  status: "completed" | "failed" | "interrupted"
+  status: "completed" | "incomplete" | "failed" | "interrupted"
   agentCounts: AgentCounts
   /** The agent() calls turned down before any worker started; `agentCounts.failed` includes them. */
   refused: Refusal[]
@@ -428,6 +429,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
   let deadline: number | undefined
   // Read once, on the first local agent: a run with only remote or replayed agents never reads it.
   let localPlace: Promise<LocalPlace | undefined> | undefined
+  let ledger: Promise<MemoryLedger | undefined> | undefined
   const admitBoxes = (names: string[]): Promise<void> => {
     // The TTL runs from the start of the first provisioning, so a slow VM cannot outlive it.
     if (deadline === undefined) {
@@ -565,6 +567,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       localPlace ??= readLocalPlace(sources, threadTemplate())
       return launchProblem(spec.provider, await localPlace, factory.get(spec.provider, spec.serviceTier, spec.codexExecutionProfile).executable?.())
     },
+    memoryLedger: modes.fake ? undefined : () => ledger ??= openMemoryLedger(sources, (message) => events.emit({ type: "log", message })),
     onSigninFailure: (message) => {
       if (ac.signal.aborted) return
       signinFailure = message
@@ -649,6 +652,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
       errorCode = "agent_restart_failed"
       result = undefined
     }
+    if (status === "completed" && [...agentStates.values()].includes("failed")) status = "incomplete"
     tearingDown = true
     clearInterval(requestPoll)
     clearTimeout(ttlTimer)
@@ -662,6 +666,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     process.removeListener("SIGTERM", onSig)
     opts.signal?.removeEventListener("abort", onSig)
     await factory.shutdownAll()
+    await (await ledger)?.close()
     events.emit({ type: "run", status, runId, error, errorCode })
     await events.close()
     // Stop beating and release the run lock only after teardown and the terminal event have flushed.
@@ -730,8 +735,8 @@ function errorMessage(err: unknown): string {
 }
 
 /**
- * How many agents this machine runs at once, however high --concurrency is: one per GiB of memory, less one
- * for the rest of the machine (3 on a small thread VM's 4 GiB). An agent and its tools need about that.
+ * How many agents whose memory is not booked (no BB on this machine, or its ledger did not answer) run here at
+ * once: one per GiB of memory, less one for the rest of the machine. An agent and its tools need about that.
  */
 export function localAgentLimit(memoryBytes = totalmem()): number {
   return Math.max(1, Math.round(memoryBytes / 2 ** 30) - 1)

@@ -203,6 +203,10 @@ An `agent()` call turned down before its worker starts, for example for an optio
 support, counts as a failed agent. `run`, `status` and `wait` say how many were refused and why (`refused` in
 their JSON). A run whose every agent was refused is `failed` and exits 1.
 
+A run that returned its result but lost an agent on the way (failed or refused) ends as `incomplete`, not
+`completed`, and exits 3, or 1 when no agent finished. Its result is printed and saved as usual, and
+`--resume` runs only the lost agents again.
+
 `omegacode skip <runId> <label|index>`, run on the machine that owns the run, ends one
 agent: its processes stop (allow about ten seconds), its `agent()` returns null, and nothing retries it, including a
 later `--resume`. Its edits are kept on its branch or worktree, as a failed agent's are. It

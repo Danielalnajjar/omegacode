@@ -30,7 +30,7 @@ export const ANTIGRAVITY_MIN_VERSION = "1.5.13"
 const SETUP_TIMEOUT_MS = 60_000
 const DEFAULT_USAGE_TIMEOUT_MS = 35_000
 const MAX_BACKGROUND_CONTINUATIONS = 5
-/** agy ends its turn when a call is refused, so a scoped worker gets this many turns to correct itself. */
+/** agy ends its turn when a call is refused. After this many turns in a row with no allowed call, the next one asks only for the answer. */
 const MAX_REFUSAL_CONTINUATIONS = 8
 const AUTH_REQUIRED = "Antigravity ACP requires a signed-in agy profile on this host"
 const DEV_SINKS = new Set(["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"])
@@ -471,6 +471,7 @@ export class AntigravityAcpWorker implements Worker {
         )
         if (approved) {
           sawToolCall = true
+          refusals = 0
           if (callId) approvedCalls.add(callId)
         } else if (method === "session/request_permission") {
           refusedLast = true
@@ -667,6 +668,7 @@ export class AntigravityAcpWorker implements Worker {
       if (ctx.signal.aborted) throw new AgentInterrupted()
       ctx.signal.addEventListener("abort", cancel, { once: true })
       client.start()
+      if (client.pid !== undefined) ctx.onSpawn?.(client.pid)
 
       const init = asRecord(await client.request("initialize", {
         protocolVersion: 1,
@@ -725,17 +727,21 @@ export class AntigravityAcpWorker implements Worker {
           closeRemainingBackgroundCalls("Turn interrupted")
           throw failure("turn_incomplete", `Antigravity ended turn with ${stopReason ?? "unknown stopReason"}`)
         }
+        const failed = failedTurn(result, text)
+        if (failed) throw failed
 
         if (openToolCalls.size === 0) {
-          if (!readRoots || !refusedLast) break
+          if (!refusedLast) break
           refusals += 1
-          if (refusals > MAX_REFUSAL_CONTINUATIONS) {
-            throw failure("turn_incomplete", "Antigravity kept asking for calls that read-only mode refuses")
+          if (refusals > MAX_REFUSAL_CONTINUATIONS + 1) {
+            throw failure("turn_incomplete", `Antigravity kept asking for calls that ${spec.sandbox} mode refuses`)
           }
           refusedLast = false
           if (text.trim()) priorText = text
           text = ""
-          nextPrompt = `A call was refused. ${readRootsRule(readRoots, allow)}\nContinue without the refused call and provide your complete final answer. If you could not read something the task needs, say so in the answer.`
+          nextPrompt = refusals > MAX_REFUSAL_CONTINUATIONS
+            ? "A call was refused again. Call no more tools. Write your complete final answer now from what you have, and say in it what you could not do."
+            : `A call was refused. ${readRoots ? readRootsRule(readRoots, allow) : writeRule(cwd)}\nContinue without the refused call and provide your complete final answer. If you could not do something the task needs, say so in the answer.`
           continue
         }
 
@@ -1354,12 +1360,36 @@ function readRootsRule(readRoots: string[], allow: ReadonlySet<AntigravityAllow>
   ].join("\n")
 }
 
+function writeRule(cwd: string): string {
+  return `This run can read, change and run commands only inside ${cwd}; paths outside it, cd out of it, web search and subagents are refused.`
+}
+
 function buildPrompt(spec: AgentSpec, instructions: string | undefined): string {
   return [
     instructions,
     spec.prompt,
     spec.schema && `Write the answer as a single JSON value conforming to this JSON Schema:\n${JSON.stringify(spec.schema)}`,
   ].filter(Boolean).join("\n\n")
+}
+
+const API_ERROR = /^\u26A0\uFE0F?\s*[A-Z][A-Z_]* \(code \d+\)/
+const TRANSIENT_ERROR = /\b(?:UNAVAILABLE|DEADLINE_EXCEEDED)\b/
+
+/**
+ * agy ends a turn that failed as if it had completed, with the error as its message behind a warning sign.
+ * Such a turn has no usage; one that failed after some model calls can have it, so then only an API error counts.
+ */
+function failedTurn(result: Record<string, unknown> | undefined, turnText: string): AgentError | undefined {
+  const message = turnText.trim()
+  if (!message.startsWith("\u26A0") || (result?.usage !== undefined && !API_ERROR.test(message))) return undefined
+  if (isSoftQuotaBanner(message) || /RESOURCE_EXHAUSTED/.test(message)) return failure("quota_exceeded", "Antigravity profile quota exceeded")
+  const code = TRANSIENT_ERROR.test(message) ? "rate_limited" : "provider_error"
+  return new AgentError({
+    provider: PROVIDER,
+    code,
+    message: `Antigravity's turn failed: ${message.replace(/^\u26A0\uFE0F?\s*/, "").slice(0, 300)}`,
+    retryable: code === "rate_limited",
+  })
 }
 
 function isSoftQuotaBanner(text: string): boolean {

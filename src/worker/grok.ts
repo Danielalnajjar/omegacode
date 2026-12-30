@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url"
 import { addUsage, emptyUsage, type AgentResult, type AgentSpec, type AgentUsage, type Effort, type Sandbox } from "../dsl/types.js"
 import type { Worker, WorkerContext, WorkerProgress } from "./index.js"
 import { AgentError, AgentInterrupted } from "./index.js"
+import { conversionPrompt, withWorkingUsage } from "./conversion.js"
 import { GROK_ISOLATED_FLAGS, isolatedGrokLaunch, loadGrokIsolation, prepareGrokShellHome, type GrokIsolation } from "./grok-isolation.js"
 import { githubTokenReader, hasGithubToken, type ReadGithubToken } from "./github-token.js"
 import { assertValidSchema, parseJsonLoose, parseValidJson } from "./schema.js"
@@ -165,12 +166,16 @@ export class GrokWorker implements Worker {
       if (token) launch.env = { ...launch.env, GH_TOKEN: token }
     }
 
-    const working = await this.runTurn(spec, spec.prompt, ctx, launch, { forwardProgress: true })
-    if (!spec.schema) return { text: working.text, status: "completed", usage: working.usage }
-
-    const workingStructured = parseValidJson(working.text, spec.schema)
-    if (workingStructured !== undefined) {
-      return { text: working.text, structured: workingStructured, status: "completed", usage: working.usage }
+    let working: TurnOutcome
+    if (spec.conversion) working = { text: spec.conversion.answer, usage: emptyUsage() }
+    else {
+      working = await this.runTurn(spec, spec.prompt, ctx, launch, { forwardProgress: true })
+      if (!spec.schema) return { text: working.text, status: "completed", usage: working.usage }
+      const workingStructured = parseValidJson(working.text, spec.schema)
+      if (workingStructured !== undefined) {
+        return { text: working.text, structured: workingStructured, status: "completed", usage: working.usage }
+      }
+      ctx.onProgress({ kind: "answer", text: working.text })
     }
 
     let extraction: TurnOutcome
@@ -181,16 +186,7 @@ export class GrokWorker implements Worker {
         noTools: true,
       })
     } catch (err) {
-      if (err instanceof AgentError) {
-        throw new AgentError({
-          provider: err.provider,
-          code: err.code,
-          message: err.message,
-          retryable: err.retryable,
-          usage: addUsage(working.usage, err.usage ?? emptyUsage()),
-        })
-      }
-      throw err
+      throw withWorkingUsage(err, working.usage)
     }
     let structured: unknown
     try {
@@ -488,9 +484,8 @@ export class GrokWorker implements Worker {
 }
 
 function extractionPrompt(spec: AgentSpec, working: TurnOutcome): string {
-  const context = working.sessionId ? "" : `Earlier you produced this answer:\n\n${working.text}\n\n`
+  if (!working.sessionId) return conversionPrompt(working.text, spec.conversion?.rejected, spec.schema!)
   return (
-    context +
     "Return your final answer as a single JSON value that conforms to the following JSON Schema. " +
     "Output ONLY the JSON — no prose, no explanation, no code fences. Do not call tools.\n\nSchema:\n" +
     JSON.stringify(spec.schema)

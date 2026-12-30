@@ -10,6 +10,8 @@ import {
   CodexWorker,
   DEFAULT_REQUEST_TIMEOUT_MS,
   DEFAULT_THREAD_EPHEMERAL,
+  EXTRACTION_STALL_TIMEOUT_MS,
+  STREAM_IDLE_TIMEOUT_MS,
   DEFAULT_THREAD_START_CONCURRENCY,
   DEFAULT_TURN_STALL_TIMEOUT_MS,
   buildCodexAppServerArgs,
@@ -60,6 +62,8 @@ class FakeChild extends EventEmitter {
   failNextWrite: Error | null = null
   failUnsubscribe = false
   holdUnsubscribe = false
+  /** What config/read reports: here a provider that no table configures, which gets no stream limit. */
+  codexConfig: unknown = { model_provider: "fixture" }
 
   constructor() {
     super()
@@ -80,6 +84,9 @@ class FakeChild extends EventEmitter {
             try {
               const request = JSON.parse(t)
               self.onWrite?.(request)
+              if (request.method === "config/read") {
+                self.pushLine({ jsonrpc: "2.0", id: request.id, result: { config: self.codexConfig, origins: {} } })
+              }
               if (request.method === "thread/unsubscribe") {
                 if (self.holdUnsubscribe) {
                   continue
@@ -481,6 +488,7 @@ function makeServedWorker(
     threadReadError?: { code: number; message: string }
     turnStartError?: { code: number; message: string }
     onServerReq?: (child: FakeChild, req: any) => void
+    codexConfig?: unknown
     onSpawn?: (env: NodeJS.ProcessEnv | undefined) => void
   } = {},
 ): { worker: CodexWorker; getChild: () => FakeChild } {
@@ -501,6 +509,7 @@ function makeServedWorker(
     spawnChild: (env) => {
       opts.onSpawn?.(env)
       child = new FakeChild()
+      if (opts.codexConfig !== undefined) child.codexConfig = opts.codexConfig
       const threadId = opts.threadId ?? "thread-1"
       child.onWrite = (req: any) => {
         opts.onServerReq?.(child, req)
@@ -1235,6 +1244,7 @@ const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", 
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const request = JSON.parse(line)
   if (request.method === "initialize") send({ id: request.id, result: { userAgent: "codex/test" } })
+  if (request.method === "config/read") send({ id: request.id, result: { config: {}, origins: {} } })
   if (request.method === "thread/start") {
     fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({ launchCwd: process.cwd(), threadCwd: request.params.cwd }))
     send({ id: request.id, result: { thread: { id: "thread-1" } } })
@@ -2752,4 +2762,105 @@ test("CodexWorker forwards every catalog Codex model family to thread/start", as
     }
     assert.deepEqual(seenModels, [MODELS.astra, MODELS.terra, MODELS.luna])
   } finally { await worker.shutdown() }
+})
+
+// ===========================================================================
+// The extraction turn: alive while it writes, and repeatable from the answer
+// ===========================================================================
+
+const ANSWER_SCHEMA = { type: "object", properties: { answer: { type: "number" } }, required: ["answer"] }
+const said = (text: string) => ({ jsonrpc: "2.0", method: "item/completed", params: { threadId: "thread-1", item: { type: "agentMessage", text } } })
+const wrote = (delta: string) => ({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thread-1", itemId: "m", delta } })
+const thought = { jsonrpc: "2.0", method: "item/reasoning/textDelta", params: { threadId: "thread-1", itemId: "r", delta: "hmm" } }
+const completed = { jsonrpc: "2.0", method: "turn/completed", params: { threadId: "thread-1", turn: { status: "completed" } } }
+
+test("an extraction that keeps writing is not cut off", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const context = ctx()
+  let push!: (obj: unknown) => void
+  const { worker } = makeServedWorker((_req, reply, idx) => {
+    push = reply
+    if (idx === 0) { reply(said("a long answer")); reply(completed) }
+  })
+  t.after(() => worker.shutdown())
+  const result = worker.runAgent(spec({ schema: ANSWER_SCHEMA }), context)
+  await tick()
+  for (const delta of ['{"answer"', ":", "4", "2}"]) {
+    t.mock.timers.tick(EXTRACTION_STALL_TIMEOUT_MS - 1)
+    push(wrote(delta))
+    await tick()
+  }
+  push(completed)
+  assert.deepEqual((await result).structured, { answer: 42 })
+  assert.deepEqual(context.events.filter((e) => e.kind === "answer"), [{ kind: "answer", text: "a long answer" }])
+  assert.ok(!context.events.some((e) => e.kind === "text"), "the extraction turn stays silent")
+})
+
+test("an extraction that only thinks or writes blanks ends as stalled", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  let push!: (obj: unknown) => void
+  const { worker } = makeServedWorker((_req, reply, idx) => {
+    push = reply
+    if (idx === 0) { reply(said("a long answer")); reply(completed) }
+  })
+  t.after(() => worker.shutdown())
+  const failed = assert.rejects(
+    worker.runAgent(spec({ schema: ANSWER_SCHEMA }), ctx()),
+    (e: unknown) => e instanceof AgentError && e.code === "extraction_stall" && e.retryable,
+  )
+  await tick()
+  t.mock.timers.tick(EXTRACTION_STALL_TIMEOUT_MS - 1)
+  push(thought)
+  push(wrote(" \n\n"))
+  await tick()
+  t.mock.timers.tick(1)
+  await failed
+})
+
+test("a thread gives the machine's own provider a stream limit that a long answer fits in", async () => {
+  const openai = {
+    model_provider: "omegacode",
+    "model_providers.omegacode.name": "OpenAI",
+    "model_providers.omegacode.requires_openai_auth": true,
+    "model_providers.omegacode.supports_websockets": true,
+    "model_providers.omegacode.supports_standalone_web_search": true,
+    "model_providers.omegacode.stream_idle_timeout_ms": STREAM_IDLE_TIMEOUT_MS,
+  }
+  for (const [config, expected] of [
+    [{ model_provider: null, openai_base_url: null, model_providers: {} }, openai],
+    [{ openai_base_url: "https://hub.example/v1" }, { ...openai, "model_providers.omegacode.base_url": "https://hub.example/v1" }],
+    [{ model_provider: "hub", model_providers: { hub: { name: "Hub" } } }, { "model_providers.hub.stream_idle_timeout_ms": STREAM_IDLE_TIMEOUT_MS }],
+    [{ model_provider: "amazon-bedrock", model_providers: {} }, {}],
+  ]) {
+    const starts: any[] = []
+    const { worker } = makeServedWorker((_req, reply) => { reply(said('{"answer": 42}')); reply(completed) }, {
+      onServerReq: (_child, req) => {
+        if (req.method === "thread/start") starts.push(req.params.config)
+      },
+      codexConfig: config,
+    })
+    await worker.runAgent(spec(), ctx())
+    assert.deepEqual(starts, [{ "features.context_management": false, ...expected }])
+    await worker.shutdown()
+  }
+})
+
+test("a conversion runs one schema-constrained turn on the given answer", async () => {
+  const turns: any[] = []
+  const { worker } = makeServedWorker((req, reply) => {
+    turns.push(req.params)
+    reply(said('{"answer": 42}'))
+    reply(completed)
+  })
+  const res = await worker.runAgent(
+    spec({ schema: ANSWER_SCHEMA, codexChildRole: "librarian", conversion: { answer: "it is 42", rejected: { problem: "must be number", text: '{"answer":"42"}' } } }),
+    ctx(),
+  )
+  assert.deepEqual(res.structured, { answer: 42 })
+  assert.equal(turns.length, 1)
+  assert.ok(turns[0].outputSchema)
+  const prompt = turns[0].input[0].text
+  for (const part of ["it is 42", "must be number", '{"answer":"42"}', JSON.stringify(ANSWER_SCHEMA)]) assert.ok(prompt.includes(part))
+  assert.ok(!prompt.includes("do the thing"))
+  await worker.shutdown()
 })

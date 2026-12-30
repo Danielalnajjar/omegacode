@@ -12,6 +12,7 @@
 import { addUsage, emptyUsage, type AgentResult, type AgentSpec, type AgentUsage } from "../dsl/types.js"
 import type { Worker, WorkerContext, WorkerProgress } from "./index.js"
 import { AgentError, AgentInterrupted } from "./index.js"
+import { conversionPrompt, withWorkingUsage } from "./conversion.js"
 import { assertValidSchema, parseJsonLoose, parseValidJson } from "./schema.js"
 import {
   captureStdout,
@@ -114,17 +115,20 @@ export class OpencodeWorker implements Worker {
       "--dangerously-skip-permissions",
     ]
 
-    const working = await this.runTurn(spec, args, withInstructions(spec, spec.prompt), ctx, true)
-    if (!spec.schema) return { text: working.text, status: "completed", usage: working.usage }
-
-    const workingStructured = parseValidJson(working.text, spec.schema)
-    if (workingStructured !== undefined) {
-      return { text: working.text, structured: workingStructured, status: "completed", usage: working.usage }
+    let working: TurnOutcome
+    if (spec.conversion) working = { text: spec.conversion.answer, usage: emptyUsage() }
+    else {
+      working = await this.runTurn(spec, args, withInstructions(spec, spec.prompt), ctx, true)
+      if (!spec.schema) return { text: working.text, status: "completed", usage: working.usage }
+      const workingStructured = parseValidJson(working.text, spec.schema)
+      if (workingStructured !== undefined) {
+        return { text: working.text, structured: workingStructured, status: "completed", usage: working.usage }
+      }
+      ctx.onProgress({ kind: "answer", text: working.text })
     }
 
     // Extraction turn (two-phase structured output, codex precedent): silent, reuses the working
-    // turn's session so the model keeps its context. Instructions are forwarded so the runtime's
-    // corrective schema retry reaches the turn that actually emits JSON.
+    // turn's session so the model keeps its context.
     const extractionArgs = working.sessionID ? [...args, "--session", working.sessionID] : args
     const extraction = await this.runTurn(
       spec,
@@ -132,7 +136,7 @@ export class OpencodeWorker implements Worker {
       withInstructions(spec, extractionPrompt(spec, working)),
       ctx,
       false,
-    )
+    ).catch((err: unknown) => { throw withWorkingUsage(err, working.usage) })
     let structured: unknown
     try {
       structured = parseJsonLoose(extraction.text)
@@ -329,9 +333,8 @@ function withInstructions(spec: AgentSpec, prompt: string): string {
 function extractionPrompt(spec: AgentSpec, working: TurnOutcome): string {
   // With a session id the model retains the working turn's context; without one, replay the
   // working answer so extraction never depends on lost state.
-  const context = working.sessionID ? "" : `Earlier you produced this answer:\n\n${working.text}\n\n`
+  if (!working.sessionID) return conversionPrompt(working.text, spec.conversion?.rejected, spec.schema!)
   return (
-    context +
     "Return your final answer as a single JSON value that conforms to the following JSON Schema. " +
     "Output ONLY the JSON — no prose, no explanation, no code fences.\n\nSchema:\n" +
     JSON.stringify(spec.schema)

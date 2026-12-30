@@ -454,7 +454,10 @@ native structured output — corrected: it's `outputFormat`, confirmed in the SD
 
 *As shipped, the codex worker runs `agent({schema})` as **two turns on one thread**: a free-form
 working turn, then a schema-constrained extraction turn carrying `outputSchema` — because Codex's
-`outputSchema` constrains every assistant message in a turn, which would cripple the working phase.*
+`outputSchema` constrains every assistant message in a turn, which would cripple the working phase.
+Before the second turn the runtime saves the answer (`agents/<index>.answer.md`). A retry or a resume
+after that hands the worker the answer (`AgentSpec.conversion`) and repeats only the conversion. Grok,
+opencode, pi and Muse do the same.*
 
 ### 6.4 Sandbox / approvals — the one semantic gap, mapped per provider
 The shared `sandbox` enum means different *kinds* of enforcement per provider:

@@ -428,3 +428,17 @@ test("multiple terminal text parts are separated, not run together", async () =>
   const result = await h.worker.runAgent(spec(), ctx())
   assert.equal(result.text, "First block.\n\nSecond block.")
 })
+
+test("a conversion runs only the extraction turn, on the given answer", async () => {
+  const h = harness([
+    versionOk,
+    (p) => {
+      p.pushLine({ type: "text", sessionID: "ses_2", part: { text: '{"answer": 42}' } })
+      p.end(0)
+    },
+  ])
+  const schema = { type: "object", properties: { answer: { type: "number" } }, required: ["answer"] }
+  assert.deepEqual((await h.worker.runAgent(spec({ schema, conversion: { answer: "it is 42" } }), ctx())).structured, { answer: 42 })
+  assert.match(h.spawned[1]!.proc.stdin.chunks[0]!, /it is 42/)
+  assert.doesNotMatch(h.spawned[1]!.proc.stdin.chunks[0]!, /do the thing/)
+})

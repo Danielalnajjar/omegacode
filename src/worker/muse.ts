@@ -94,20 +94,24 @@ export class MuseWorker implements Worker {
     try {
       const env = privateConfigEnv(scratch, spec.sandbox === "read-only", spec.museExecutionProfile)
       if (spec.museExecutionProfile && !hasGithubToken(env)) env.GH_TOKEN = await this.ghToken(ctx.signal)
-      let prompt = spec.instructions ? `${spec.instructions}\n\n${spec.prompt}` : spec.prompt
-      if (outputSchema) prompt += `\n\nReturn ONLY a JSON value conforming to this JSON Schema, without prose or code fences:\n${JSON.stringify(outputSchema)}`
-      const working = await this.runExec(spec, {
-        prompt, env, scratch, sessionId: workingSessionId, ctx,
-        effort: spec.effort, maxTurns: spec.maxTurns, forwardProgress: true, outputSchema,
-        onSpawn: (started) => { run = started },
-      })
-      run = working.run
-      let text = working.text
-      usage = sessionUsage(workingSessionId, ctx)
+      let text = spec.conversion?.answer
+      if (text === undefined) {
+        let prompt = spec.instructions ? `${spec.instructions}\n\n${spec.prompt}` : spec.prompt
+        if (outputSchema) prompt += `\n\nReturn ONLY a JSON value conforming to this JSON Schema, without prose or code fences:\n${JSON.stringify(outputSchema)}`
+        const working = await this.runExec(spec, {
+          prompt, env, scratch, sessionId: workingSessionId, ctx,
+          effort: spec.effort, maxTurns: spec.maxTurns, forwardProgress: true, outputSchema,
+          onSpawn: (started) => { run = started },
+        })
+        run = working.run
+        text = working.text
+        usage = sessionUsage(workingSessionId, ctx)
+      }
       let structured: unknown
       if (spec.schema && outputSchema) {
         structured = parseValidJson(text, spec.schema)
         if (structured === undefined) {
+          if (!spec.conversion) ctx.onProgress({ kind: "answer", text })
           let errors = "not valid JSON"
           try {
             errors = validate(spec.schema, stripNullOptionals(parseJsonLoose(text), spec.schema)).errors ?? errors
@@ -121,7 +125,7 @@ export class MuseWorker implements Worker {
           delete extractEnv.GH_TOKEN
           delete extractEnv.GITHUB_TOKEN
           const extraction = await this.runExec(spec, {
-            prompt: extractionPrompt(outputSchema, text, errors),
+            prompt: extractionPrompt(outputSchema, text, errors, spec.conversion?.rejected),
             env: extractEnv, scratch, sessionId: extractSessionId, ctx,
             effort: "low", maxTurns: extractTurns, forwardProgress: false,
             promptFile: "extract.txt", denyTools: true, outputSchema,
@@ -279,10 +283,11 @@ function raceAbort<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
   })
 }
 
-function extractionPrompt(outputSchema: JSONSchema, workingText: string, errors: string): string {
+function extractionPrompt(outputSchema: JSONSchema, workingText: string, errors: string, rejected: NonNullable<AgentSpec["conversion"]>["rejected"]): string {
   return (
     `Earlier you produced this answer:\n\n${workingText}\n\n` +
     `It did not match the JSON Schema (${errors}). ` +
+    (rejected ? `It was converted before, and that JSON was refused (${rejected.problem}):\n\n${rejected.text}\n\n` : "") +
     "Return that same answer as a single JSON value that conforms to the following JSON Schema. " +
     "Output ONLY the JSON — no prose, no explanation, no code fences. Do not call tools. " +
     "Keep every finding and recommendation; only fix property names, enums, and required fields.\n\nSchema:\n" +

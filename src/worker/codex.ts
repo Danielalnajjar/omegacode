@@ -14,6 +14,7 @@ import { emptyUsage } from "../dsl/types.js"
 import { Semaphore } from "../runtime/semaphore.js"
 import type { Worker, WorkerContext } from "./index.js"
 import { AgentError, AgentInterrupted } from "./index.js"
+import { conversionPrompt, withWorkingUsage } from "./conversion.js"
 import { isCodexStreamConnectionError } from "./errors.js"
 import { codexProfileToolSelectionError, resolveCodexExecutionProfile, type CodexExecutionProfileName } from "./codex-profile.js"
 import { toCodexOutputSchema, parseJsonLoose, parseValidJson } from "./schema.js"
@@ -97,13 +98,18 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000
  *  settles. (M30) */
 export const DEFAULT_TURN_STALL_TIMEOUT_MS = 30 * 60_000
 
-/** Hard wall-clock ceiling for the silent EXTRACTION turn. Extraction only
- *  reformats content the working turn already produced, so it should finish in
- *  minutes. The stall watchdog alone cannot bound it: a turn that keeps
- *  trickling notifications (reasoning deltas) resets the watchdog forever while
- *  writing nothing to the transcript — observed live as a task stuck "running"
- *  with a text-complete transcript and no answer file. */
-export const DEFAULT_EXTRACTION_TURN_TIMEOUT_MS = 15 * 60_000
+/** How long the silent EXTRACTION turn may go without any of its answer arriving.
+ *  The stall watchdog alone cannot bound it: a turn that keeps trickling
+ *  notifications (reasoning deltas) resets that one forever. */
+export const EXTRACTION_STALL_TIMEOUT_MS = 30 * 60_000
+
+/** How long a thread's response stream may be silent before Codex drops it and
+ *  sends the request again. An answer arrives in one piece once all of it is
+ *  written (measured on codex-cli 0.177.1: 80,000 characters after 390 s of
+ *  silence), so at Codex's own 300 s a longer one was dropped and written anew,
+ *  again and again. Below the turn watchdog, so a dead stream is replaced
+ *  before the turn is given up. */
+export const STREAM_IDLE_TIMEOUT_MS = 20 * 60_000
 
 /** OmegaCode owns run artifacts; provider-side threads need not be persisted. */
 export const DEFAULT_THREAD_EPHEMERAL = true
@@ -486,9 +492,6 @@ interface TurnState {
   cwd: string
   /** Pending best-effort host-side writes (e.g. image artifacts) to await before settling. */
   pendingWrites: Array<Promise<void>>
-  /** Whether to forward this turn's messages to the live transcript. The silent
-   *  schema-extraction turn (two-phase structured output) sets this false. */
-  forwardProgress: boolean
   /** No-progress watchdog: re-armed on every inbound frame that touches this
    *  turn's thread, cleared on settle. Fires → the turn fails as stalled. (M30) */
   watchdog?: ReturnType<typeof setTimeout>
@@ -592,6 +595,8 @@ export class CodexWorker implements Worker {
     if (profileToolError !== undefined) {
       throw new AgentError({ provider: PROVIDER, code: "unsupported_option", message: profileToolError, retryable: false })
     }
+    // The role was proven in the turn that wrote the answer.
+    if (spec.conversion) spec = { ...spec, codexChildRole: undefined }
     await this.waitForStarted(ctx.signal)
     if (this.client?.pid !== undefined) ctx.onSpawn?.(this.client.pid)
     const { config: threadToolConfig, appPlugins, appDisabledTools } = await this.resolveThreadToolConfig(spec, ctx.signal)
@@ -621,6 +626,7 @@ export class CodexWorker implements Worker {
         "features.context_management": false,
         ...(spec.codexWebSearch !== undefined ? { web_search: spec.codexWebSearch } : {}),
         ...threadToolConfig,
+        ...(await this.streamConfig(spec, ctx.signal)),
       },
     }
     let startResult: unknown
@@ -682,58 +688,70 @@ export class CodexWorker implements Worker {
     // Phase markers land in the task transcript so an observer can tell a
     // long working turn from a silent extraction turn (extraction forwards no
     // text, which otherwise looks identical to a stall from the outside).
-    ctx.onProgress({ kind: "phase", phase: "working" })
-    const working = await this.runTurn(
-      ctx,
-      spec.sandbox,
-      spec.cwd,
-      { ...baseTurn, input: textInput(spec.prompt) },
-      true,
-      undefined,
-      spec.codexChildRole,
-    )
-    if (!spec.schema) return working
-
-    const workingStructured = parseValidJson(working.text, spec.schema)
-    if (workingStructured !== undefined) return { ...working, structured: workingStructured }
+    let working: AgentResult | undefined
+    if (!spec.conversion) {
+      ctx.onProgress({ kind: "phase", phase: "working" })
+      working = await this.runTurn(
+        ctx,
+        spec.sandbox,
+        spec.cwd,
+        { ...baseTurn, input: textInput(spec.prompt) },
+        undefined,
+        spec.codexChildRole,
+      )
+      if (!spec.schema) return working
+      const workingStructured = parseValidJson(working.text, spec.schema)
+      if (workingStructured !== undefined) return { ...working, structured: workingStructured }
+      ctx.onProgress({ kind: "answer", text: working.text })
+    }
 
     ctx.onProgress({ kind: "phase", phase: "extraction" })
-    // The extraction turn runs under its own hard deadline (see the constant's
-    // doc comment). On expiry the turn is interrupted and surfaced as a
-    // retryable AgentError so the schema-repair/retry ladder gets a fresh
-    // attempt instead of the task hanging as "running" forever.
     const extractionController = new AbortController()
-    let extractionTimedOut = false
+    let extractionStalled = false
     const onParentAbort = () => extractionController.abort(ctx.signal.reason)
     if (ctx.signal.aborted) extractionController.abort(ctx.signal.reason)
     else ctx.signal.addEventListener("abort", onParentAbort)
-    const extractionTimer = setTimeout(() => {
-      extractionTimedOut = true
-      extractionController.abort(new Error("extraction turn deadline"))
-    }, DEFAULT_EXTRACTION_TURN_TIMEOUT_MS)
+    let extractionTimer: ReturnType<typeof setTimeout> | undefined
+    const awaitOutput = () => {
+      clearTimeout(extractionTimer)
+      extractionTimer = setTimeout(() => {
+        extractionStalled = true
+        extractionController.abort(new Error("extraction turn stalled"))
+      }, EXTRACTION_STALL_TIMEOUT_MS)
+    }
+    awaitOutput()
     let extraction: AgentResult
     try {
       extraction = await this.runTurn(
-        { ...ctx, signal: extractionController.signal },
+        {
+          ...ctx,
+          signal: extractionController.signal,
+          // Nothing of this turn reaches the transcript. Blank text is not output:
+          // a schema-constrained model can emit whitespace without end.
+          onProgress: (e) => { if (e.kind === "text" && e.text.trim()) awaitOutput() },
+        },
         spec.sandbox,
         spec.cwd,
-        { ...baseTurn, input: textInput(EXTRACTION_PROMPT), outputSchema: toCodexOutputSchema(spec.schema) },
-        false,
+        {
+          ...baseTurn,
+          input: textInput(spec.conversion ? conversionPrompt(spec.conversion.answer, spec.conversion.rejected, spec.schema!) : EXTRACTION_PROMPT),
+          outputSchema: toCodexOutputSchema(spec.schema!),
+        },
         // Seed with the working turn's usage so it is not lost if the extraction
         // turn emits no tokenUsage update of its own (see H5 note below).
-        working.usage,
+        working?.usage,
       )
     } catch (error) {
-      if (extractionTimedOut && error instanceof AgentInterrupted) {
+      if (extractionStalled && error instanceof AgentInterrupted) {
         throw new AgentError({
           provider: PROVIDER,
           code: "extraction_stall",
-          message: `codex extraction turn produced no completion within ${DEFAULT_EXTRACTION_TURN_TIMEOUT_MS}ms — failing instead of hanging forever`,
+          message: `codex extraction turn wrote no output for ${EXTRACTION_STALL_TIMEOUT_MS}ms — failing instead of hanging forever`,
           retryable: true,
-          usage: working.usage,
+          usage: working?.usage,
         })
       }
-      throw error
+      throw working && error instanceof AgentError && !error.usage ? withWorkingUsage(error, working.usage) : error
     } finally {
       clearTimeout(extractionTimer)
       ctx.signal.removeEventListener("abort", onParentAbort)
@@ -970,6 +988,31 @@ export class CodexWorker implements Worker {
     return { config, appPlugins, appDisabledTools }
   }
 
+  /** Gives the thread's model provider STREAM_IDLE_TIMEOUT_MS. */
+  private async streamConfig(spec: AgentSpec, signal: AbortSignal): Promise<Record<string, unknown>> {
+    // Codex lets ChatGPT app tools take encrypted arguments only on its built-in provider.
+    if (spec.codexPlugins?.length) return {}
+    const result = await untilAborted(this.request("config/read", { cwd: spec.cwd }), signal)
+    const config = isObject(result) && isObject(result.config) ? result.config : {}
+    const selected = typeof config.model_provider === "string" ? config.model_provider : "openai"
+    const provider = isObject(config.model_providers) ? config.model_providers[selected] : undefined
+    if (selected !== "openai") {
+      return isObject(provider) && !selected.includes(".")
+        ? { [`model_providers.${selected}.stream_idle_timeout_ms`]: STREAM_IDLE_TIMEOUT_MS }
+        : {}
+    }
+    // Codex ignores this setting on its built-in provider, so the thread gets the same one by another name.
+    return {
+      model_provider: "omegacode",
+      "model_providers.omegacode.name": "OpenAI",
+      "model_providers.omegacode.requires_openai_auth": true,
+      "model_providers.omegacode.supports_websockets": true,
+      "model_providers.omegacode.supports_standalone_web_search": true,
+      ...(typeof config.openai_base_url === "string" ? { "model_providers.omegacode.base_url": config.openai_base_url } : {}),
+      "model_providers.omegacode.stream_idle_timeout_ms": STREAM_IDLE_TIMEOUT_MS,
+    }
+  }
+
   /** The `apps` table of the effective Codex config for this cwd, plugin-supplied app entries included. */
   private async readConfiguredApps(cwd: string, signal: AbortSignal): Promise<Record<string, unknown>> {
     const result = await untilAborted(this.request("config/read", { cwd }), signal)
@@ -1034,7 +1077,6 @@ export class CodexWorker implements Worker {
     sandbox: AgentSpec["sandbox"],
     cwd: string,
     turnParams: TurnStartParams,
-    forwardProgress: boolean,
     seedUsage?: AgentUsage,
     requiredChildRole?: string,
   ): Promise<AgentResult> {
@@ -1053,7 +1095,6 @@ export class CodexWorker implements Worker {
         sandbox,
         cwd,
         pendingWrites: [],
-        forwardProgress,
         requiredChildRole,
         childRoleVerificationStarted: false,
       }
@@ -1382,14 +1423,14 @@ export class CodexWorker implements Worker {
         const state = this.turns.get(params.threadId)
         if (!state) return
         state.deltaText += params.delta
-        if (state.forwardProgress) state.ctx.onProgress({ kind: "text", text: params.delta })
+        state.ctx.onProgress({ kind: "text", text: params.delta })
         return
       }
       case "item/reasoning/summaryTextDelta":
       case "item/reasoning/textDelta": {
         if (!isThreadDelta(params)) return
         const state = this.turns.get(params.threadId)
-        if (state && state.forwardProgress) state.ctx.onProgress({ kind: "reasoning", text: params.delta })
+        state?.ctx.onProgress({ kind: "reasoning", text: params.delta })
         return
       }
       case "item/started": {
@@ -1398,7 +1439,7 @@ export class CodexWorker implements Worker {
         if (!state) return
         const item = params.item
         const name = toolName(item)
-        if (name && state.forwardProgress)
+        if (name)
           state.ctx.onProgress({ kind: "tool", id: typeof item.id === "string" ? item.id : undefined, name, input: codexToolInput(item) })
         return
       }
@@ -1435,7 +1476,7 @@ export class CodexWorker implements Worker {
           return
         }
         const name = toolName(item)
-        if (name && state.forwardProgress) {
+        if (name) {
           const output =
             typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : typeof item.result === "string" ? item.result : undefined
           state.ctx.onProgress({
@@ -1466,15 +1507,14 @@ export class CodexWorker implements Worker {
             costUsd: state.usage.costUsd,
             ...(cacheReadInputTokens === undefined ? {} : { cacheReadInputTokens }),
           }
-          if (state.forwardProgress)
-            state.ctx.onProgress({
-              kind: "usage",
-              usage: {
-                inputTokens: state.usage.inputTokens,
-                outputTokens: state.usage.outputTokens,
-                ...(cacheReadInputTokens === undefined ? {} : { cacheReadInputTokens }),
-              },
-            })
+          state.ctx.onProgress({
+            kind: "usage",
+            usage: {
+              inputTokens: state.usage.inputTokens,
+              outputTokens: state.usage.outputTokens,
+              ...(cacheReadInputTokens === undefined ? {} : { cacheReadInputTokens }),
+            },
+          })
         }
         return
       }
@@ -1557,7 +1597,7 @@ export class CodexWorker implements Worker {
         if (savedPath) await copyFile(savedPath, dest)
         else if (b64) await writeFile(dest, Buffer.from(b64, "base64"))
         else return
-        if (state.forwardProgress) state.ctx.onProgress({ kind: "tool-result", id, name: "image_generation", output: `saved image → ${dest}` })
+        state.ctx.onProgress({ kind: "tool-result", id, name: "image_generation", output: `saved image → ${dest}` })
       } catch {
         // best-effort; the agent may also place the file itself
       }

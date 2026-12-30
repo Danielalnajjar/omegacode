@@ -922,3 +922,16 @@ test("Muse preserves contributor settings across read-only and danger-full-acces
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test("a Muse conversion runs only the extraction exec, on the given answer", async () => {
+  const { worker, spawned } = harness([versionOk, (p, call) => {
+    const prompt = readFileSync(call.args[call.args.indexOf("--prompt-file") + 1]!, "utf8")
+    assert.match(prompt, /it is fine/)
+    assert.doesNotMatch(prompt, /do the thing/)
+    assert.ok(call.args.includes("--disable-shell"))
+    p.pushLine(terminal('{"ok":true}')); p.end(0)
+  }])
+  const s = spec({ schema: { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } }, conversion: { answer: "it is fine" } })
+  assert.deepEqual((await worker.runAgent(s, ctx())).structured, { ok: true })
+  assert.equal(spawned.length, 2)
+})

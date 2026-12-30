@@ -76,7 +76,6 @@ function defaults(over: Partial<RunDefaults> = {}): RunDefaults {
     approval: "never",
     cwd: process.cwd(),
     concurrency: DEFAULTS.concurrency,
-    localConcurrency: DEFAULTS.concurrency,
     maxAgents: DEFAULTS.maxAgents,
     maxFanout: DEFAULTS.maxFanout,
     agentTimeoutMs: DEFAULTS.agentTimeoutMs,
@@ -1550,24 +1549,6 @@ test("parallelSettled gives each failure's reason where parallel gives null", as
   }
 })
 
-test("the local limit holds agents on this machine back, and lets the others through", async () => {
-  let running = 0
-  let most = 0
-  const b = build({ defaults: { localConcurrency: 2 }, hooks: { run: async () => {
-    most = Math.max(most, ++running)
-    await new Promise((r) => setTimeout(r, 20))
-    running--
-    return { text: "ok", status: "completed", usage: emptyUsage() }
-  } } })
-  try {
-    await runBody(b, `return await parallel([1, 2, 3, 4, 5, 6].map((n) => () => agent("a" + n)))`)
-    assert.equal(most, 2)
-    assert.equal(b.worker.calls.length, 6)
-  } finally {
-    b.cleanup()
-  }
-})
-
 test("booked agents are held back by memory alone, and each booking ends with its agent", async () => {
   const booked = new Set<string>()
   let most = 0
@@ -1579,7 +1560,7 @@ test("booked agents are held back by memory alone, and each booking ends with it
     most = Math.max(most, booked.size)
     return { admitted: true, reason: null, retryAfterMs: null }
   })
-  const b = build({ defaults: { localConcurrency: 1 }, memoryLedger: async () => ledger, hooks: { run: async (spec) => {
+  const b = build({ memoryLedger: async () => ledger, hooks: { run: async (spec) => {
     await new Promise((r) => setTimeout(r, 20))
     if (spec.prompt === "a2") throw new Error("killed")
     return { text: "ok", status: "completed", usage: emptyUsage() }

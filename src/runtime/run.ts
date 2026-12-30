@@ -3,7 +3,6 @@
 
 import { createHash, randomBytes } from "node:crypto"
 import { linkSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs"
-import { totalmem } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { DEFAULTS, type Effort, type ProviderId, type RunDefaults, type Sandbox } from "../dsl/types.js"
@@ -734,14 +733,6 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-/**
- * How many agents whose memory is not booked (no BB on this machine, or its ledger did not answer) run here at
- * once: one per GiB of memory, less one for the rest of the machine. An agent and its tools need about that.
- */
-export function localAgentLimit(memoryBytes = totalmem()): number {
-  return Math.max(1, Math.round(memoryBytes / 2 ** 30) - 1)
-}
-
 function resolveDefaults(meta: { defaultProvider?: ProviderId; defaultModel?: string; defaultSandbox?: Sandbox }, opts: RunOptions): RunDefaults {
   const o = opts.overrides ?? {}
   // An invalid concurrency (0 / NaN / fractional) would build a Semaphore that never admits anyone:
@@ -776,7 +767,6 @@ function resolveDefaults(meta: { defaultProvider?: ProviderId; defaultModel?: st
     approval: DEFAULTS.approval,
     cwd: resolve(o.cwd ?? process.cwd()),
     concurrency,
-    localConcurrency: Math.min(concurrency, localAgentLimit()),
     maxAgents: DEFAULTS.maxAgents,
     maxFanout: DEFAULTS.maxFanout,
     agentTimeoutMs: DEFAULTS.agentTimeoutMs,

@@ -269,8 +269,6 @@ export class Runtime {
   // that second emit is what places the terminal renderer's header at the right spot in the stream.
   private readonly announcedPhases = new Set<number>()
   private readonly sem: Semaphore
-  /** Taken by the agents on this machine whose memory is not booked. */
-  private readonly localSem: Semaphore
   private readonly worktreeMutex = new Semaphore(1)
   private readonly explicitKeys = new Set<string>()
   /** Local branches that in-flight remote agents will publish to; two may not share one. */
@@ -291,7 +289,6 @@ export class Runtime {
 
   constructor(private readonly o: RuntimeOpts) {
     this.sem = new Semaphore(o.defaults.concurrency)
-    this.localSem = new Semaphore(o.defaults.localConcurrency)
     this.rootCtx = newKeyContext(ROOT_KEY, o.seed)
     // Fresh display indices start past anything a prior attempt journaled, so an agent whose key is
     // NOT in the journal can never collide with a journaled agent's index/transcript (see agentImpl).
@@ -714,9 +711,8 @@ export class Runtime {
     })
 
     const inSlot = async <R>(work: (booking?: HelperBooking) => Promise<R>): Promise<R> => {
-      if (machine) return await this.sem.run(() => work())
-      const ledger = await this.o.memoryLedger?.()
-      if (!ledger) return await this.localSem.run(() => this.sem.run(() => work()))
+      const ledger = machine ? undefined : await this.o.memoryLedger?.()
+      if (!ledger) return await this.sem.run(() => work())
       return await this.sem.run(async () => {
         const waitingSince = Date.now()
         let waited = false
@@ -730,7 +726,7 @@ export class Runtime {
             this.log(`[${label}] waiting for memory: ${reason}`)
           },
         })
-        if (!booking) return await this.localSem.run(() => work())
+        if (!booking) return await work()
         if (waited) this.log(`[${label}] starting after ${fmtDur(Date.now() - waitingSince)} of waiting for memory`)
         try {
           return await work(booking)

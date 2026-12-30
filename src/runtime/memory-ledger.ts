@@ -13,16 +13,20 @@ import { Semaphore } from "./semaphore.js"
 
 const exec = promisify(execFile)
 
-/** What one helper takes at its peak without the builds and tests it may start, which book themselves. */
+/**
+ * What one helper takes at its peak, measured in December 2026 as the proportional memory (PSS) of its process
+ * tree while it reviewed a file; builds and tests it may start book themselves. The Codex agents of a run share
+ * one process, so each is booked as if it had its own. OpenCode and Pi are not measured and take the largest figure.
+ */
 export const HELPER_MIB: Record<ProviderId, number> = {
-  "acp-antigravity": 512,
-  "acp-cursor": 512,
-  "claude-code": 512,
-  codex: 512,
-  grok: 512,
-  muse: 512,
-  opencode: 512,
-  pi: 512,
+  "acp-antigravity": 520,
+  "acp-cursor": 310,
+  "claude-code": 600,
+  codex: 270,
+  grok: 240,
+  muse: 305,
+  opencode: 600,
+  pi: 600,
 }
 
 /** A run that dies without a word is out of the ledger after this long at the latest. */

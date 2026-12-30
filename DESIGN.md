@@ -533,8 +533,8 @@ clean-vs-dirty/preserve-on-changes semantics are identical.)
   fan-out the cap also bounds subprocess count — consider a session pool if startup overhead bites.
 - **Memory of local agents**: on a machine enrolled with BB, each agent is booked in BB's host-admission
   ledger (`runtime/memory-ledger.ts`) by the measured use of its provider and starts as soon as memory
-  allows. The booking follows the agent's process, so it ends with it. Without the ledger, at most one
-  local agent per GiB of memory runs.
+  allows. The booking follows the agent's process, so it ends with it. Without
+  the ledger only the concurrency limit applies.
 - **Lifetime agent cap** (default 1000): a runaway-loop backstop; exceeding it throws.
 - **Fan-out cap** per `parallel`/`pipeline` call (default 4096): explicit error, not silent truncation.
 - **Budget** (output-token ceiling): set with `--budget N` and surfaced to the workflow as the injected

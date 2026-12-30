@@ -884,7 +884,7 @@ test("Runtime allows Antigravity overload fallback only before an edit and never
   const retries: string[] = []
   const runtime = new Runtime({
     runId,
-    defaults: { ...DEFAULTS, localConcurrency: 1, ...spec, sandbox: "workspace-write" },
+    defaults: { ...DEFAULTS, ...spec, sandbox: "workspace-write" },
     factory: { get: () => worker, async shutdownAll() {} },
     journal: new Journal(runId),
     loaded: Journal.load(runId),

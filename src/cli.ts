@@ -6,7 +6,7 @@ import { get as httpGet } from "node:http"
 import { homedir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import { localAgentLimit, newRunId, runWorkflow, type RunOutcome, type RunOverrides } from "./runtime/run.js"
+import { newRunId, runWorkflow, type RunOutcome, type RunOverrides } from "./runtime/run.js"
 import { compileWorkflowBody, parseWorkflow, WorkflowSyntaxError } from "./runtime/sandbox.js"
 import { listWorkflows, resolveWorkflowName, WorkflowNotFoundError } from "./runtime/registry.js"
 import { dataRoot, Journal, JournalNotFoundError, listRunIds, ResumePreconditionError, runDir } from "./runtime/journal.js"
@@ -1197,8 +1197,7 @@ Usage:
       --model <m>                          default model (id or models.<family>) — set together with --provider (both or neither)
       --effort <e>  --sandbox read-only|workspace-write|danger-full-access
       --cwd <dir>  --concurrency <N>       working dir; max concurrent agents (default ${DEFAULTS.concurrency}); on a BB
-                                           machine each waits only while memory is short, elsewhere at
-                                           most ${localAgentLimit()} run on this machine, by its memory
+                                           machine each waits while memory is short
       --agent-timeout-ms <N>               per-agent wall-clock limit (default ${DEFAULTS.agentTimeoutMs}; 0 disables)
       --budget <N>                         output-token ceiling (enables budget.*)
       Codex workers start with MCP servers and plugins disabled. Enable per agent with

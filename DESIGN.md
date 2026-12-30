@@ -733,7 +733,7 @@ omegacode workflows [--json]            # list saved/named workflows (project, u
 omegacode save <file> [--project] [--force]   # save a workflow into the user (or project) registry
 omegacode validate <file.workflow.js | name>  # parse the file + print its meta (no plan / no run)
 omegacode doctor                        # check provider binaries/versions + print the data dir
-omegacode guide                         # print the authoring guide (the body of skill/SKILL.md)
+omegacode guide                         # print the authoring guide (skill/SKILL.md and skill/references/)
 omegacode install-skill [--claude] [--agents]   # link agent skill dirs to the package's skill/
 ```
 
@@ -745,7 +745,7 @@ the browser, `--no-serve` opts out, and `--json` keeps stdout pure JSON (the URL
 final stdout.
 On completion *or* failure, `run` prints the `runId` and the exact `--resume` command. `--fake` swaps in
 the in-process fake worker (no real provider calls) for offline smoke tests. `guide` and `install-skill`
-both read the single source of truth `skill/SKILL.md`.
+both read the single source of truth `skill/` (`SKILL.md` and `references/`).
 
 **Named workflows** (`runtime/registry.ts`): `run`/`validate` accept a bare name — anything without a
 path separator or `.js` suffix — resolved by **`meta.name`** (not filename) across three tiers, highest

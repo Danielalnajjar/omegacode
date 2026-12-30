@@ -1056,7 +1056,7 @@ async function cmdDoctor(): Promise<void> {
 }
 
 /**
- * The single source of truth for the skill + guide: skill/SKILL.md, resolved relative to
+ * The single source of truth for the skill + guide: skill/SKILL.md and skill/references/, resolved relative to
  * the CLI — true both from source (src/cli.ts → repo/skill) and the build (dist/cli.js →
  * package/skill). `install-skill` and `guide` both read it through here.
  */
@@ -1071,8 +1071,12 @@ function skillDir(): string {
 }
 
 async function cmdGuide(): Promise<void> {
-  // Print the authoring guide (the skill body, minus the YAML frontmatter).
-  process.stdout.write(readSkill().replace(/^---\n[\s\S]*?\n---\n+/, ""))
+  // Print the authoring guide: the skill body, minus the YAML frontmatter, and the skill's reference files.
+  const references = join(skillDir(), "references")
+  process.stdout.write([
+    readSkill().replace(/^---\n[\s\S]*?\n---\n+/, ""),
+    ...readdirSync(references).sort().map((name) => readFileSync(join(references, name), "utf8")),
+  ].join("\n"))
 }
 
 async function cmdInstallSkill(flags: Flags): Promise<void> {
@@ -1234,7 +1238,7 @@ Usage:
   omegacode validate <file.workflow.js | name>  Check meta and compile the body without running
   omegacode capabilities [--json]               Report integration support without provider/auth probes
   omegacode doctor                              Check provider availability, versions, and data dir
-  omegacode guide                               Print the full authoring guide (the skill text)
+  omegacode guide                               Print the full authoring guide (the skill and its references)
   omegacode install-skill [--claude] [--agents] Link agent skill dirs to this package's authoring skill
 
 Named workflows resolve by meta.name across three tiers (highest first): project
@@ -1244,8 +1248,8 @@ package built-ins. \`run\`/\`validate\` accept a bare name — anything with a p
   omegacode run deep-research --args '"<question>"'
   omegacode run code-review [--args '{"target": "<ref|path>", "level": "high|xhigh|max"}']
 
-Runs persist to ~/.omegacode/runs/<id>/. The guide, the install-skill skill, and skill/SKILL.md
-are the same single source of truth — run \`omegacode guide\` to read it.`)
+Runs persist to ~/.omegacode/runs/<id>/. The guide and the install-skill skill are both
+the package's skill/ directory — run \`omegacode guide\` to read it.`)
 }
 
 /**

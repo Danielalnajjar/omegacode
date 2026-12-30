@@ -550,6 +550,8 @@ describe("real pnpm pack tarball (M31, post-build)", () => {
       "dist/cli.js",
       "dist/agents/fleet-omegacode-grok-worker.md",
       "skill/SKILL.md",
+      "skill/references/machines.md",
+      "skill/references/providers.md",
       "builtins/deep-research.workflow.js",
       "builtins/code-review.workflow.js",
       "builtins/multi-provider-review.workflow.js",

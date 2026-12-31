@@ -1,6 +1,6 @@
 ---
 name: omegacode
-description: Author and run multi-agent workflows with the `omegacode` CLI. Use when a task needs many agents in parallel, independent perspectives or adversarial checks, or is too large for one context (audits, migrations, research, exhaustive reviews).
+description: "OmegaCode CLI and script API manual: providers, limits, resume, saved runs. Open `building-dynamic-workflows` first when writing a workflow."
 metadata:
   type: reference
 ---
@@ -61,7 +61,7 @@ Agents are told their final text IS the return value (not a human-facing message
 
 ## Providers
 
-Choose `provider` and `model` for each phase by what it needs. A common shape is Sonnet (`models.sonnet`) or Helium (`models.geminiHelium`) at high effort for the wide phases (reading, finding, first drafts, settled edits), flowing into Neon or Opus for synthesis, hard technical choices and the verdict; both tiers are capable, so give them real questions. Leave `provider` and `model` out, so that each agent inherits the run's, only when one model suits every phase; when you set one, set both. Before you set a provider or any provider-specific option (`claudeProfile`, `claudeFallback`, `claudeMcpTools`, `codexMcpServers`, `codexPlugins`, `museExecutionProfile`), or give Claude Opus work to a workflow, read [references/providers.md](references/providers.md).
+`building-dynamic-workflows` says which model each phase takes. With `provider` and `model` both left out, an agent inherits the run's; when you set one, set both. Before you set a provider or any provider-specific option (`claudeProfile`, `claudeFallback`, `claudeMcpTools`, `codexMcpServers`, `codexPlugins`, `museExecutionProfile`), or give Claude Opus work to a workflow, read [references/providers.md](references/providers.md).
 
 ## Running agents on other machines
 
@@ -123,7 +123,7 @@ const verified = await parallel(deduped.map(f => () => agent(verifyPrompt(f), { 
 
 For loops, adversarial verification, judge panels and other quality patterns, and the single-phase shapes you can chain across runs, read [references/patterns.md](references/patterns.md) when you choose a workflow's shape.
 
-Scale to what the user asked for. "find any bugs" → a few finders, single-vote verify. "thoroughly audit this" or "be comprehensive" → larger finder pool, 3–5 vote adversarial pass, synthesis stage. When unsure, lean toward thoroughness for research/review/audit requests and toward brevity for quick checks. When an agent produces the list you fan out over, first group or rank it and take the items with the most effect, and give a final synthesis step short summaries, not every worker's raw result.
+Scale to what the user asked for. "find any bugs" → a few finders, single-vote verify. "thoroughly audit this" or "be comprehensive" → larger finder pool, 3–5 vote adversarial pass, synthesis stage. When unsure, lean toward thoroughness for research/review/audit requests and toward brevity for quick checks. When an agent produces the list you fan out over, first group or rank it and take the items with the most effect.
 
 Use a workflow for multi-step orchestration where control flow should be deterministic (loops, conditionals, fan-out) rather than model-driven.
 

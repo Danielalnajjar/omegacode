@@ -1,6 +1,6 @@
 # Providers
 
-Every agent() runs under a provider/model. Choose them for each phase as `SKILL.md` § Providers says; an agent with both omitted inherits the provider/model the workflow is being run with (`--provider` / `--model`, default `codex`).
+Every agent() runs under a provider/model. `building-dynamic-workflows` says which one each phase takes; an agent with both omitted inherits the provider/model the workflow is being run with (`--provider` / `--model`, default `codex`).
 
 **Provider and model are both-or-neither** — at every site (per-call opts, `meta.defaultProvider`/`defaultModel`, `--provider`/`--model`): set both, or omit both to inherit the run defaults. A lone `provider:` (or lone `model:`) is rejected before the agent spawns. This exists because a lone provider override used to inherit the run-default model — a model belonging to a *different* provider. When you pin a provider, name the model explicitly, through the injected `models` global for the families it covers (e.g. `{ provider: "codex", model: models.astra }`, `{ provider: "claude-code", model: models.fable }`). `omegacode doctor` shows which providers are installed/authed.
 
@@ -71,13 +71,13 @@ await agent("Build the seating area. Commit as you go.", {
 
 Governed Omega skills own their profile bindings and failure handling; follow those skills when launching their workflows rather than replacing their binding with this direct `agent()` recipe.
 
-A wide phase on Helium (or Sonnet), then a stronger agent for the verdict:
+Readers on Helium (or Sonnet) collect evidence, then a stronger agent gets the question and that evidence. `args.question` holds the user's own words:
 ```js
-const findings = await parallel(AREAS.map(area => () =>
-  agent(`Inspect ${area} and list concrete issues.`, { provider: "acp-antigravity", model: models.geminiHelium, effort: "high", schema: FINDINGS_SCHEMA })))
-const report = await agent(`Synthesize into a prioritized report:\n${JSON.stringify(findings.filter(Boolean), null, 2)}`,
+const evidence = await parallel(AREAS.map(area => () =>
+  agent(`Question: ${args.question}\nRead ${area}. Return direct quotes and file:line locations that bear on it, with no headlines, verdicts or recommendations.`,
+    { provider: "acp-antigravity", model: models.geminiHelium, effort: "high" })))
+return await agent(`${args.question}\n\nEvidence:\n${JSON.stringify(evidence.filter(Boolean), null, 2)}\n\nAlso say what the readers missed or framed wrongly.`,
   { provider: "acp-antigravity", model: models.geminiNeon, effort: "high" })
-return report
 ```
 A deliberate cross-provider verify pass (propose on the run's provider, refute on a different one):
 ```js

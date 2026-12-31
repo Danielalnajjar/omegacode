@@ -13,7 +13,7 @@ import type { WorkflowGlobals } from "../src/dsl/types.ts"
 const root = fileURLToPath(new URL("..", import.meta.url))
 
 const PIN_LITERAL_PATTERN =
-  /\b(gpt-\d[\w.-]*|(?<!\/)claude-(?:opus|fable|sonnet|haiku)-\d[\w-]*|grok-\d[\w.-]*|muse-[a-z][a-z-]*-\d[\w.-]*|gemini-(?:\d[\w.-]*|(?:pro|ultra|flash)-[\w.-]*))/g
+  /\b(gpt-\d[\w.-]*|(?<!\/)claude-(?:opus|fable|sonnet|haiku)-\d[\w-]*|grok-\d[\w.-]*|muse-[a-z][a-z-]*-\d[\w.-]*|gemini-(?:\d[\w.-]*|helium[\w.-]*|(?:pro|ultra|flash)-[\w.-]*))/g
 const BARE_CLAUDE_ALIAS_PATTERN = /(?:model\s*:\s*['"]|--model(?:=|\s+)['"]?)(opus|fable|sonnet|haiku)(?:['"]|\b)/g
 const MODEL_READER_PATTERN = new RegExp(`model:\\s*models\\.(?:${Object.keys(MODELS).join("|")})\\b`)
 
@@ -41,6 +41,7 @@ test("MODELS pins every supported OmegaCode routing family id", () => {
       museWonderFullContributor: "muse-wonder-full-1.0-contributor",
       museSpark: "muse-spark-1.3-contributor",
       geminiNeon: "gemini-4-neon",
+      geminiHelium: "gemini-helium",
       geminiHydrogen: "gemini-4-hydrogen",
       geminiCarbon: "gemini-4-carbon",
       geminiOrchestratorNeon: "gemini-pro-orchestrator-neon",

@@ -90,7 +90,7 @@ Workflow files read pinned model IDs through the injected `models` global (owned
 | `grok` | `models.grok`, `models.grokBuildFast` | Grok CLI (`grok`) |
 | `acp-cursor` | `models.grok` | Cursor ACP (`cursor-agent acp`) |
 | `muse` | `models.museEmber`, `models.museWonderFull`, `models.museWonderFullContributor`, `models.museSpark` | `museWonderFull` dispatches as contributor on Pro (`contributor_mode_enabled`) and Linux hub (`muse-hub`) |
-| `acp-antigravity` | `models.geminiNeon`, `models.geminiHydrogen`, `models.geminiCarbon`, `models.geminiOrchestratorNeon` | Antigravity ACP (`agy acp`) |
+| `acp-antigravity` | `models.geminiNeon`, `models.geminiHelium`, `models.geminiHydrogen`, `models.geminiCarbon`, `models.geminiOrchestratorNeon` | Antigravity ACP (`agy acp`) |
 
 Provider-native options stay deliberately provider-specific:
 - Claude Code: `claudeAgent` selects a user-level custom agent. OmegaCode loads only the user
@@ -293,7 +293,7 @@ and sets `AGY_CLI_DISABLE_AUTO_UPDATE=1` on every invocation. Agents must never 
 from a shell with a terminal: OmegaCode always spawns `agy` without a TTY.
 
 Supported models include every Antigravity routing model (`models.geminiNeon`,
-`models.geminiHydrogen`, `models.geminiCarbon`, `models.geminiOrchestratorNeon`) plus any exact
+`models.geminiHelium`, `models.geminiHydrogen`, `models.geminiCarbon`, `models.geminiOrchestratorNeon`) plus any exact
 suffixed wire variant advertised by `agy acp`. Effort accepts `low`, `medium`, `high`,
 and `xhigh` when advertised (e.g., `models.geminiCarbon` advertises `low|medium|high` only and
 rejects `xhigh`). Unsuffixed models with no `thought_level` selector (such as

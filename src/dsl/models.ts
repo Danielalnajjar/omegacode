@@ -16,6 +16,7 @@ export type ModelFamily =
   | "museWonderFullContributor"
   | "museSpark"
   | "geminiNeon"
+  | "geminiHelium"
   | "geminiHydrogen"
   | "geminiCarbon"
   | "geminiOrchestratorNeon"
@@ -51,6 +52,8 @@ export const MODELS: Models = Object.freeze(Object.assign(Object.create(null), {
   museSpark: "muse-spark-1.3-contributor",
   /** Antigravity Gemini 4 Neon. */
   geminiNeon: "gemini-4-neon",
+  /** Antigravity Gemini Helium. */
+  geminiHelium: "gemini-helium",
   /** Antigravity Gemini 4 Hydrogen. */
   geminiHydrogen: "gemini-4-hydrogen",
   /** Antigravity Gemini 4 Carbon. */

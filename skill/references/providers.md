@@ -73,19 +73,21 @@ Governed Omega skills own their profile bindings and failure handling; follow th
 
 Readers on Helium (or Sonnet) collect evidence, then a stronger agent gets the question and that evidence. `args.question` holds the user's own words:
 ```js
-const evidence = await parallel(AREAS.map(area => () =>
+const replies = await parallelSettled(AREAS.map(area => () =>
   agent(`Question: ${args.question}\nRead ${area}. Return direct quotes and file:line locations that bear on it, with no headlines, verdicts or recommendations.`,
     { provider: "acp-antigravity", model: models.geminiHelium, effort: "high" })))
-return await agent(`${args.question}\n\nEvidence:\n${JSON.stringify(evidence.filter(Boolean), null, 2)}\n\nAlso say what the readers missed or framed wrongly.`,
-  { provider: "acp-antigravity", model: models.geminiNeon, effort: "high" })
+const evidence = replies.map((reply, i) => ({ area: AREAS[i], reply }))
+const [summary] = await parallelSettled([() =>
+  agent(`${args.question}\nEvidence: ${JSON.stringify(evidence)}\nName failed or skipped (null) areas and what the readers missed or framed wrongly.`,
+    { provider: "acp-antigravity", model: models.geminiNeon, effort: "high" })])
+return { evidence, summary }
 ```
-A deliberate cross-provider verify pass (propose on the run's provider, refute on a different one):
+
+For a cross-provider check, use the [dimension pipeline](../SKILL.md#writing-the-script) with a non-Claude finder. Pass the second provider to `verifyBatch` in its final stage after handling review gaps:
 ```js
-const verified = await pipeline(
-  suspects,
-  s => agent(`Is this a real bug? ${s.desc}`, { schema: VERDICT }),                          // run's provider
-  (v, s) => agent(`Try to REFUTE that ${s.desc} is a bug; default to refuted if unsure.`,
-    { provider: "claude-code", model: models.fable, schema: VERDICT }).then(r => ({ ...s, real: v.real && !r.refuted })))
+return { dimension: d.key, ...await verifyBatch(review.value.findings, {
+  provider: "claude-code", model: models.fable,
+}) }
 ```
 
 ## Muse

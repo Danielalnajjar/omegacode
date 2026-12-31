@@ -55,7 +55,10 @@ test("shipped workflows, the skill, and the README read model ids from `models` 
       readdirSync(root + dir).filter((f) => f.endsWith(".workflow.js")).map((f) => `${dir}/${f}`)),
     "skill/SKILL.md",
     "skill/references/machines.md",
+    "skill/references/patterns.md",
     "skill/references/providers.md",
+    "skill/references/running.md",
+    "skill/references/workflows.md",
     "README.md",
   ]
   const literals = files.flatMap((file) =>

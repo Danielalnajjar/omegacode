@@ -17,7 +17,6 @@ export type ModelFamily =
   | "museSpark"
   | "geminiNeon"
   | "geminiHelium"
-  | "geminiHydrogen"
   | "geminiCarbon"
   | "geminiOrchestratorNeon"
 
@@ -54,8 +53,6 @@ export const MODELS: Models = Object.freeze(Object.assign(Object.create(null), {
   geminiNeon: "gemini-4-neon",
   /** Antigravity Gemini Helium. */
   geminiHelium: "gemini-helium",
-  /** Antigravity Gemini 4 Hydrogen. */
-  geminiHydrogen: "gemini-4-hydrogen",
   /** Antigravity Gemini 4 Carbon. */
   geminiCarbon: "gemini-4-carbon",
   /** Antigravity Gemini Pro Orchestrator Neon. */

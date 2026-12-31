@@ -187,7 +187,7 @@ test("routing-table models, efforts, pinned variants, and legacy wire map strict
 
   for (const [model, effort, expected] of [
     ["gemini-4-neon", "xhigh", "ok:gemini-4-neon:xhigh:default:default"],
-    ["gemini-4-hydrogen", "low", "ok:gemini-4-hydrogen:low:default:default"],
+    ["gemini-helium", "low", "ok:gemini-helium:low:default:default"],
     ["gemini-4-carbon", "high", "ok:gemini-4-carbon:high:default:default"],
     ["gemini-pro-orchestrator-neon", "medium", "ok:gemini-pro-orchestrator-neon:none:default:default"],
     ["gemini-pro-orchestrator-neon", undefined, "ok:gemini-pro-orchestrator-neon:none:default:default"],
@@ -205,7 +205,7 @@ test("routing-table models, efforts, pinned variants, and legacy wire map strict
 
   for (const bad of [
     { model: "gemini-4-carbon", effort: "xhigh" as Effort },
-    { model: "gemini-4-hydrogen", effort: undefined },
+    { model: "gemini-helium", effort: undefined },
     { model: "gemini-4-neon-high", effort: "low" as Effort },
     { model: "gemini-pro-orchestrator-neon", effort: "low" as Effort },
     { model: "gemini-pro-orchestrator-neon", effort: "high" as Effort },
@@ -221,10 +221,10 @@ test("routing-table models, efforts, pinned variants, and legacy wire map strict
 
   // Legacy wire (models + session/set_model + session/set_mode when configOptions is absent)
   const legacy = setup(t, { env: { FAKE_AGY_LEGACY_WIRE: "1" } })
-  const legacyRes = await legacy.worker.runAgent({ ...legacy.spec, model: "gemini-4-hydrogen", effort: "xhigh" }, ctx)
-  assert.equal(legacyRes.text, "ok:gemini-4-hydrogen-xhigh:xhigh:default:default")
+  const legacyRes = await legacy.worker.runAgent({ ...legacy.spec, model: "gemini-helium", effort: "xhigh" }, ctx)
+  assert.equal(legacyRes.text, "ok:gemini-helium-xhigh:xhigh:default:default")
   legacy.setEnv("FAKE_AGY_DROP_LEGACY_MODEL", "1")
-  await assert.rejects(legacy.worker.runAgent({ ...legacy.spec, model: "gemini-4-hydrogen", effort: "low" }, ctx), { code: "invalid_config" })
+  await assert.rejects(legacy.worker.runAgent({ ...legacy.spec, model: "gemini-helium", effort: "low" }, ctx), { code: "invalid_config" })
   legacy.setEnv("FAKE_AGY_DROP_LEGACY_MODEL", undefined)
   legacy.setEnv("FAKE_AGY_DROP_LEGACY_MODE", "1")
   await assert.rejects(legacy.worker.runAgent({ ...legacy.spec, sandbox: "workspace-write" }, ctx), { code: "invalid_config" })

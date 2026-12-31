@@ -39,10 +39,10 @@ const flaky = await agent('grep CI logs for retry markers', { schema: FLAKY_SCHE
 The `meta` object must be a PURE LITERAL — no variables, function calls, spreads, or template interpolation. Required fields: `name`, `description`. Optional: `phases`, `machines`. Use the SAME phase titles in meta.phases as in phase() calls — titles are matched exactly; a phase() call with no matching meta entry just gets its own progress group.
 
 Script body hooks:
-- agent(prompt: string, opts?: {provider?: 'codex' | 'claude-code' | 'opencode' | 'pi' | 'grok' | 'muse' | 'acp-cursor' | 'acp-antigravity', model?: string, effort?: string, schema?: object, label?: string, sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access', cwd?: string, instructions?: string, maxTurns?: number, worktree?: boolean | string, machine?: string, branches?: string[], key?: string, claudeAgent?: string, grokAgent?: string, claudeProfile?: string, claudeFallback?: string | string[], claudeMcpTools?: string[], codexChildRole?: string, codexWebSearch?: 'disabled' | 'cached' | 'live', codexNetworkAccess?: boolean, codexMcpServers?: string[], codexPlugins?: string[], museExecutionProfile?: 'workflow-research-v1'}): Promise<any> — spawn an agent. Without schema, returns its final text as a string. With schema (a JSON Schema), the agent is forced to return JSON matching it and agent() returns the validated object — no parsing needed. Returns null if someone ends the agent with `omegacode skip <runId> <label|index>` (filter with .filter(Boolean)); that is a decision to stop it, so do not launch it again. opts.provider / opts.model: choose them for each phase (see Providers below); with both omitted, the agent inherits the provider and model the workflow is being run with (set by `--provider`/`--model`, default `codex`). Set them **together**: provider and model are both-or-neither (a lone `provider:` or lone `model:` is an error, so a model meant for one provider can never silently ride a different provider's call). opts.label overrides the display label. opts.sandbox defaults to `read-only`; Codex read-only/workspace-write network is off unless `codexNetworkAccess: true`. opts.worktree: true runs the agent in a fresh git worktree, where a `read-only` sandbox becomes `workspace-write` and `danger-full-access` stays — EXPENSIVE (setup + disk per agent), use ONLY when agents mutate files in parallel and would otherwise conflict; the worktree is auto-removed if unchanged. opts.machine runs the agent on another BB machine, and opts.branches names the local branches it needs there (see `references/machines.md`). opts.key is a stable resume pin that survives prompt-wording/reordering edits.
-- pipeline(items, stage1, stage2, ...): Promise<any[]> — run each item through all stages independently, NO barrier between stages. Item A can be in stage 3 while item B is still in stage 1. This is the DEFAULT for multi-stage work. Wall-clock = slowest single-item chain, not sum-of-slowest-per-stage. Every stage callback receives (prevResult, originalItem, index) — use originalItem/index in later stages to label work without threading context through stage 1's return value. A stage that throws drops that item to `null` and skips its remaining stages.
-- parallel(thunks: Array<() => Promise<any>>): Promise<any[]> — run tasks concurrently. This is a BARRIER: awaits all thunks before returning. A thunk that throws (or whose agent errors) resolves to `null` in the result array — the call itself never rejects, so `.filter(Boolean)` before using the results. Use ONLY when you genuinely need all results together.
-- parallelSettled(thunks: Array<() => Promise<any>>): Promise<Array<{ok: true, value: any} | {ok: false, error: string}>> — `parallel()` that says why a task failed instead of returning `null`. Use it when the script acts on or reports failures.
+- agent(prompt: string, opts?: {provider?: 'codex' | 'claude-code' | 'opencode' | 'pi' | 'grok' | 'muse' | 'acp-cursor' | 'acp-antigravity', model?: string, effort?: string, schema?: object, label?: string, sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access', cwd?: string, instructions?: string, maxTurns?: number, worktree?: boolean | string, machine?: string, branches?: string[], key?: string, claudeAgent?: string, grokAgent?: string, claudeProfile?: string, claudeFallback?: string | string[], claudeMcpTools?: string[], codexChildRole?: string, codexWebSearch?: 'disabled' | 'cached' | 'live', codexNetworkAccess?: boolean, codexMcpServers?: string[], codexPlugins?: string[], museExecutionProfile?: 'workflow-research-v1'}): Promise<any> — spawn an agent. Without schema, returns its final text as a string. With schema (a JSON Schema), the agent is forced to return JSON matching it and agent() returns the validated object — no parsing needed. Returns null if someone ends the agent with `omegacode skip <runId> <label|index>`; that is a decision to stop it, so do not launch it again. opts.provider / opts.model: choose them for each phase (see Providers below); with both omitted, the agent inherits the provider and model the workflow is being run with (set by `--provider`/`--model`, default `codex`). Set them **together**: provider and model are both-or-neither (a lone `provider:` or lone `model:` is an error, so a model meant for one provider can never silently ride a different provider's call). opts.label overrides the display label. opts.sandbox defaults to `read-only`; Codex read-only/workspace-write network is off unless `codexNetworkAccess: true`. opts.worktree: true runs the agent in a fresh git worktree, where a `read-only` sandbox becomes `workspace-write` and `danger-full-access` stays — EXPENSIVE (setup + disk per agent), use ONLY when agents mutate files in parallel and would otherwise conflict; the worktree is auto-removed if unchanged. opts.machine runs the agent on another BB machine, and opts.branches names the local branches it needs there (see `references/machines.md`). opts.key replaces the generated call key on replay. Use a unique key per call and include any inputs that should invalidate the result. It cannot override the workflow file or args check.
+- pipeline(items, stage1, stage2, ...): Promise<any[]> — run each item through all stages independently, NO barrier between stages. Item A can be in stage 3 while item B is still in stage 1. This is the DEFAULT for multi-stage work. Wall-clock = slowest single-item chain, not sum-of-slowest-per-stage. Every stage callback receives (prevResult, originalItem, index) — use originalItem/index in later stages to label work without threading context through stage 1's return value. A stage that returns `null` or throws an ordinary error leaves `null` at that index and skips the remaining stages for that item.
+- parallel(thunks: Array<() => Promise<any>>): Promise<any[]> — run tasks concurrently. This is a BARRIER: awaits all thunks before returning. An ordinary failure leaves `null` at the original index, indistinguishable from a skipped agent. Keep the input alongside that slot. Run-level interruptions and limits can still throw in all three fan-out helpers. Use ONLY when you genuinely need all results together.
+- parallelSettled(thunks: Array<() => Promise<any>>): Promise<Array<{ok: true, value: any} | {ok: false, error: string}>> — `parallel()` that says why a task failed instead of returning `null`. A skipped agent returns `{ok: true, value: null}`. Keep both failures and skips visible in the result.
 - log(message: string): void — emit a progress message to the user (shown as a narrator line above the progress tree)
 - phase(title: string): void — start a new phase; subsequent agent() calls are grouped under this title in the progress display
 - args: any — the value passed via `--args '<json>'` / `--args-file <f>`, verbatim (undefined if not provided). Use this to parameterize a workflow — e.g. pass a research question, target path, or config object.
@@ -75,7 +75,7 @@ DEFAULT TO pipeline(). Only reach for a barrier (parallel between stages) when y
 
 A barrier is correct ONLY when stage N needs cross-item context from all of stage N-1:
 - Dedup/merge across the full result set before expensive downstream work
-- Early-exit if the total count is zero ("0 bugs found → skip verification entirely")
+- Skip verification when there are no findings, still reporting any missing reviews
 - Stage N's prompt references "the other findings" for comparison
 
 A barrier is NOT justified by:
@@ -93,43 +93,62 @@ that middle transform doesn't need the barrier. Rewrite as a pipeline with the t
 
 Concurrent agent() calls are capped at 100 per workflow by default (override with `--concurrency N`). Excess calls queue and run as slots free up. You can pass more items than the cap to parallel()/pipeline() and they all complete; only up to the cap run at any moment. Total agent count across a workflow's lifetime is capped at 1000 — a runaway-loop backstop set far above any real workflow. A single parallel()/pipeline() call accepts at most 4096 items; passing more is an explicit error, not a silent truncation. Each started `agent()` has a two-hour wall-clock limit including preparation, backoff, and corrective structured-output retry; `--agent-timeout-ms N` overrides it per run, `0` disables it, and an omitted resume flag inherits the journaled value. Memory booking per agent, and what a time limit or a stalled turn does, are in [references/running.md](references/running.md).
 
-The canonical multi-stage pattern — pipeline by default, each dimension verifies as soon as its review completes:
+Verify each dimension as its review finishes, or split large reviews into batches. Use per-finding checks or panels when the user requests deeper verification. In these snippets, `FINDINGS_SCHEMA` returns `{findings: [...]}`; `VERDICTS_SCHEMA` returns `{verdicts: [{id, status, evidence}]}` with integer IDs and statuses `confirmed`, `refuted` or `uncertain`. Refutation needs contrary evidence. A missing verdict is unverified, not a vote.
+
 ```js
 export const meta = {
   name: 'review-changes',
-  description: 'Review changed files across dimensions, verify each finding',
+  description: 'Review and verify by dimension',
   phases: [{ title: 'Review' }, { title: 'Verify' }],
 }
-const DIMENSIONS = [{ key: 'bugs', prompt: '...' }, { key: 'perf', prompt: '...' }]
-const results = await pipeline(
+// Supply the schemas and DIMENSIONS (each with a key and prompt).
+async function verifyBatch(findings, options = {}) {
+  if (!findings.length) return { checks: [] }
+  const items = findings.map((finding, id) => ({ id, finding }))
+  const [reply] = await parallelSettled([() => agent(
+    `Check each ID against the code. Cite evidence to confirm or refute; if inconclusive, mark uncertain. Return one verdict per ID: ${JSON.stringify(items)}`,
+    { phase: 'Verify', schema: VERDICTS_SCHEMA, ...options })])
+  const verdicts = reply.ok ? reply.value?.verdicts ?? [] : []
+  const checks = items.map(({ id, finding }) => {
+    const matches = verdicts.filter(v => v.id === id)
+    const verdict = matches.length === 1 ? matches[0] : null
+    return { finding, verdict, status: verdict?.status ?? 'unverified' }
+  })
+  return { checks, gap: reply.ok ? (reply.value === null ? 'skipped' : null) : reply.error }
+}
+
+return await pipeline(
   DIMENSIONS,
-  d => agent(d.prompt, { label: `review:${d.key}`, phase: 'Review', schema: FINDINGS_SCHEMA }),
-  review => parallel(review.findings.map(f => () =>
-    agent(`Adversarially verify: ${f.title}`, { label: `verify:${f.file}`, phase: 'Verify', schema: VERDICT_SCHEMA })
-      .then(v => ({ ...f, verdict: v }))
-  ))
+  async d => {
+    const [review] = await parallelSettled([() =>
+      agent(d.prompt, { label: d.key, phase: 'Review', schema: FINDINGS_SCHEMA })])
+    return review
+  },
+  async (review, d) => {
+    if (!review.ok || review.value === null)
+      return { dimension: d.key, reviewGap: review.ok ? 'skipped' : review.error }
+    return { dimension: d.key, ...await verifyBatch(review.value.findings) }
+  }
 )
-const confirmed = results.flat().filter(Boolean).filter(f => f.verdict?.isReal)
-return { confirmed }
-// Dimension 'bugs' findings verify while dimension 'perf' is still reviewing. No wasted wall-clock.
 ```
 
-When a barrier IS correct — dedup across all findings before expensive verification:
+Use a barrier when deduplication needs all dimensions. With the same helper, retain each review outcome even if there is nothing to verify:
 ```js
-const all = await parallel(DIMENSIONS.map(d => () => agent(d.prompt, { schema: FINDINGS_SCHEMA })))
-const deduped = dedupeByFileAndLine(all.filter(Boolean).flatMap(r => r.findings))  // <-- genuinely needs ALL at once
-const verified = await parallel(deduped.map(f => () => agent(verifyPrompt(f), { schema: VERDICT_SCHEMA })))
+const replies = await parallelSettled(DIMENSIONS.map(d => () => agent(d.prompt, { schema: FINDINGS_SCHEMA })))
+const reviews = replies.map((reply, i) => ({ dimension: DIMENSIONS[i].key, reply }))
+const findings = replies.flatMap(r => r.ok && r.value ? r.value.findings : [])
+return { reviews, ...await verifyBatch(dedupeByFileAndLine(findings)) }
 ```
 
 For loops, adversarial verification, judge panels and other quality patterns, and the single-phase shapes you can chain across runs, read [references/patterns.md](references/patterns.md) when you choose a workflow's shape.
 
-Scale to what the user asked for. "find any bugs" → a few finders, single-vote verify. "thoroughly audit this" or "be comprehensive" → larger finder pool, 3–5 vote adversarial pass, synthesis stage. When unsure, lean toward thoroughness for research/review/audit requests and toward brevity for quick checks. When an agent produces the list you fan out over, first group or rank it and take the items with the most effect.
+Scale coverage to the request. When an agent produces the list you fan out over, first group or rank it and take the items with the most effect. Report any left unchecked as unverified.
 
 Use a workflow for multi-step orchestration where control flow should be deterministic (loops, conditionals, fan-out) rather than model-driven.
 
 ## Resume
 
-Every run has a runId (printed on completion). To resume after a script edit or interruption, re-run with `--resume <runId>` — the longest unchanged prefix of agent() calls returns cached results instantly; the first edited/new call and everything after it runs live. Same file + same args → 100% cache hit. `Date.now()`/`Math.random()`/`new Date()` are unavailable in scripts (they would break this) — use `now()`/`random()`, or pass timestamps via `args`. Pin an `agent()` call with `opts.key` to keep its cached result across reorders/edits. A resume is refused while the run's earlier process is still running: wait for it or stop it with `omegacode stop <runId>` first. Never kill a run's process to stop it. Give every agent that writes a `worktree`: after a run is killed, a command it had started in a shared directory can go on writing there beside the resumed agent.
+Run the original workflow with `--resume <runId>` and the original args. OmegaCode checks the journal key version, workflow file hash and args before replay. Even a comment edit prevents resume: restore the original file or start a fresh run without `--resume`. The script runs again; matching completed calls replay their results, skipped calls replay `null`, and failed, unfinished or unmatched calls run live. Replay is by call key, not by unchanged prefix. A resume is refused while the run's earlier process is still running: wait for it or stop it with `omegacode stop <runId>` first. Never kill a run's process to stop it. Give every agent that writes a `worktree`: after a run is killed, a command it had started in a shared directory can go on writing there beside the resumed agent.
 
 ## CLI commands
 

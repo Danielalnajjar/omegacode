@@ -111,10 +111,10 @@ const AVAILABLE_MODELS = [
   { modelId: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
   { modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
   { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
-  { modelId: "gemini-4-hydrogen-low", name: "Gemini 4 Hydrogen (Low)" },
-  { modelId: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (Medium)" },
-  { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
-  { modelId: "gemini-4-hydrogen-xhigh", name: "Gemini 4 Hydrogen (XHigh)" },
+  { modelId: "gemini-helium-low", name: "Gemini Helium (Low)" },
+  { modelId: "gemini-helium-medium", name: "Gemini Helium (Medium)" },
+  { modelId: "gemini-helium-high", name: "Gemini Helium (High)" },
+  { modelId: "gemini-helium-xhigh", name: "Gemini Helium (XHigh)" },
   { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
   { modelId: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
   { modelId: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
@@ -133,7 +133,7 @@ const choices = (...values) => values.map((value) => ({ value, name: value }))
 const select = (id, category, currentValue, options) => ({ id, name: id, category, type: "select", currentValue, options })
 
 function effortChoicesFor(m) {
-  if (m === "gemini-4-neon" || m === "gemini-4-hydrogen") return ["low", "medium", "high", "xhigh"]
+  if (m === "gemini-4-neon" || m === "gemini-helium") return ["low", "medium", "high", "xhigh"]
   if (m === "gemini-4-carbon" || m === "claude-opus-5-5") return ["low", "medium", "high"]
   return null
 }
@@ -145,7 +145,7 @@ function configOptions() {
     select("model", "model", model, choices(
       "gemini-4-neon",
       "gemini-4-carbon",
-      "gemini-4-hydrogen",
+      "gemini-helium",
       "gemini-pro-orchestrator-neon",
       "gemini-pro-orchestrator",
       "gemini-pro-orchestrator-argon",

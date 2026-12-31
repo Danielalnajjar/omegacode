@@ -42,7 +42,6 @@ test("MODELS pins every supported OmegaCode routing family id", () => {
       museSpark: "muse-spark-1.3-contributor",
       geminiNeon: "gemini-4-neon",
       geminiHelium: "gemini-helium",
-      geminiHydrogen: "gemini-4-hydrogen",
       geminiCarbon: "gemini-4-carbon",
       geminiOrchestratorNeon: "gemini-pro-orchestrator-neon",
     },

@@ -55,7 +55,7 @@ Script body hooks:
   - Grok (`provider: 'grok'`): `models.grok`, `models.grokBuildFast`
   - Cursor (`provider: 'acp-cursor'`): `models.grok`
   - Muse (`provider: 'muse'`): `models.museEmber`, `models.museWonderFull`, `models.museWonderFullContributor`, `models.museSpark` (Wonder Full dispatches as contributor on Pro via `contributor_mode_enabled` and on Linux via `muse-hub`)
-  - Antigravity (`provider: 'acp-antigravity'`): `models.geminiNeon`, `models.geminiHelium`, `models.geminiHydrogen`, `models.geminiCarbon`, `models.geminiOrchestratorNeon`
+  - Antigravity (`provider: 'acp-antigravity'`): `models.geminiNeon`, `models.geminiHelium`, `models.geminiCarbon`, `models.geminiOrchestratorNeon`
 
 Agents are told their final text IS the return value (not a human-facing message), so they return raw data. For structured output, use the schema option — validation happens at the worker layer and the agent retries once on a mismatch.
 

@@ -194,7 +194,7 @@ describe("Phase 3 saved builtins", () => {
     const res = await runBuiltinFake("finder-verifier", {
       target: "src/dsl/models.ts",
       angles: ["correctness", "contracts"],
-      finder: { provider: "acp-antigravity", model: "geminiHydrogen", effort: "low" },
+      finder: { provider: "acp-antigravity", model: "geminiHelium", effort: "low" },
       verifier: { provider: "muse", model: "museEmber", effort: "xhigh" },
       claudeProfile: "icloud",
     })
@@ -203,7 +203,7 @@ describe("Phase 3 saved builtins", () => {
     assert.equal(findDispatches.length, 2)
     for (const d of findDispatches) {
       assert.equal(d.provider, "acp-antigravity")
-      assert.equal(d.model, MODELS.geminiHydrogen)
+      assert.equal(d.model, MODELS.geminiHelium)
     }
     const verifyDispatches = res.dispatched.filter((d) => d.phaseTitle === "Verify")
     assert.equal(verifyDispatches.length, 2)
@@ -423,7 +423,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
           { provider: "claude-code", name: "A" },
           { provider: "acp-antigravity", name: "A #2" },
         ],
-        synthesizer: { provider: "acp-antigravity", model: "geminiHydrogen", effort: "low" },
+        synthesizer: { provider: "acp-antigravity", model: "geminiHelium", effort: "low" },
       },
       (_prompt, opts) => {
         if (opts?.phase === "Review") {
@@ -1157,13 +1157,13 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
       {
         target: "HEAD~1..HEAD",
         angles: ["correctness"],
-        finder: { provider: "acp-antigravity", model: "geminiHydrogen", effort: "low" },
+        finder: { provider: "acp-antigravity", model: "geminiHelium", effort: "low" },
         claudeProfile: "icloud",
       },
       (_prompt, opts) => {
         if (opts?.phase === "Find") {
           assert.equal(opts.provider, "acp-antigravity")
-          assert.equal(opts.model, MODELS.geminiHydrogen)
+          assert.equal(opts.model, MODELS.geminiHelium)
           assert.equal(opts.claudeProfile, undefined)
           return {
             findings: [
@@ -1175,7 +1175,7 @@ describe("Phase 3 saved builtins (contract & failure-path coverage)", () => {
         }
         if (opts?.phase === "Verify") {
           assert.equal(opts.provider, "acp-antigravity")
-          assert.equal(opts.model, MODELS.geminiHydrogen)
+          assert.equal(opts.model, MODELS.geminiHelium)
           const idx = verifyIdx++
           if (idx === 0) return { verdict: "CONFIRMED", reason: "verified" }
           if (idx === 1) return { verdict: "REFUTED", reason: "false positive" }

@@ -11,7 +11,7 @@ import { DefaultWorkerFactory } from "../worker/factory.js"
 import { MUSE_DEFAULT_STALL_TIMEOUT_MS } from "../worker/muse.js"
 import { clearRequests, skipRequests, stopRequested } from "./skip.js"
 import { providerHeld } from "./provider-gate.js"
-import { runGate } from "./bb-origin.js"
+import { isThreadVm, runGate } from "./bb-origin.js"
 import { type EventListener, FileEventSink } from "./event-sink.js"
 import type { AgentState, RunErrorCode } from "./events.js"
 import { determinismLint, KEY_VERSION } from "./keys.js"
@@ -38,7 +38,7 @@ import { sshTransport, type RemoteTransport } from "../remote/client.js"
 import { defaultMachineSources, MachineError, type MachinePlan, type MachineSources, type RemoteMachine } from "../remote/machines.js"
 import { alive, INSTABOX_SIZES, instaboxNames, Instaboxes, instaboxSizes, isInstaboxName, type HolderRoute, type InstaboxOptions, type InstaboxSize } from "../remote/instabox.js"
 import { openMemoryLedger, type MemoryLedger } from "./memory-ledger.js"
-import { launchProblem, readLocalPlace, threadTemplate, type LocalPlace } from "./launchability.js"
+import { launchProblem, readLocalPlace, type LocalPlace } from "./launchability.js"
 
 const LOST_GRACE_MS = 60_000
 const LOST_POLL_MS = 2_000
@@ -564,7 +564,7 @@ export async function runWorkflow(opts: RunOptions): Promise<RunOutcome> {
     recoverMachine,
     signinChecks: !modes.fake && opts.signinChecks !== false,
     localLaunch: modes.fake ? undefined : async (spec) => {
-      localPlace ??= readLocalPlace(sources, threadTemplate())
+      localPlace ??= readLocalPlace(sources, isThreadVm())
       return launchProblem(spec.provider, await localPlace, factory.get(spec.provider, spec.serviceTier, spec.codexExecutionProfile).executable?.())
     },
     memoryLedger: modes.fake ? undefined : () => ledger ??= openMemoryLedger(sources, (message) => events.emit({ type: "log", message })),

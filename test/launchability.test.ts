@@ -16,15 +16,14 @@ const AIR = "host_mg5eqcfdi6"
 const BOX = "host_jvr88hk3tz"
 const ALL = ["claude-code", "codex", "acp-grok", "acp-grok-fleet", "acp-cursor", "acp-antigravity", "muse"]
 
-/** Crew's table as it stands after w-2952: Antigravity stays off thread VMs; Cursor and Grok Fleet run on the Air and pc-box-1. */
+/** Crew's table, whose row without a host id is the thread VM: Antigravity stays off thread VMs; Cursor and Grok Fleet run on the Air and pc-box-1. */
 const TABLE = {
   machines: [
     { hostId: "host_dmmpcn4wuu", label: "MacBook Pro", shortLabel: "Pro", providers: ALL },
     { hostId: AIR, label: "MacBook Air", shortLabel: "Air", providers: ALL },
     { hostId: "host_9zep9suevn", label: "WSL", shortLabel: "WSL", providers: ALL },
     { hostId: BOX, label: "pc-box-1", shortLabel: "Box", providers: ALL },
-    { hostId: "thread-vm", label: "thread VM", shortLabel: "VM", providers: ["claude-code", "codex", "acp-grok", "acp-grok-fleet", "acp-cursor", "muse"], threadVm: { environmentProviderId: "boat-thread-vm-worktree", placement: "vm-first" } },
-    { hostId: "incus-thread", label: "Incus thread", shortLabel: "Incus", providers: ["codex", "acp-antigravity"], threadVm: { environmentProviderId: "incus-thread-worktree", ready: false } },
+    { label: "thread VM", shortLabel: "VM", providers: ["claude-code", "codex", "acp-grok", "acp-grok-fleet", "acp-cursor", "muse"] },
   ],
 }
 
@@ -50,21 +49,10 @@ function fixture(t: { after(fn: () => void): void }): { tablePath: string; bin: 
 test("a thread VM refuses acp-antigravity before launch and names the hosts set up for it", async (t) => {
   const f = fixture(t)
   // agy on PATH does not make a thread VM eligible: the table keeps Antigravity off thread VMs.
-  const place = await readLocalPlace(f.sources("host_xzjbvbpe45"), "boat-thread-vm-worktree")
+  const place = await readLocalPlace(f.sources("host_xzjbvbpe45"), true)
   assert.equal(place?.entry?.label, "thread VM")
   const problem = launchProblem("acp-antigravity", place, "agy", { PATH: f.bin })
   assert.equal(problem, `acp-antigravity cannot run on thread VM: the machine table ${f.tablePath} does not set thread VM up for it. Hosts set up for acp-antigravity: MacBook Pro, MacBook Air, WSL, pc-box-1; run this agent on one of them.`)
-})
-
-test("an Incus thread reads its own template row, not the boat thread VM's", async (t) => {
-  const f = fixture(t)
-  const place = await readLocalPlace(f.sources("host_incus_guest"), "incus-thread-worktree")
-  assert.equal(place?.entry?.label, "Incus thread")
-  assert.equal(launchProblem("codex", place, "codex", { PATH: f.bin }), undefined)
-  assert.equal(
-    launchProblem("claude-code", place, undefined, { PATH: f.bin }),
-    `claude-code cannot run on Incus thread: the machine table ${f.tablePath} does not set Incus thread up for it. Hosts set up for claude-code: MacBook Pro, MacBook Air, WSL, pc-box-1, thread VM; run this agent on one of them.`,
-  )
 })
 
 test("the executable lookup takes files only, and leaves a relative override to the agent's directory", (t) => {
@@ -83,7 +71,7 @@ test("the executable lookup takes files only, and leaves a relative override to 
 test("Cursor runs locally on the Air and pc-box-1 when the table lists it and its executable resolves", async (t) => {
   const f = fixture(t)
   for (const hostId of [AIR, BOX]) {
-    const place = await readLocalPlace(f.sources(hostId), undefined)
+    const place = await readLocalPlace(f.sources(hostId), false)
     assert.equal(place?.entry?.hostId, hostId)
     assert.equal(launchProblem("acp-cursor", place, "cursor-agent", { PATH: f.bin }), undefined)
     assert.equal(launchProblem("acp-cursor", place, join(f.bin, "cursor-agent"), { PATH: "" }), undefined)
@@ -92,7 +80,7 @@ test("Cursor runs locally on the Air and pc-box-1 when the table lists it and it
 
 test("a listed provider whose executable is missing fails before launch and names the other hosts", async (t) => {
   const f = fixture(t)
-  const place = await readLocalPlace(f.sources(BOX), undefined)
+  const place = await readLocalPlace(f.sources(BOX), false)
   assert.equal(
     launchProblem("acp-antigravity", place, "agy", { PATH: join(f.bin, "missing") }),
     "acp-antigravity cannot run on pc-box-1: agy is not installed here (not found on PATH). Hosts set up for acp-antigravity: MacBook Pro, MacBook Air, WSL; run this agent on one of them.",
@@ -101,13 +89,13 @@ test("a listed provider whose executable is missing fails before launch and name
 
 test("outside the table only the executable decides, and a provider the table does not model names no hosts", async (t) => {
   const f = fixture(t)
-  const place = await readLocalPlace(f.sources("host_unlisted"), undefined)
+  const place = await readLocalPlace(f.sources("host_unlisted"), false)
   assert.equal(place?.entry, undefined)
   assert.equal(launchProblem("acp-antigravity", place, "agy", { PATH: f.bin }), undefined)
   assert.equal(launchProblem("pi", place, "pi", { PATH: f.bin }), "pi cannot run on this machine: pi is not installed here (not found on PATH).")
   // No readable table: the executable check still runs.
   const missing: MachineSources = { tablePath: () => join(f.bin, "absent.json"), liveMachines: async () => [], localHostId: async () => AIR }
-  const none = await readLocalPlace(missing, undefined)
+  const none = await readLocalPlace(missing, false)
   assert.equal(none, undefined)
   assert.equal(launchProblem("codex", none, "codex", { PATH: f.bin }), undefined)
   assert.match(launchProblem("codex", none, "codex", { PATH: "" }) ?? "", /^codex cannot run on this machine: codex is not installed here/)

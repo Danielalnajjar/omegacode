@@ -24,9 +24,10 @@ export interface MachineEntry {
   sshCommand?: string[]
   /** An instabox's holder thread, set as BB_THREAD_ID there: `bb` picks the machine to look a Claude profile up on by its caller's thread. */
   bbThreadId?: string
-  /** Set on a thread-VM template row (thread VM, Incus thread); `ready: false` marks a template Crew does not place on. */
-  threadVm?: { environmentProviderId?: string; ready?: boolean }
 }
+
+/** Crew's table has one row without a host id, which stands for every thread VM; it gets this one here. */
+export const THREAD_VM = "thread-vm"
 
 /** OmegaCode providers that are the BB provider of the same id, so the table's `providers` list speaks for them. */
 const TABLE_PROVIDERS: ReadonlySet<string> = new Set(["codex", "claude-code", "acp-cursor", "acp-antigravity", "muse"])
@@ -36,15 +37,9 @@ export function tableModels(provider: ProviderId): boolean {
   return TABLE_PROVIDERS.has(provider)
 }
 
-/** The labels of the machines the table sets up for a provider, thread-VM templates Crew places on included. */
+/** The labels of the machines the table sets up for a provider, the thread VM included. */
 export function hostsFor(table: MachineEntry[], provider: ProviderId): string[] {
-  return table.filter((e) => e.providers?.includes(provider) && e.threadVm?.ready !== false).map((e) => e.label)
-}
-
-/** This machine's table row: inside a thread VM, the row for its template (environment provider id); else the row with this host id. */
-export function localEntry(table: MachineEntry[], hostId: string | undefined, template: string | undefined): MachineEntry | undefined {
-  if (template !== undefined) return table.find((e) => e.threadVm?.environmentProviderId === template)
-  return hostId === undefined ? undefined : table.find((e) => e.hostId === hostId)
+  return table.filter((e) => e.providers?.includes(provider)).map((e) => e.label)
 }
 
 /** A validated machine other than the run's own. */
@@ -83,7 +78,7 @@ export class MachineError extends Error {
 export function defaultTablePath(): string {
   const override = process.env.OMEGACODE_MACHINE_TABLE
   if (override) return override
-  const tail = join("skills", "shared", "plugins", "crew", "src", "machines.json")
+  const tail = join("skills", "shared", "plugins", "crew-next", "machines.json")
   const mac = join(homedir(), "Code", tail)
   if (existsSync(mac)) return mac
   return join(homedir(), "code", tail)
@@ -98,7 +93,7 @@ export function loadMachineTable(path: string): MachineEntry[] {
   }
   const machines = (parsed as { machines?: unknown })?.machines
   if (!Array.isArray(machines)) throw new MachineError(`machine table ${path} has no "machines" array`)
-  return machines.filter((m): m is MachineEntry => typeof m?.hostId === "string" && typeof m?.label === "string")
+  return machines.map((m) => ({ hostId: THREAD_VM, ...m })).filter((m): m is MachineEntry => typeof m.hostId === "string" && typeof m.label === "string")
 }
 
 function bbBin(): string {

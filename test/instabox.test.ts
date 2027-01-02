@@ -55,7 +55,7 @@ function setup(t: TestContext, env: Record<string, string> = {}): Fixture {
   const bbDir = join(root, "bb")
   mkdirSync(bbDir)
   const table = join(root, "machines.json")
-  writeFileSync(table, JSON.stringify({ machines: [{ hostId: "thread-vm", label: "thread VM", providers: ["codex", "claude-code"] }] }))
+  writeFileSync(table, JSON.stringify({ machines: [{ label: "thread VM", providers: ["codex", "claude-code"] }] }))
   const home = join(root, "home")
   setTestEnv(t, {
     ...process.env,

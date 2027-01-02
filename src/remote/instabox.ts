@@ -19,7 +19,7 @@ import { isThreadVm } from "../runtime/bb-origin.js"
 import { FileEventSink } from "../runtime/event-sink.js"
 import { ensureRunDir, runDir } from "../runtime/journal.js"
 import { BbOutage, isBbOutage, throughBbOutage } from "../worker/bb-outage.js"
-import { loadMachineTable, MachineError, type MachineEntry, type MachineSources } from "./machines.js"
+import { loadMachineTable, MachineError, THREAD_VM, type MachineEntry, type MachineSources } from "./machines.js"
 
 const exec = promisify(execFile)
 const NAME = /^instabox-[1-9][0-9]{0,2}$/i
@@ -187,7 +187,7 @@ export class Instaboxes {
   private async start(project: string, sources: MachineSources, deadline: number, signal: AbortSignal): Promise<string[] | undefined> {
     ensureRunDir(this.runId)
     // The VMs get the providers the machine table lists for thread VMs.
-    const providers = loadMachineTable(sources.tablePath()).find((e) => e.hostId === "thread-vm")?.providers
+    const providers = loadMachineTable(sources.tablePath()).find((e) => e.hostId === THREAD_VM)?.providers
     const parent = process.env.BB_THREAD_ID || undefined
     this.record = { pid: process.pid, deadline, project, prefix: `omegacode-${this.runId}-${this.nonce}-`, ...(parent ? { parent } : {}), names: [], sizes: {}, threads: {}, terminals: {}, archived: [] }
     writeRecord(this.runId, this.nonce, this.record)
